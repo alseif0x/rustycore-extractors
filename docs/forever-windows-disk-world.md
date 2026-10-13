@@ -344,7 +344,9 @@ including the six-owner case and restored-DACL sticky-failure coverage. Native
 execution of this correction is pending; local cross-compilation is separate.
 
 The operator subsequently prioritizes the common OS-agnostic extraction core and
-transparent path-based use. This optional Windows storage increment remains an
-isolated checkpoint; its failed native attempts and pending acceptance remain
-recorded. No further Windows CI expansion or completed disk-world claim follows
-from that priority change. Current explicit plan/build/key admission remains.
+research into existing extractors. Their client-folder example does not mandate
+a path-only interface or removal of the current plan. This optional Windows
+storage increment remains an isolated checkpoint; its failed native attempts and
+pending acceptance remain recorded. No further Windows CI expansion or completed
+disk-world claim follows from that priority change. Current explicit plan/build/key
+admission remains.

@@ -2075,11 +2075,13 @@ CLI acceptance remain pending; the earlier freeze reports stay historical.
 
 ## Operator priority: common extraction before platform expansion — 2026-10-13
 
-The operator now prioritizes an OS-agnostic extraction core and a transparent
-client-path/output-path workflow. Parsing, dependency resolution, conversion and
-artifact semantics should be shared; filesystem/security/process behavior belongs
-in small platform adapters. The optional Windows disk-world increment is a
-separate checkpoint, not a prerequisite for advancing the common functional core.
-Preserve version/build, complete-input, supplied-key and output acceptance gates.
-The current CLI still requires an explicit plan; a path-only automatic product
-interface and additional OS support are not established by this priority change.
+The operator now prioritizes an OS-agnostic extraction core. Their client-folder
+example is exploratory, not a mandated path-only interface: investigate existing
+extractors and their actual operation before choosing product behavior. Parsing,
+dependency resolution, conversion and artifact semantics should be shared;
+filesystem/security/process behavior belongs in small platform adapters. The
+optional Windows disk-world increment is a separate checkpoint, not a prerequisite
+for advancing the common functional core. Preserve version/build, complete-input,
+supplied-key and output acceptance gates. The current CLI still requires an
+explicit plan. Evaluate that interface against the research; the folder example
+is not a predetermined CLI specification or evidence of additional OS support.
