@@ -2064,3 +2064,22 @@ count is inferred. The next helper streams stdout and preserves the exit/count
 guards, with a regression. All 449 Rust/Cargo inputs remain unchanged; native
 failure diagnosis and acceptance stay open. Superseded pending jobs must retain
 their actual cancellation outcomes separately. See the disk-world document.
+
+The third native run 38364685035 retains the exact append result in both
+profiles: 19 pass, one fails, none ignored. The failed call checks scratch
+privacy through a public ReadDirectory handle without the READ_CONTROL access
+needed by GetSecurityInfo. A correction must use a bounded identity-bound
+security-query lease without changing public v1 reader access or relaxing DACL,
+name/ancestor, link or alias admission. Native confirmation and later pipeline/
+CLI acceptance remain pending; the earlier freeze reports stay historical.
+
+## Operator priority: common extraction before platform expansion — 2026-10-13
+
+The operator now prioritizes an OS-agnostic extraction core and a transparent
+client-path/output-path workflow. Parsing, dependency resolution, conversion and
+artifact semantics should be shared; filesystem/security/process behavior belongs
+in small platform adapters. The optional Windows disk-world increment is a
+separate checkpoint, not a prerequisite for advancing the common functional core.
+Preserve version/build, complete-input, supplied-key and output acceptance gates.
+The current CLI still requires an explicit plan; a path-only automatic product
+interface and additional OS support are not established by this priority change.

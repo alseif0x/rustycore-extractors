@@ -309,3 +309,42 @@ exit. It changes neither Rust/Cargo inputs, tests nor admission rules; identifyi
 and resolving the native append failure remains required. Superseding this failed
 run may cancel its still-active workspace/resident jobs; such cancellation is
 not a timeout or a completed result. No second-attempt disk acceptance is claimed.
+
+## Third native attempt: append failure identified
+
+Run 38364685035 at `ec32a2961341c5f2002367360048bd6cd250def8` uses checkout
+`5f2838d6ec25f9b87d3f62c98df8d65d1a65f795`, tree
+`8450cdbdcc8c558a5f3a0b070293282f37106b65`. Streaming now retains the complete
+first-group outcome in debug job 115186971175 and release job 115186971270:
+19 pass, one fails and none are ignored. The single failure is
+`private_namespace_is_fresh_and_accepts_independent_six_owners`, at
+`private_directory(&directory).unwrap()` with `Changed`. All other append cases,
+including actual above-256-MiB streaming, pass. Later groups and CLI do not run.
+Both 1,099-file guards remain unchanged at SHA256
+`c1b31313e7438b649021a327323590c32287a0b4ba13607c7f6ab71ebdd7c91f`.
+The retained report `native-third-append-failure.json` has SHA256
+`24b90c42bd7a09f4cac1f2fd71e9a05f4fa74d4c5bbfa2e305c3df1fce6aae4c`.
+
+Source review identifies that the public `ReadDirectory` lease requests directory
+listing/attributes but not `READ_CONTROL`, while the private-DACL check calls
+`GetSecurityInfo` on that handle. Microsoft's
+[GetSecurityInfo access requirements](https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo)
+require `READ_CONTROL` when opening a handle used to query owner/DACL. This
+explains the failing boundary; native confirmation of its correction remains
+required. The fix must preserve the public v1 reader and bind any scoped security
+query handle to the same retained directory identity, exact name and ancestors.
+No privacy, alias or source exclusion rule may be relaxed to make the test pass.
+
+The targeted correction is retained locally: it opens a temporary relative
+directory lease with security-query access, binds its identity/name/volume to the
+retained public lease, checks the same NTFS/private-DACL policy and verifies both
+leases before return. Three temporary handles are admitted conservatively; observed
+failure poisons the original lease. The existing 20-case inventory is retained,
+including the six-owner case and restored-DACL sticky-failure coverage. Native
+execution of this correction is pending; local cross-compilation is separate.
+
+The operator subsequently prioritizes the common OS-agnostic extraction core and
+transparent path-based use. This optional Windows storage increment remains an
+isolated checkpoint; its failed native attempts and pending acceptance remain
+recorded. No further Windows CI expansion or completed disk-world claim follows
+from that priority change. Current explicit plan/build/key admission remains.

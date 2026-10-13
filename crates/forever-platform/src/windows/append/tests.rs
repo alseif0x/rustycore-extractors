@@ -283,7 +283,16 @@ fn private_namespace_is_fresh_and_accepts_independent_six_owners() {
     let mut root = package::Root::create(&t.0.join("scratch"), package::Limits::default()).unwrap();
     let _lock = root.lock(true).unwrap();
     let directory = ReadDirectory::open(&t.0.join("scratch"), PathLimits::default()).unwrap();
+    // The v1 keeper retains only LIST_DIRECTORY|READ_ATTRIBUTES. The new guard
+    // must query DACL on a checked relative READ_CONTROL lease, without changing
+    // the original access mask or retaining another handle after return.
+    assert_eq!(
+        package::append_support::test_readonly_private(&directory),
+        Err(package::Error::Privacy)
+    );
+    let retained = directory.retained_handles();
     private_directory(&directory).unwrap();
+    assert_eq!(directory.retained_handles(), retained);
     let namespace = create_namespace(&directory, "six-owners").unwrap();
     let inputs = t.inputs();
     let mut owners = Vec::new();
@@ -359,6 +368,21 @@ fn ordinary_scratch_directory_requires_exact_private_owner_dacl() {
     assert_eq!(owner.guard(), Err(Error::Changed));
     package::append_support::test_dacl(&security, 0x001f_01ff).unwrap();
     assert_eq!(owner.guard(), Err(Error::Changed));
+    let t = Temp::new();
+    let root = package::Root::create(&t.0.join("scratch"), package::Limits::default()).unwrap();
+    let directory = ReadDirectory::open(&t.0.join("scratch"), PathLimits::default()).unwrap();
+    private_directory(&directory).unwrap();
+    let security = OpenOptions::new()
+        .access_mode(0x0006_0000)
+        .share_mode(7)
+        .custom_flags(0x0220_0000)
+        .open(t.0.join("scratch"))
+        .unwrap();
+    package::append_support::test_dacl(&security, 0x0012_00a1).unwrap();
+    assert_eq!(private_directory(&directory), Err(Error::Changed));
+    package::append_support::test_dacl(&security, 0x001f_01ff).unwrap();
+    assert_eq!(private_directory(&directory), Err(Error::Changed));
+    drop(root);
 }
 #[test]
 fn hardlink_creation_is_excluded_or_observed_as_integrity_failure() {

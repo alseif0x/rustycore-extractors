@@ -91,15 +91,48 @@ pub(crate) fn flush(file: &File) -> Result<(), Error> {
 }
 
 pub(crate) fn private_directory(directory: &ReadDirectory) -> Result<(), Error> {
+    // The public v1 directory keeper intentionally has no READ_CONTROL. Query
+    // its DACL using one temporary relative security-capable lease instead.
+    // Reserve that lease, a named verification handle and a token probe; no
+    // handles are cached. A default path keeper holds at most 64 handles.
+    if directory
+        .retained_handles()
+        .checked_add(3)
+        .is_none_or(|n| n > MAX_HANDLES)
+    {
+        return Err(Error::Limit);
+    }
     directory.verify_same_object().map_err(|_| Error::Changed)?;
     input_roots(&[directory], &[])?;
-    let file = &directory.inner.leaf.file;
-    let identity = capture(file, true)?;
-    admit(identity, true, directory.identity().volume)?;
-    super::super::ffi::ntfs_volume(file).map_err(|_| Error::Unsupported)?;
-    ffi::ordinary_directory(file)?;
-    ffi::private(file, &ffi::process_sid()?)?;
-    directory.verify_same_object().map_err(|_| Error::Changed)
+    let result = (|| {
+        let parent = &directory.inner.ancestors.last().ok_or(Error::Path)?.file;
+        let name = directory
+            .inner
+            .path
+            .as_str()
+            .rsplit('\\')
+            .next()
+            .ok_or(Error::Path)?;
+        let file = ffi::open(parent, name, ffi::Mode::Directory)?;
+        let identity = capture(&file, true)?;
+        admit(identity, true, directory.identity().volume)?;
+        if !directory.identity().same_object(identity) {
+            return Err(Error::Changed);
+        }
+        ffi::exact_name(&file, name)?;
+        super::super::ffi::ntfs_volume(&file).map_err(|_| Error::Unsupported)?;
+        ffi::ordinary_directory(&file)?;
+        ffi::private(&file, &ffi::process_sid()?)?;
+        directory.verify_same_object().map_err(|_| Error::Changed)
+    })();
+    // Postflight also runs when the security check fails. Observed privacy or
+    // identity failures invalidate this supplied keeper permanently, including
+    // after a same-owner process restores its previous descriptor.
+    let postflight = directory.verify_same_object().map_err(|_| Error::Changed);
+    if result.is_err() || postflight.is_err() {
+        directory.inner.invalid.set(true);
+    }
+    postflight.and(result)
 }
 
 pub(crate) fn name(name: &str) -> Result<(), Error> {
@@ -207,4 +240,9 @@ pub(crate) fn protect_output(
 #[cfg(test)]
 pub(crate) fn test_dacl(file: &File, mask: u32) -> Result<(), u32> {
     ffi::test_dacl(file, &ffi::process_sid().map_err(|_| u32::MAX)?, mask)
+}
+
+#[cfg(test)]
+pub(crate) fn test_readonly_private(directory: &ReadDirectory) -> Result<(), Error> {
+    ffi::private(&directory.inner.leaf.file, &ffi::process_sid()?)
 }
