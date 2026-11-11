@@ -71,6 +71,15 @@ TARGETS = {
         "facts_path": ROOT / "contracts/wowdbdefs-70450-v1.json",
         "rust_path": ROOT / "crates/forever-db2/src/records/wowdbdefs_70450_generated.rs",
     },
+    70862: {
+        "pin": "fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c",
+        "manifest_blob": "f95528066d44e1b70ea6cd124a35a5a63685d384",
+        "manifest_sha256": "f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a",
+        "expected_tables": 1161,
+        "catalog_id": "wowdbdefs-70862-v1",
+        "facts_path": ROOT / "contracts/wowdbdefs-70862-v1.json",
+        "rust_path": ROOT / "crates/forever-db2/src/records/wowdbdefs_70862_generated.rs",
+    },
 }
 
 COLUMN = re.compile(

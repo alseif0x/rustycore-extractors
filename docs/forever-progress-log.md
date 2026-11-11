@@ -7,6 +7,27 @@ the OpenCode section. Add new dated entries here.
 
 ## Part 1 — project-section checkpoints
 
+### 2026-11-11 — explicit build-70862 foundation for product `wowf`
+
+The installed client now declares product `wowf`, version `1.60.1.70862`;
+every existing selector refuses it with `unsupported_client` because both the
+product code and the build changed. Build 70862 gains its own catalog
+`wowdbdefs-70862-v1` from public pin `fb58b5b8` (1,161 tables; only
+`SpellDuration` differs from 70450), its own `wowf` admission, store bootstrap,
+available-source read, Map/GameObjectDisplayInfo/liquid readers and source-probe
+target. Older selectors and product revisions are unchanged.
+
+Thirteen focused synthetic tests pass. The bounded real esES probe
+`foundation-70862-20261111T102427Z` ran offline with `.build.info` unchanged:
+`--build 70450` exits 3 with `unsupported_client`; `--build 70862` exits 0 with
+all four mandatory sources read and decoded; `--map 0` also reads the WDT and
+four tiles. Report SHA-256 values are in
+[the 70862 foundation document](forever-70862.md).
+
+No product, component, runtime or distribution acceptance follows, and no
+70450 acceptance transfers. Build 70862 is not reachable from an extractor plan;
+a 70862 product revision with its own real acceptance is the next blocker.
+
 ### 2026-11-01 — Trinity-compatible available-map verification accepted
 
 `verify-trinity-compat` now certifies the existing v51/v57 omission behavior

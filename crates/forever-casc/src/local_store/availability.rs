@@ -21,12 +21,14 @@ pub use blte::available::{CoverageRange, RangeError, RangeState};
 pub const PROFILE: &str = "linux70374-disabled-key-available-source-v1";
 pub const PROFILE_70425: &str = "linux70425-disabled-key-available-source-v1";
 pub const PROFILE_70450: &str = "linux70450-disabled-key-available-source-v1";
+pub const PROFILE_70862: &str = "linux70862-disabled-key-available-source-v1";
 
 #[derive(Clone, Copy)]
 enum Target {
     Build70374,
     Build70425,
     Build70450,
+    Build70862,
 }
 impl Target {
     const fn build(self) -> u32 {
@@ -34,6 +36,7 @@ impl Target {
             Self::Build70374 => 70374,
             Self::Build70425 => 70425,
             Self::Build70450 => 70450,
+            Self::Build70862 => 70862,
         }
     }
 }
@@ -249,6 +252,22 @@ impl LocalStore {
             max_decoded_bytes,
             external_live_bytes,
             combined_cap,
+        )
+    }
+
+    /// Separate explicit Linux70862 disabled-key capability; it does not inherit
+    /// 70450 metadata admission or establish component/runtime acceptance.
+    pub fn read_file_data_id_available_70862_with_limit(
+        &mut self,
+        file_data_id: u32,
+        max_decoded_bytes: u64,
+    ) -> Result<AvailableSource, Error> {
+        self.read_file_data_id_available_for_target(
+            Target::Build70862,
+            file_data_id,
+            max_decoded_bytes,
+            0,
+            self.limits.max_memory_bytes,
         )
     }
 

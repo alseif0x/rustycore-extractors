@@ -23,7 +23,9 @@ pub mod terrain;
 pub mod verify;
 pub use admission::{PRODUCT, SUPPORTED_CLIENTS, admit};
 #[cfg(target_os = "linux")]
-pub use admission::{admit_db2_70374, admit_db2_70425, admit_db2_70450};
+pub use admission::{
+    PRODUCT_70862, admit_db2_70374, admit_db2_70425, admit_db2_70450, admit_db2_70862,
+};
 
 #[cfg(feature = "native")]
 #[allow(unsafe_code)]

@@ -25,6 +25,8 @@ mod wowdbdefs_70374_generated;
 mod wowdbdefs_70425_generated;
 #[path = "wowdbdefs_70450_generated.rs"]
 mod wowdbdefs_70450_generated;
+#[path = "wowdbdefs_70862_generated.rs"]
+mod wowdbdefs_70862_generated;
 
 pub const CATALOG_ID: &str = "pinned-metadata-v1";
 pub const SOURCE_COMMIT: &str = "02245dcd245e7433e524577656177723d3e4992e";
@@ -75,6 +77,15 @@ pub const WOWDBDEFS_70450_SOURCE_SHA256: &str =
     "f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a";
 pub const WOWDBDEFS_70450_FACTS_SHA256: &str =
     "4589beb2e106f5bba4b8a1801b051f40915dca51dc0aafe85350b5b3c24b29c8";
+
+// Separate build-70862 public schema facts; no acquisition or runtime acceptance.
+pub const WOWDBDEFS_70862_CATALOG_ID: &str = "wowdbdefs-70862-v1";
+pub const WOWDBDEFS_70862_SOURCE_COMMIT: &str = "fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c";
+pub const WOWDBDEFS_70862_SOURCE_BLOB: &str = "f95528066d44e1b70ea6cd124a35a5a63685d384";
+pub const WOWDBDEFS_70862_SOURCE_SHA256: &str =
+    "f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a";
+pub const WOWDBDEFS_70862_FACTS_SHA256: &str =
+    "632cb38f8a62bcac4057ddf8dd7cc1b117137b8878875432eed294c340e8d72d";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogProvenance {
@@ -128,6 +139,13 @@ pub fn provenance(catalog_id: &str) -> Option<CatalogProvenance> {
             source_blob: WOWDBDEFS_70450_SOURCE_BLOB,
             source_sha256: WOWDBDEFS_70450_SOURCE_SHA256,
             facts_sha256: WOWDBDEFS_70450_FACTS_SHA256,
+        }),
+        WOWDBDEFS_70862_CATALOG_ID => Some(CatalogProvenance {
+            id: WOWDBDEFS_70862_CATALOG_ID,
+            source_commit: WOWDBDEFS_70862_SOURCE_COMMIT,
+            source_blob: WOWDBDEFS_70862_SOURCE_BLOB,
+            source_sha256: WOWDBDEFS_70862_SOURCE_SHA256,
+            facts_sha256: WOWDBDEFS_70862_FACTS_SHA256,
         }),
         _ => None,
     }
@@ -236,6 +254,7 @@ enum CatalogSource {
     WowDbDefs70374,
     WowDbDefs70425,
     WowDbDefs70450,
+    WowDbDefs70862,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +276,7 @@ impl CatalogTable {
             CatalogSource::WowDbDefs70374 => wowdbdefs_70374_generated::TABLES,
             CatalogSource::WowDbDefs70425 => wowdbdefs_70425_generated::TABLES,
             CatalogSource::WowDbDefs70450 => wowdbdefs_70450_generated::TABLES,
+            CatalogSource::WowDbDefs70862 => wowdbdefs_70862_generated::TABLES,
         }
     }
 
@@ -268,6 +288,7 @@ impl CatalogTable {
             CatalogSource::WowDbDefs70374 => WOWDBDEFS_70374_CATALOG_ID,
             CatalogSource::WowDbDefs70425 => WOWDBDEFS_70425_CATALOG_ID,
             CatalogSource::WowDbDefs70450 => WOWDBDEFS_70450_CATALOG_ID,
+            CatalogSource::WowDbDefs70862 => WOWDBDEFS_70862_CATALOG_ID,
         }
     }
 
@@ -311,6 +332,7 @@ pub fn tables_for(catalog_id: &str) -> Option<&'static [TableMetadata]> {
         WOWDBDEFS_70374_CATALOG_ID => Some(wowdbdefs_70374_generated::TABLES),
         WOWDBDEFS_70425_CATALOG_ID => Some(wowdbdefs_70425_generated::TABLES),
         WOWDBDEFS_70450_CATALOG_ID => Some(wowdbdefs_70450_generated::TABLES),
+        WOWDBDEFS_70862_CATALOG_ID => Some(wowdbdefs_70862_generated::TABLES),
         _ => None,
     }
 }
@@ -354,6 +376,10 @@ pub fn resolve_for(catalog_id: &str, name: &str) -> Result<Option<CatalogTable>,
         WOWDBDEFS_70450_CATALOG_ID => (
             CatalogSource::WowDbDefs70450,
             wowdbdefs_70450_generated::TABLES,
+        ),
+        WOWDBDEFS_70862_CATALOG_ID => (
+            CatalogSource::WowDbDefs70862,
+            wowdbdefs_70862_generated::TABLES,
         ),
         _ => return Ok(None),
     };

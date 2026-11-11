@@ -62,7 +62,7 @@ fn parse(args: Vec<OsString>) -> Result<Options, ()> {
             }
             "--build" if build.is_none() => {
                 let parsed = value.to_str().ok_or(())?.parse::<u32>().map_err(|_| ())?;
-                if ![70374, 70425, 70450].contains(&parsed) {
+                if ![70374, 70425, 70450, 70862].contains(&parsed) {
                     return Err(());
                 }
                 build = Some(parsed);
@@ -258,6 +258,7 @@ fn admit(client: &Path, build: u32) -> Result<u32, Error> {
         70374 => forever_casc::admit_db2_70374(client),
         70425 => forever_casc::admit_db2_70425(client),
         70450 => forever_casc::admit_db2_70450(client),
+        70862 => forever_casc::admit_db2_70862(client),
         _ => Err(Error::UnsupportedClient),
     }
 }
@@ -279,6 +280,7 @@ fn open_store(client: &Path, locale: Locale, build: u32) -> Result<LocalStore, E
         70374 => LocalStore::open_db2_70374(client, options).map_err(Error::LocalStore),
         70425 => LocalStore::open_db2_70425(client, options).map_err(Error::LocalStore),
         70450 => LocalStore::open_db2_70450(client, options).map_err(Error::LocalStore),
+        70862 => LocalStore::open_db2_70862(client, options).map_err(Error::LocalStore),
         _ => Err(Error::UnsupportedClient),
     }
 }
@@ -300,6 +302,7 @@ fn read_available(
         70374 => store.read_file_data_id_available_with_limit(id, cap),
         70425 => store.read_file_data_id_available_70425_with_limit(id, cap),
         70450 => store.read_file_data_id_available_70450_with_limit(id, cap),
+        70862 => store.read_file_data_id_available_70862_with_limit(id, cap),
         _ => return Err("unsupported_client"),
     }
     .map_err(|error| error.code())
@@ -359,6 +362,7 @@ fn read_map_rows(
         70374 => availability::read_map_70374(source).map(|_| ()),
         70425 => availability::read_map_70425(source).map(|_| ()),
         70450 => availability::read_map_70450(source).map(|_| ()),
+        70862 => availability::read_map_70862(source).map(|_| ()),
         _ => unreachable!(),
     }
 }
@@ -377,6 +381,7 @@ fn read_vmap_map_rows(
         70374 => availability::read_vmap_maps_70374(source),
         70425 => availability::read_vmap_maps_70425(source),
         70450 => availability::read_vmap_maps_70450(source),
+        70862 => availability::read_vmap_maps_70862(source),
         _ => unreachable!(),
     }
 }
@@ -570,6 +575,7 @@ fn source_results(
                     70374 => availability::read_gameobject_display_info_70374(source).map(|_| ()),
                     70425 => availability::read_gameobject_display_info_70425(source).map(|_| ()),
                     70450 => availability::read_gameobject_display_info_70450(source).map(|_| ()),
+                    70862 => availability::read_gameobject_display_info_70862(source).map(|_| ()),
                     _ => unreachable!(),
                 },
             ),
@@ -587,6 +593,7 @@ fn source_results(
                     70374 => terrain_sources::read_liquid_materials(bytes).map(|_| ()),
                     70425 => terrain_sources::read_liquid_materials_70425(bytes).map(|_| ()),
                     70450 => terrain_sources::read_liquid_materials_70450(bytes).map(|_| ()),
+                    70862 => terrain_sources::read_liquid_materials_70862(bytes).map(|_| ()),
                     _ => unreachable!(),
                 },
             ),
@@ -599,6 +606,7 @@ fn source_results(
                     70374 => terrain_sources::read_liquid_types(bytes).map(|_| ()),
                     70425 => terrain_sources::read_liquid_types_70425(bytes).map(|_| ()),
                     70450 => terrain_sources::read_liquid_types_70450(bytes).map(|_| ()),
+                    70862 => terrain_sources::read_liquid_types_70862(bytes).map(|_| ()),
                     _ => unreachable!(),
                 },
             ),

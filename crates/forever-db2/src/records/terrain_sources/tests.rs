@@ -7,6 +7,8 @@ use crate::terrain_sources::{self as terrain, Collected, RecordCopy, Role};
 mod target_70425_tests;
 #[path = "target_70450_tests.rs"]
 mod target_70450_tests;
+#[path = "target_70862_tests.rs"]
+mod target_70862_tests;
 
 fn table(name: &str) -> CharacterTable {
     CharacterTable::from_catalog(name).unwrap().unwrap()

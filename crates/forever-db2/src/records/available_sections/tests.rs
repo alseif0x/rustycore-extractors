@@ -1343,3 +1343,5 @@ fn structural_70450_rejects_sparse_parent_and_policy_limit_shapes() {
 mod target_70425_tests;
 #[path = "target_70450_tests.rs"]
 mod target_70450_tests;
+#[path = "target_70862_tests.rs"]
+mod target_70862_tests;

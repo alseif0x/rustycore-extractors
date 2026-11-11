@@ -4,6 +4,9 @@ use std::path::Path;
 #[cfg(not(windows))]
 use std::{fs::File, io::Read};
 pub const PRODUCT: &str = "wow_classic_beta";
+/// Product code declared by the installed Forever client from build 70862;
+/// selected only by the explicit 70862 admission, never by older selectors.
+pub const PRODUCT_70862: &str = "wowf";
 pub const SUPPORTED_CLIENTS: &[(&str, u32)] = &[
     ("1.60.1.70170", 70170),
     ("1.60.1.70205", 70205),
@@ -42,7 +45,27 @@ pub fn admit_db2_70450(client: &Path) -> Result<u32, Error> {
 #[cfg(target_os = "linux")]
 pub(crate) const DB2_70450_CLIENTS: &[(&str, u32)] = &[("1.60.1.70450", 70450)];
 
+/// Separate opt-in Linux build70862 metadata admission for the `wowf` product
+/// row; no component acceptance and no older-build acceptance is transferred.
+#[cfg(target_os = "linux")]
+pub fn admit_db2_70862(client: &Path) -> Result<u32, Error> {
+    admit_selected_for(client, PRODUCT_70862, |info| {
+        parse_supported_for(info, PRODUCT_70862, DB2_70862_CLIENTS)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const DB2_70862_CLIENTS: &[(&str, u32)] = &[("1.60.1.70862", 70862)];
+
 fn admit_selected(client: &Path, select: fn(&str) -> Result<u32, Error>) -> Result<u32, Error> {
+    admit_selected_for(client, PRODUCT, select)
+}
+
+fn admit_selected_for(
+    client: &Path,
+    product: &str,
+    select: fn(&str) -> Result<u32, Error>,
+) -> Result<u32, Error> {
     #[cfg(windows)]
     let bytes = {
         use forever_platform::{
@@ -78,13 +101,18 @@ fn admit_selected(client: &Path, select: fn(&str) -> Result<u32, Error>) -> Resu
     };
     let info = std::str::from_utf8(&bytes).map_err(|_| Error::Metadata)?;
     let build = select(info)?;
-    native_shape(info)?;
+    native_shape_for(info, product)?;
     Ok(build)
 }
 
 // CascFiles.cpp::ParseFile_BuildInfo indexes exact typed columns and calls
 // strcmp on Active without a null check. Reject malformed metadata BEFORE FFI.
+#[cfg(test)]
 fn native_shape(info: &str) -> Result<(), Error> {
+    native_shape_for(info, PRODUCT)
+}
+
+fn native_shape_for(info: &str, product: &str) -> Result<(), Error> {
     if info.contains('\0') {
         return Err(Error::Metadata);
     }
@@ -118,7 +146,7 @@ fn native_shape(info: &str) -> Result<(), Error> {
         {
             return Err(Error::Metadata);
         }
-        if row[indexes[0]] == PRODUCT && row[indexes[1]] == "1" {
+        if row[indexes[0]] == product && row[indexes[1]] == "1" {
             for index in &indexes[3..5] {
                 let key = row[*index].as_bytes();
                 if key.len() != 32 || !key.iter().all(u8::is_ascii_hexdigit) {
@@ -138,6 +166,14 @@ fn parse(info: &str) -> Result<u32, Error> {
 }
 
 fn parse_supported(info: &str, supported: &[(&str, u32)]) -> Result<u32, Error> {
+    parse_supported_for(info, PRODUCT, supported)
+}
+
+fn parse_supported_for(
+    info: &str,
+    product_name: &str,
+    supported: &[(&str, u32)],
+) -> Result<u32, Error> {
     let mut lines = info.lines();
     let fields: Vec<_> = lines
         .next()
@@ -165,7 +201,9 @@ fn parse_supported(info: &str, supported: &[(&str, u32)]) -> Result<u32, Error> 
         if row.len() != fields.len() {
             return Err(Error::Metadata);
         }
-        if row[product] == PRODUCT && row[active] == "1" && selected.replace(row[version]).is_some()
+        if row[product] == product_name
+            && row[active] == "1"
+            && selected.replace(row[version]).is_some()
         {
             return Err(Error::AmbiguousClient);
         }
@@ -266,3 +304,7 @@ mod bootstrap_70425_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "admission/bootstrap_70450_tests.rs"]
 mod bootstrap_70450_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "admission/bootstrap_70862_tests.rs"]
+mod bootstrap_70862_tests;

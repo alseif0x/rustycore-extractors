@@ -21,6 +21,7 @@ pub(crate) enum Target {
     Build70374,
     Build70425,
     Build70450,
+    Build70862,
 }
 impl Target {
     const fn catalog_id(self) -> &'static str {
@@ -28,6 +29,7 @@ impl Target {
             Self::Build70374 => super::catalog::WOWDBDEFS_70374_CATALOG_ID,
             Self::Build70425 => super::catalog::WOWDBDEFS_70425_CATALOG_ID,
             Self::Build70450 => super::catalog::WOWDBDEFS_70450_CATALOG_ID,
+            Self::Build70862 => super::catalog::WOWDBDEFS_70862_CATALOG_ID,
         }
     }
 }

@@ -14,27 +14,53 @@ const COLUMNS: [&str; 6] = [
 ];
 
 pub(super) fn parse(bytes: &[u8], max_rows: usize) -> Result<AdmittedBuild, Error> {
-    parse_supported(bytes, max_rows, SUPPORTED_CLIENTS)
+    parse_supported(bytes, max_rows, PRODUCT, SUPPORTED_CLIENTS)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn parse_db2_70374(bytes: &[u8], max_rows: usize) -> Result<AdmittedBuild, Error> {
-    parse_supported(bytes, max_rows, crate::admission::DB2_70374_CLIENTS)
+    parse_supported(
+        bytes,
+        max_rows,
+        PRODUCT,
+        crate::admission::DB2_70374_CLIENTS,
+    )
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn parse_db2_70425(bytes: &[u8], max_rows: usize) -> Result<AdmittedBuild, Error> {
-    parse_supported(bytes, max_rows, crate::admission::DB2_70425_CLIENTS)
+    parse_supported(
+        bytes,
+        max_rows,
+        PRODUCT,
+        crate::admission::DB2_70425_CLIENTS,
+    )
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn parse_db2_70450(bytes: &[u8], max_rows: usize) -> Result<AdmittedBuild, Error> {
-    parse_supported(bytes, max_rows, crate::admission::DB2_70450_CLIENTS)
+    parse_supported(
+        bytes,
+        max_rows,
+        PRODUCT,
+        crate::admission::DB2_70450_CLIENTS,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn parse_db2_70862(bytes: &[u8], max_rows: usize) -> Result<AdmittedBuild, Error> {
+    parse_supported(
+        bytes,
+        max_rows,
+        crate::admission::PRODUCT_70862,
+        crate::admission::DB2_70862_CLIENTS,
+    )
 }
 
 fn parse_supported(
     bytes: &[u8],
     max_rows: usize,
+    product: &'static str,
     supported: &'static [(&'static str, u32)],
 ) -> Result<AdmittedBuild, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::BuildMetadata)?;
@@ -75,7 +101,7 @@ fn parse_supported(
         {
             return Err(Error::BuildMetadata);
         }
-        if row[indexes[0]] == PRODUCT && row[indexes[1]] == "1" {
+        if row[indexes[0]] == product && row[indexes[1]] == "1" {
             if selected.is_some() {
                 return Err(Error::AmbiguousClient);
             }
@@ -101,7 +127,7 @@ fn parse_supported(
         .map_err(|_| Error::Limit)?;
     owned_tags.push_str(tags);
     Ok(AdmittedBuild {
-        product: PRODUCT,
+        product,
         version,
         build: *build,
         build_key: hash(build_key)?,

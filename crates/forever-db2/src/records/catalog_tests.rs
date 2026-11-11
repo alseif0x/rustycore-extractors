@@ -1547,3 +1547,156 @@ fn build_70450_registration_does_not_inherit_other_target_raw_allowlists() {
         );
     }
 }
+
+// Authored 2026-11-11: build-70862 catalog registration controls; synthetic only.
+#[test]
+fn build_70862_catalog_has_independent_provenance_and_only_spell_duration_differs() {
+    let source = provenance(WOWDBDEFS_70862_CATALOG_ID).unwrap();
+    assert_eq!(source.id, "wowdbdefs-70862-v1");
+    assert_eq!(
+        source.source_commit,
+        "fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c"
+    );
+    assert_eq!(
+        source.source_blob,
+        "f95528066d44e1b70ea6cd124a35a5a63685d384"
+    );
+    assert_eq!(
+        source.source_sha256,
+        "f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a"
+    );
+    assert_eq!(
+        source.facts_sha256,
+        "632cb38f8a62bcac4057ddf8dd7cc1b117137b8878875432eed294c340e8d72d"
+    );
+    assert_ne!(source, provenance(WOWDBDEFS_70450_CATALOG_ID).unwrap());
+
+    let current = tables_for(WOWDBDEFS_70862_CATALOG_ID).unwrap();
+    let previous = tables_for(WOWDBDEFS_70450_CATALOG_ID).unwrap();
+    assert_eq!(current.len(), 1161);
+    assert_eq!(previous.len(), current.len());
+    assert!(current.windows(2).all(|pair| pair[0].name < pair[1].name));
+    let mut ids = BTreeSet::new();
+    let mut changed = Vec::new();
+    for (old, new) in previous.iter().zip(current) {
+        assert!(ids.insert(new.file_data_id));
+        assert_eq!(old.name, new.name);
+        assert_eq!(old.file_data_id, new.file_data_id);
+        assert_eq!(old.table_hash, new.table_hash);
+        assert!(new.shape_compatible());
+        let same = old.other_layout_hashes == new.other_layout_hashes
+            && old.layout_hash == new.layout_hash
+            && old.index == new.index
+            && old.parent_index == new.parent_index
+            && old.field_count == new.field_count
+            && old.file_field_count == new.file_field_count
+            && old.fields == new.fields
+            && old.blockers == new.blockers
+            && old.decode_fields == new.decode_fields;
+        if !same {
+            changed.push(new.name);
+        }
+        let previous_handle = resolve_for(WOWDBDEFS_70450_CATALOG_ID, new.name)
+            .unwrap()
+            .unwrap();
+        let current_handle = resolve_for(WOWDBDEFS_70862_CATALOG_ID, new.name)
+            .unwrap()
+            .unwrap();
+        assert_ne!(previous_handle, current_handle);
+        assert_eq!(current_handle.catalog_id(), WOWDBDEFS_70862_CATALOG_ID);
+        assert!(std::ptr::eq(current_handle.metadata(), new));
+    }
+    // The pinned public sources differ for this target in exactly one table.
+    assert_eq!(changed, ["SpellDuration"]);
+    let duration = resolve_for(WOWDBDEFS_70862_CATALOG_ID, "SpellDuration")
+        .unwrap()
+        .unwrap()
+        .metadata();
+    assert_eq!(duration.layout_hash, 0x4FDF0951);
+    assert_eq!((duration.field_count, duration.file_field_count), (4, 4));
+    let old_duration = resolve_for(WOWDBDEFS_70450_CATALOG_ID, "SpellDuration")
+        .unwrap()
+        .unwrap()
+        .metadata();
+    assert_eq!(old_duration.layout_hash, 0xA931BD2B);
+    assert_eq!(old_duration.field_count, 3);
+
+    assert!(supports(WOWDBDEFS_70862_CATALOG_ID));
+    assert_eq!(
+        resolve_for(WOWDBDEFS_70862_CATALOG_ID, "UnknownSyntheticTable"),
+        Ok(None)
+    );
+    assert!(!supports("wowdbdefs-70862-v2"));
+    assert_eq!(provenance("wowdbdefs-70862-v2"), None);
+    assert_eq!(tables().len(), 1126);
+}
+
+#[test]
+fn build_70862_explicit_registration_keeps_identity_and_decoder_gates_closed() {
+    for name in ["Map", "GameObjectDisplayInfo", "TactKey", "TactKeyLookup"] {
+        let table = CharacterTable::from_catalog_id(WOWDBDEFS_70862_CATALOG_ID, name)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            table,
+            CharacterTable::from_catalog_id(WOWDBDEFS_70450_CATALOG_ID, name)
+                .unwrap()
+                .unwrap()
+        );
+        let metadata = resolve_for(WOWDBDEFS_70862_CATALOG_ID, name)
+            .unwrap()
+            .unwrap()
+            .metadata();
+        let (data, expected, _) = fixture_70450(metadata, table);
+        assert_eq!(
+            DecodedTable::read(&data, table).unwrap().rows()[&7],
+            expected
+        );
+        for offset in [140, 152, 156, 176] {
+            let mut invalid = data.clone();
+            let old = u32::from_le_bytes(invalid[offset..offset + 4].try_into().unwrap());
+            put32(&mut invalid, offset, old ^ 1);
+            assert_eq!(
+                DecodedTable::read(&invalid, table).err(),
+                Some(RecordError::Schema),
+                "{name}@{offset}"
+            );
+        }
+    }
+    assert_eq!(
+        CharacterTable::from_catalog_id("wowdbdefs-70862-v2", "Map")
+            .unwrap_err()
+            .name,
+        "unknown_catalog"
+    );
+}
+
+#[test]
+fn build_70862_registration_does_not_inherit_other_target_raw_allowlists() {
+    for name in [
+        "CollectableSourceEncounterSparse",
+        "CollectableSourceQuestSparse",
+        "CollectableSourceVendorSparse",
+    ] {
+        let data = if name == "CollectableSourceVendorSparse" {
+            vendor_sparse_parent_fixture()
+        } else {
+            empty_sparse_parent_fixture(name)
+        };
+        let table = CharacterTable::from_catalog_id(WOWDBDEFS_70862_CATALOG_ID, name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            DecodedTable::read(&data, table).err(),
+            Some(RecordError::Unsupported)
+        );
+        assert_eq!(
+            DecodedTable::validate_catalog_raw_source_bytes(
+                &data,
+                WOWDBDEFS_70862_CATALOG_ID,
+                name
+            ),
+            Err(RecordError::Unsupported)
+        );
+    }
+}

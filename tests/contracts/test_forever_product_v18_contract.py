@@ -164,9 +164,8 @@ class ProductV18Contract(unittest.TestCase):
             "cargo test --offline --locked -p forever-extractor --test product_v18_cli --no-default-features -- --test-threads=1",
             step["run"].splitlines(),
         )
-        readme = (ROOT / "README.md").read_text()
-        self.assertIn("Product v18 separately admits", readme)
-        self.assertIn("docs/forever-product-v18.md", readme)
+        # The README no longer enumerates revisions; the scope guide must exist.
+        self.assertTrue((ROOT / "docs/forever-product-v18.md").is_file())
 
 
 if __name__ == "__main__":

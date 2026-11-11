@@ -123,7 +123,7 @@ class WindowsConsumersContract(unittest.TestCase):
         self.assertIn('const MAX_BUILD_INFO: u64 = 256 * 1024;', source)
         self.assertEqual(self.c['casc']['build_info_bytes'], 256 * 1024)
         self.assertEqual(self.c['casc']['builds'], [70170, 70205])
-        self.assertIn('native_shape(info)?;', source)
+        self.assertIn('native_shape_for(info, product)?;', source)
 
     def test_input_keys_keep_opaque_retained_lease_and_existing_key_limit(self):
         source = self.sources['input_windows']

@@ -376,6 +376,8 @@ enum BootstrapTarget {
     Db2Build70425,
     #[cfg(target_os = "linux")]
     Db2Build70450,
+    #[cfg(target_os = "linux")]
+    Db2Build70862,
 }
 
 impl LocalStore {
@@ -494,6 +496,14 @@ impl LocalStore {
         Self::open_inner(client, options, None, BootstrapTarget::Db2Build70450)
     }
 
+    /// Explicit Linux70862 bootstrap with disabled supplied keys. It selects the
+    /// `wowf` product row; raw reads authenticate bytes and this does not admit
+    /// a DB2/component/product profile.
+    #[cfg(target_os = "linux")]
+    pub fn open_db2_70862(client: &Path, options: OpenOptions) -> Result<Self, Error> {
+        Self::open_inner(client, options, None, BootstrapTarget::Db2Build70862)
+    }
+
     /// Explicit supplied-key Linux build70450 bootstrap. The product revision
     /// decides whether this capability is admitted; disabled revisions continue
     /// to call `open_db2_70450` and reject caller-supplied keys.
@@ -550,6 +560,10 @@ impl LocalStore {
             #[cfg(target_os = "linux")]
             BootstrapTarget::Db2Build70450 => {
                 build_info::parse_db2_70450(&build_bytes, limits.max_build_info_rows)?
+            }
+            #[cfg(target_os = "linux")]
+            BootstrapTarget::Db2Build70862 => {
+                build_info::parse_db2_70862(&build_bytes, limits.max_build_info_rows)?
             }
         };
         budget.retain(build.tags.capacity())?;

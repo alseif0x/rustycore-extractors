@@ -134,10 +134,8 @@ class ProductV21Contract(unittest.TestCase):
         self.assertIn("local_store_no_verified_encoding", navigation_tests)
         self.assertIn("file_unavailable", navigation_tests)
         self.assertIn("verify_70450", load)
-        readme = (root / "README.md").read_text()
         guide = (root / "docs/forever-product-v21.md").read_text()
         workflow = (root / ".github/workflows/forever-rust.yml").read_text()
-        self.assertIn("[Product v21 scope](docs/forever-product-v21.md)", readme)
         self.assertIn("no real-client navigation evidence", guide)
         self.assertIn("Check product v21 contract and synthetic CLI", workflow)
 
