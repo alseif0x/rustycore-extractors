@@ -157,3 +157,85 @@ fn available70862_keeps_hole_and_schema_gates_closed() {
         Some(RecordError::Bounds)
     );
 }
+
+// The build-70862 v58 table policy uses this build's own demonstrated shapes.
+#[test]
+fn structural_70862_item_section_budget_is_scoped_and_bounded() {
+    for section_count in [17usize, 18] {
+        let specs = (0..section_count)
+            .map(|index| source_spec("Map", &[index as u32], 1))
+            .collect();
+        let mut tact = vec![true; section_count];
+        tact[0] = false;
+        let mut input = fixture("Map", specs, &tact);
+        zero_tact_payloads(&mut input);
+        if section_count == 17 {
+            assert_eq!(
+                available::read_structure_70862(&input).err(),
+                Some(RecordError::Limit)
+            );
+            assert_eq!(
+                available::read_structure_70862_for_table(&input, "Map").err(),
+                Some(RecordError::Limit)
+            );
+            let facts = available::read_structure_70862_for_table(&input, "Item").unwrap();
+            assert_eq!(facts.sections.len(), 17);
+            assert_eq!(facts.tact_payload_sizes.len(), 16);
+        } else {
+            assert_eq!(
+                available::read_structure_70862_for_table(&input, "Item").err(),
+                Some(RecordError::Limit)
+            );
+        }
+    }
+}
+
+#[test]
+fn structural_70862_table_value_budgets_are_exact_and_scoped() {
+    fn value_fixture(records: usize, fields: usize) -> Input {
+        let file_offset = HEADER + SECTION + fields * 4;
+        let mut data = vec![0; file_offset];
+        data[..4].copy_from_slice(b"WDC5");
+        for (at, value) in [
+            (4, 5),
+            (136, records as u32),
+            (140, fields as u32),
+            (144, 1),
+            (176, fields as u32),
+            (200, 1),
+            (HEADER + 8, file_offset as u32),
+            (HEADER + 12, records as u32),
+        ] {
+            put32(&mut data, at, value);
+        }
+        data.resize(file_offset + records, 0);
+        Input {
+            data,
+            holes: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        }
+    }
+
+    for (table, records, fields) in [
+        ("ItemSparse", 19_330usize, 68usize),
+        ("SpellEffect", 44_371, 29),
+    ] {
+        for (extra, admitted) in [(0usize, true), (1, false)] {
+            let input = value_fixture(records + extra, fields);
+            assert_eq!(
+                available::read_structure_70862(&input).err(),
+                Some(RecordError::Limit)
+            );
+            assert_eq!(
+                available::read_structure_70862_for_table(&input, "Item").err(),
+                Some(RecordError::Limit)
+            );
+            let result = available::read_structure_70862_for_table(&input, table);
+            if admitted {
+                assert_eq!(result.unwrap().sections.len(), 1);
+            } else {
+                assert_eq!(result.err(), Some(RecordError::Limit));
+            }
+        }
+    }
+}

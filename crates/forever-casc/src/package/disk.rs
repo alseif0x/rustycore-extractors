@@ -671,10 +671,15 @@ impl Run {
             let db2 = Component::Db2.bit();
             let db2_terrain = db2 | Component::Terrain.bit();
             let db2_collision = db2 | Component::Collision.bit();
-            if self.context.build != 70450
-                || ![db2, db2_terrain, db2_collision, db2_terrain | db2_collision]
-                    .contains(&self.context.components)
-            {
+            // Build 70862 admits only the v58 DB2-only mask; the context has
+            // already closed every other 70862 component set.
+            let admitted = match self.context.build {
+                70450 => [db2, db2_terrain, db2_collision, db2_terrain | db2_collision]
+                    .contains(&self.context.components),
+                70862 => self.context.components == db2,
+                _ => false,
+            };
+            if !admitted {
                 return Err(Error::Component);
             }
             validate_partial_encrypted_table_parts(path, sections)?;

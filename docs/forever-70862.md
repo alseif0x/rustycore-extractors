@@ -67,6 +67,7 @@ and the unchanged ADT/WDT/M2/WMO wire-format assumption is unproven for it.
 
 ## Remaining work
 
-The next increment is a 70862 product revision: plan/contract binding, the
-product-name and catalog bindings of the package and verifier, and its own real
-`inspect`/`extract`/`verify` acceptance, starting with the DB2 component.
+[Product v58](forever-product-v58.md) builds on this foundation and has real
+DB2 package acceptance for build 70862. The next increment is a 70862 revision
+for GameTables and cameras, then terrain, collision and navigation, each with
+its own real acceptance.

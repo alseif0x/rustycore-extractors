@@ -18,6 +18,7 @@ pub enum PublicationProfile {
     Build70450CollisionProvidedKeysV1,
     Build70450Db2OnlyV1,
     Build70450Db2PartialV1,
+    Build70862Db2PartialV1,
     Build70450Db2ProvidedKeysV1,
     Build70450Db2GtCamerasV1,
     Build70450NavigationV1,
@@ -324,6 +325,30 @@ impl PublicationProfile {
                 || budget.vmo_bytes > 512 * 1024 * 1024
             {
                 return Err("product_plan_disk_budget");
+            }
+            return Ok(());
+        }
+        if self == Self::Build70862Db2PartialV1 {
+            if plan.build != 70862 {
+                return Err("product_plan_build");
+            }
+            if plan.schema_catalog != SchemaCatalog::WowDbDefs70862V1 {
+                return Err("product_plan_schema_catalog");
+            }
+            if plan.components != Component::Db2.bit()
+                || !matches!(plan.collision_storage, CollisionStorage::Resident)
+                || plan.decryption != super::Decryption::Disabled
+                || plan.map_domain.is_some()
+                || plan.terrain != Selection::None
+                || plan.navigation != Selection::None
+                || plan.offmesh.is_some()
+                || !plan.pack
+                || plan.big_base_unit
+                || plan.skip_liquids
+                || plan.maximum_slope != 55
+                || plan.non_steep_slope != 55
+            {
+                return Err("product_plan_component_scope");
             }
             return Ok(());
         }
@@ -737,6 +762,7 @@ impl PublicationProfile {
             | Self::Build70450CompatibleCollisionV1
             | Self::Build70450CollisionProvidedKeysV1
             | Self::Build70450Db2PartialV1
+            | Self::Build70862Db2PartialV1
             | Self::Build70450PartialCatalogTerrainV1
             | Self::Build70450CompatibleTerrainV1
             | Self::Build70450NavigationV1

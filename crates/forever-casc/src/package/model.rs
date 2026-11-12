@@ -54,7 +54,7 @@ pub struct Context {
 }
 impl Context {
     pub fn validate(self) -> Result<(), Error> {
-        if ![70170, 70205, 70338, 70374, 70425, 70450].contains(&self.build)
+        if ![70170, 70205, 70338, 70374, 70425, 70450, 70862].contains(&self.build)
             || self.components == 0
             || self.components & !63 != 0
             || [self.source_sha256, self.plan_sha256, self.producer_sha256].contains(&[0; 32])
@@ -85,9 +85,13 @@ impl Context {
                 Component::Navigation.bit(),
             ]
             .contains(&self.components),
+            // Build 70862 admits only the v58 DB2 (1) revision.
+            70862 => self.components == Component::Db2.bit(),
             _ => true,
         };
-        if [70425, 70450].contains(&self.build) && (!product_scope || !cfg!(target_os = "linux")) {
+        if [70425, 70450, 70862].contains(&self.build)
+            && (!product_scope || !cfg!(target_os = "linux"))
+        {
             return Err(Error::Context);
         }
         if self.build == 70374
@@ -797,6 +801,34 @@ pub(super) fn manifest_fact_with_partial_declarations(
         bytes,
         sha256: hash.finish(),
     })
+}
+
+#[cfg(test)]
+mod product70862_context_tests {
+    use super::*;
+    #[test]
+    fn context70862_is_exact_linux_db2_mask_only() {
+        let c = Context {
+            build: 70862,
+            locale: crate::Locale::EsEs,
+            source_sha256: [1; 32],
+            plan_sha256: [2; 32],
+            producer_sha256: [3; 32],
+            components: Component::Db2.bit(),
+        };
+        assert_eq!(c.validate().is_ok(), cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(Context::parse(&c.json()).unwrap(), c);
+        }
+        for components in 0..=u8::MAX {
+            let expected = cfg!(target_os = "linux") && components == Component::Db2.bit();
+            assert_eq!(
+                Context { components, ..c }.validate().is_ok(),
+                expected,
+                "mask {components}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

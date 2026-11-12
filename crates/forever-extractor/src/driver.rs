@@ -286,7 +286,20 @@ fn open_inner(
         root_layout: plan.root_layout,
         limits: Default::default(),
     };
-    let mut store = if plan.is_v15()
+    let mut store = if plan.is_v58() {
+        #[cfg(target_os = "linux")]
+        {
+            if forever_casc::admit_db2_70862(client).map_err(|e| Error::from(e.code()))? != 70862 {
+                return Err("product_build_mismatch".into());
+            }
+            // v58 disables decryption; supplied keys were rejected above.
+            LocalStore::open_db2_70862(client, options)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err("product_platform".into());
+        }
+    } else if plan.is_v15()
         || plan.is_v16()
         || plan.is_v17()
         || plan.is_v18()
@@ -422,6 +435,7 @@ pub fn admit(plan: &Plan) -> Result<(), Error> {
         || plan.is_v20()
         || plan.is_v21()
         || plan.is_v24()
+        || plan.is_v58()
     {
         return Err("product_platform".into());
     }
@@ -1443,10 +1457,17 @@ fn partial_db2_declarations(
     if !partial_db2_table_admitted(plan, table_name) {
         return Err("product_partial_profile".into());
     }
-    let facts = forever_db2::availability::read_structure_70450_for_table(
-        &CompleteDb2Source(bytes),
-        table_name,
-    )
+    let facts = if plan.is_v58() {
+        forever_db2::availability::read_structure_70862_for_table(
+            &CompleteDb2Source(bytes),
+            table_name,
+        )
+    } else {
+        forever_db2::availability::read_structure_70450_for_table(
+            &CompleteDb2Source(bytes),
+            table_name,
+        )
+    }
     .map_err(|error| Error::from(error.code()))?;
     validate_v26_partial_coverage(&facts, coverage, &frames)
         .map_err(|_| Error::from("product_partial_section_count"))?;
@@ -1480,6 +1501,7 @@ fn publish_v26_db2_table(
     section_total: &mut usize,
 ) -> Result<(), Error> {
     if !plan.is_v26()
+        && !plan.is_v58()
         && !plan.is_v27()
         && !plan.is_v28()
         && !plan.is_v29()
@@ -1527,6 +1549,7 @@ fn publish_v26_db2_table(
 fn admit_partial_manifest_scope(plan: &Plan, run: &mut Run) -> Result<(), Error> {
     if !plan.is_v25()
         && !plan.is_v26()
+        && !plan.is_v58()
         && !plan.is_v27()
         && !plan.is_v28()
         && !plan.is_v29()
@@ -1601,6 +1624,7 @@ fn db2(
         };
         if ((plan.is_v50() || plan.is_v51()) && partial_db2_table_admitted(plan, &entry.name))
             || plan.is_v26()
+            || plan.is_v58()
             || plan.is_v27()
             || plan.is_v28()
             || plan.is_v29()
@@ -1628,8 +1652,12 @@ fn db2(
         {
             #[cfg(target_os = "linux")]
             {
-                let source = match store.read_file_data_id_available_70450_with_limit(entry.id, cap)
-                {
+                let available = if plan.is_v58() {
+                    store.read_file_data_id_available_70862_with_limit(entry.id, cap)
+                } else {
+                    store.read_file_data_id_available_70450_with_limit(entry.id, cap)
+                };
+                let source = match available {
                     Ok(source) => source,
                     Err(error) => {
                         if let forever_casc::local_store::availability::Error::Store(store_error) =
@@ -1863,6 +1891,7 @@ fn db2_read_limit(plan: &Plan, total: u64) -> Result<u64, Error> {
         return db2_remaining(total);
     }
     if plan.is_v26()
+        || plan.is_v58()
         || plan.is_v27()
         || plan.is_v28()
         || plan.is_v29()
@@ -2219,6 +2248,9 @@ mod offmesh_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "driver/v26_tests.rs"]
 mod v26_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "driver/v58_tests.rs"]
+mod v58_tests;
 
 #[cfg(test)]
 mod platform_tests;

@@ -328,7 +328,8 @@ fn run(contract: &mut &'static str) -> Result<String, Error> {
         forever_extractor::plan::SchemaCatalog::WowDbDefs70338V1
         | forever_extractor::plan::SchemaCatalog::WowDbDefs70374V1
         | forever_extractor::plan::SchemaCatalog::WowDbDefs70425V1
-        | forever_extractor::plan::SchemaCatalog::WowDbDefs70450V1 => {
+        | forever_extractor::plan::SchemaCatalog::WowDbDefs70450V1
+        | forever_extractor::plan::SchemaCatalog::WowDbDefs70862V1 => {
             format!(",\"schema_catalog\":\"{}\"", plan.schema_catalog.id())
         }
     };

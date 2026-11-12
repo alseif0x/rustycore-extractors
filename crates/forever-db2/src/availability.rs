@@ -312,6 +312,34 @@ pub fn read_structure_70450_for_table(
     )
 }
 
+/// Validate only bounded WDC5 structure for the explicit 70862 target. This
+/// is a separate gate: no 70450 structural acceptance is transferred.
+pub fn read_structure_70862(input: &impl Source) -> Result<StructuralFacts, RecordError> {
+    available_sections::read_structure(input, available_sections::Target::Build70862)
+}
+
+/// The closed v58 table policy for build 70862. Every table starts from the
+/// generic bounds; a wider exact shape is admitted only for the three tables
+/// whose build-70862 structure the recorded v58 real attempt demonstrated.
+/// These are this build's own counts, not the build-70450 v26 values.
+pub fn read_structure_70862_for_table(
+    input: &impl Source,
+    table_name: &str,
+) -> Result<StructuralFacts, RecordError> {
+    let (max_sections, max_values) = match table_name {
+        "Item" => (17, 1_000_000),
+        "ItemSparse" => (16, 1_314_440),
+        "SpellEffect" => (16, 1_286_759),
+        _ => (16, 1_000_000),
+    };
+    available_sections::read_structure_with_limits(
+        input,
+        available_sections::Target::Build70862,
+        max_sections,
+        max_values,
+    )
+}
+
 #[cfg(test)]
 mod vmap_capacity_tests {
     use super::*;

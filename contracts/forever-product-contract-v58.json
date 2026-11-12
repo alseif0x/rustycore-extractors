@@ -1,0 +1,200 @@
+{
+  "contract": "forever-product-v58",
+  "version": 58,
+  "publication_profile": "Build70862Db2PartialV1",
+  "builds": [
+    70862
+  ],
+  "reference": {
+    "product": "wowf",
+    "client_version": "1.60.1.70862",
+    "schema_source": "wowdev/WoWDBDefs pinned at fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c (CC-BY-SA-4.0), generated as wowdbdefs-70862-v1",
+    "native_reference": "none pinned for build 70862",
+    "comparison_performed": false,
+    "scope": "build 70862 only; no 70450/v26 or older acceptance transfer"
+  },
+  "platform": "linux",
+  "backend": "rust-local",
+  "offline": true,
+  "commands": [
+    "inspect",
+    "extract",
+    "resume",
+    "verify",
+    "verify-links"
+  ],
+  "plan": {
+    "encoding": "ASCII canonical TSV with final LF",
+    "ordered_keys": [
+      "forever-product",
+      "build",
+      "locale",
+      "index",
+      "root",
+      "schema-catalog",
+      "decryption",
+      "partial_encrypted_sections",
+      "components",
+      "terrain",
+      "pack",
+      "navigation",
+      "big-base-unit",
+      "skip-liquids",
+      "maximum-slope",
+      "non-steep-slope"
+    ],
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 1,
+    "components": [
+      "db2"
+    ],
+    "component_bits": {
+      "db2": 1,
+      "gt": 2,
+      "cameras": 4,
+      "maps": 8
+    },
+    "decryption": "disabled",
+    "keys": "refused",
+    "partial_encrypted_sections": "declared-skip, required",
+    "db2_entries": "1..=1161 exact catalog name/FileDataID pairs, alphabetical names and unique IDs",
+    "storage": "resident",
+    "terrain": [
+      "none"
+    ],
+    "navigation": [
+      "none"
+    ],
+    "map_domain": "absent",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "maximum_slope": 55,
+    "non_steep_slope": 55
+  },
+  "admission": {
+    "build": 70862,
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 1,
+    "collision_storage": "resident",
+    "decryption": "disabled",
+    "terrain": "none",
+    "navigation": "none",
+    "map_domain": "absent",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "slopes": [
+      55,
+      55
+    ],
+    "product": "wowf"
+  },
+  "package": {
+    "manifest": "forever-package.json with deterministic per-entry partial-section declarations",
+    "component_order": [
+      "db2"
+    ],
+    "db2_path": "dbc/<locale>/<table-name>.db2",
+    "partial_encrypted_sections_by_entry": "For each selected DB2 table with TACT-declared available-source sections, emit deterministic declarations [{lookup, frame_ordinal, decoded_size}]; a complete table has no declaration. The table path binds each declaration to its containing DB2 entry. One or more declarations may tile an extent; no one-frame-per-section assumption is made.",
+    "declaration_boundary": "The per-table package field is the existing forever-casc declaration, admitted for build 70862 only with the DB2-only mask 1. The v58 driver emits declarations only after build-70862 WDC5 structure and zero-fill validation. Offline verification checks exact per-entry declaration coverage and decoded sizes; no decryption is performed."
+  },
+  "limits": {
+    "max_db2_entries": 1161,
+    "db2_file_bytes": 16777216,
+    "db2_total_bytes": 17179869184,
+    "db2_sections": "Structural validation admits 16 total WDC5 sections per table, except Item with 17 total WDC5 sections (one ordinary section plus up to 16 TACT-declared sections). E-frame declarations use the existing CASC max_blte_frames limit of 65,536 per table and 18,576 total; one or more E frames must exactly tile each TACT extent.",
+    "db2_structural_values": "At most 1,000,000 declared values per table, except ItemSparse at 1,314,440 (19,330 records * 68 fields) and SpellEffect at 1,286,759 (44,371 records * 29 fields); one additional declared record in either exception rejects and every other table retains the default. These are build-70862 shapes demonstrated by the v58 real attempt, not the build-70450 values.",
+    "declaration_contents": [
+      "redacted lookup",
+      "frame ordinal",
+      "decoded size"
+    ],
+    "client_bytes_in_reports_or_repository": false
+  },
+  "source_policy": {
+    "db2": "Only the exact selected build-70862 catalog entries use the disabled-key available-source route of the wowf product row. Each resulting partial DB2 is bounded and checked against the build-70862 WDC5 structural policy before publication. Complete tables without partial frames retain Metadata and intrinsic DB2 validation during offline verification instead of the partial structural reader.",
+    "partial_sections": "Only authenticated available-source encrypted frames whose decoded coverage exactly tiles the containing selected DB2's ordered TACT-declared extents may be zero-filled and declared per table. Multiple frames per extent are admitted; frame ordinals and sizes must match coverage. Bounded WDC5 framing and zero-fill checks are mandatory; non-zero TACT-declared payload is product_partial_zerofill. No decryption or key material is admitted.",
+    "failure_policy": "A selected entry that fails source authentication, WDC5 framing, zero-fill validation, or a resource limit remains fatal; it is not silently omitted."
+  },
+  "verification": {
+    "scope": "offline package integrity, intrinsic selected-DB2 WDC5/zero-fill validation, and exact per-entry partial-section declaration matching",
+    "partial_decryption_claim": false,
+    "client_reads": false,
+    "full_extractor_complete": false,
+    "whole_client_db2_coverage": false,
+    "runtime_claim": false,
+    "format_parity_claim": false
+  },
+  "acceptance_matrix": [
+    {
+      "case": "canonical-profile",
+      "expect": "admit only build 70862, wowdbdefs-70862-v1, component mask 1, resident storage, disabled decryption, exact DB2-only options and mandatory declared-skip"
+    },
+    {
+      "case": "synthetic-plan-fixtures",
+      "expect": "accept canonical plans selecting one or multiple catalog entries; render and parse roundtrip without client data"
+    },
+    {
+      "case": "partial-plan-gate",
+      "expect": "reject a missing or misdeclared partial_encrypted_sections field with product_plan_partial_encrypted_sections"
+    },
+    {
+      "case": "scope-and-decryption",
+      "expect": "reject provided-salsa20-v1 and db2+maps with product_plan_component_scope; reject other builds/catalogs and any non-DB2 option"
+    },
+    {
+      "case": "catalog-limit",
+      "expect": "accept at most 1161 selected catalog entries and reject entry 1162"
+    },
+    {
+      "case": "build-separation",
+      "expect": "a v26 plan relabelled 58, a v58 plan with build 70450 or wowdbdefs-70450-v1, and a v26 plan with build 70862 or wowdbdefs-70862-v1 all reject; the package context admits build 70862 only with mask 1; a real v26 plan against the 70862 client fails unsupported_client"
+    },
+    {
+      "case": "partial-source-and-verification",
+      "expect": "synthetic driver publishes partial and complete tables with per-entry declarations; verification rejects non-zero TACT payload, missing/extra declarations, absent declared DB2 files, and missing selected DB2 files; synthetic checks use no real client data and perform no decryption"
+    },
+    {
+      "case": "item-total-section-policy",
+      "expect": "accept 17 total WDC5 sections only for Item with one ordinary section and at most 16 partial frames; 18 sections reject; other tables retain 16 total sections and no global ceiling changes"
+    },
+    {
+      "case": "item-sparse-value-policy",
+      "expect": "accept ItemSparse at exactly 1,314,440 declared values; one additional declared record rejects; non-exception tables retain the 1,000,000 default and no global ceiling changes"
+    },
+    {
+      "case": "spell-effect-value-policy",
+      "expect": "accept SpellEffect at exactly 1,286,759 declared values (44,371 records * 29 fields); one additional declared record rejects; non-exception tables retain the 1,000,000 default and no global ceiling changes"
+    },
+    {
+      "case": "first-real-attempt-blocker",
+      "expect": "retained: the first real extraction under the generic policy failed record_policy_limit at Item after 475 published tables; it is the demonstrated reason for the three exact build-70862 exceptions"
+    },
+    {
+      "case": "full-catalog-artifact-acceptance",
+      "expect": "the exact matching producer passes real inspect, extract, offline verify (with and without expected context) and verify-links for all 1,161 selected esES DB2 artifacts of the local wowf 1.60.1.70862 client: 1,054 complete and 107 declared partial tables with 488 zero-filled frames / 353,424 decoded bytes; no encrypted-section decoding, full-client, geometry, runtime or distribution acceptance"
+    }
+  ],
+  "legacy_preservation": {
+    "v26_contract": "forever-product-v26; Build70450Db2PartialV1; build 70450 only",
+    "v26_plan_grammar_unchanged": true,
+    "v26_acceptance_transferred_to_v58": false,
+    "older_revisions_unchanged": true
+  },
+  "boundary": {
+    "decryption": false,
+    "key_discovery_or_use": false,
+    "complete_db2_or_client_coverage": false,
+    "runtime_acceptance": false,
+    "format_parity": false,
+    "full_extractor_complete": false,
+    "windows": false,
+    "release_acceptance": false,
+    "gt_cameras_terrain_collision_navigation_for_70862": false,
+    "inspect_db2_and_census_for_70862": false
+  },
+  "full_extractor_complete": false
+}

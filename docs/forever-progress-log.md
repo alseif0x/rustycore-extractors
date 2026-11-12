@@ -7,6 +7,28 @@ the OpenCode section. Add new dated entries here.
 
 ## Part 1 — project-section checkpoints
 
+### 2026-11-12 — product v58: build-70862 DB2 package accepted on the real client
+
+Product v58 (`Build70862Db2PartialV1`, `wowdbdefs-70862-v1`, mask 1, disabled
+decryption) makes build 70862 reachable from a plan. It mirrors v26 as a
+separate gate; v26 and every build-70450 revision are unchanged and no
+acceptance transfers.
+
+The first real attempt failed `record_policy_limit` at `Item` under the generic
+structural policy. The build's own shapes were then admitted exactly: `Item` 17
+sections, `ItemSparse` 1,314,440 values, `SpellEffect` 1,286,759 values. The
+second attempt passed real `inspect`, `extract`, `verify` and `verify-links`
+for all 1,161 esES tables: 56,711,747 bytes, 1,054 complete and 107 declared
+partial tables, 488 zero-filled frames / 353,424 decoded bytes. A v26 plan
+against the same client fails `unsupported_client`. Hashes are in
+[the v58 document](forever-product-v58.md).
+Final closeout exits 0: 4,903 passed, zero failed, 31 ignored; 620 contract
+tests pass.
+
+Encrypted sections are declared, not decoded. GameTables, cameras, terrain,
+collision, navigation, runtime and distribution remain open for 70862; the next
+blocker is a 70862 GameTables/cameras revision.
+
 ### 2026-11-11 — explicit build-70862 foundation for product `wowf`
 
 The installed client now declares product `wowf`, version `1.60.1.70862`;

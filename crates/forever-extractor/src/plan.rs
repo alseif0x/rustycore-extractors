@@ -37,6 +37,7 @@ pub const MAX_70338_DB2_ENTRIES: usize = 1161;
 pub const MAX_70374_DB2_ENTRIES: usize = 1161;
 pub const MAX_70425_DB2_ENTRIES: usize = 1161;
 pub const MAX_70450_DB2_ENTRIES: usize = 1161;
+pub const MAX_70862_DB2_ENTRIES: usize = 1161;
 pub const COMPATIBLE_COLLISION_VERIFY_PROFILE: &str = "linux70425-compatible-gnu15-vmap-product-v1";
 pub const COMPATIBLE_COLLISION_VERIFY_PROFILE_70450: &str =
     "linux70450-compatible-gnu15-vmap-product-v1";
@@ -265,6 +266,7 @@ pub enum SchemaCatalog {
     WowDbDefs70374V1,
     WowDbDefs70425V1,
     WowDbDefs70450V1,
+    WowDbDefs70862V1,
 }
 
 impl SchemaCatalog {
@@ -276,6 +278,7 @@ impl SchemaCatalog {
             Self::WowDbDefs70374V1 => catalog::WOWDBDEFS_70374_CATALOG_ID,
             Self::WowDbDefs70425V1 => catalog::WOWDBDEFS_70425_CATALOG_ID,
             Self::WowDbDefs70450V1 => catalog::WOWDBDEFS_70450_CATALOG_ID,
+            Self::WowDbDefs70862V1 => catalog::WOWDBDEFS_70862_CATALOG_ID,
         }
     }
 
@@ -287,6 +290,7 @@ impl SchemaCatalog {
             Self::WowDbDefs70374V1 => MAX_70374_DB2_ENTRIES,
             Self::WowDbDefs70425V1 => MAX_70425_DB2_ENTRIES,
             Self::WowDbDefs70450V1 => MAX_70450_DB2_ENTRIES,
+            Self::WowDbDefs70862V1 => MAX_70862_DB2_ENTRIES,
         }
     }
 }
@@ -531,6 +535,7 @@ impl Plan {
             "55" => 55,
             "56" => 56,
             "57" => 57,
+            "58" => 58,
             _ => return Err("product_plan_version"),
         };
         let build = decimal(field(&mut lines, "build")?)?;
@@ -564,6 +569,10 @@ impl Plan {
                 "wowdbdefs-70425-v1" => SchemaCatalog::WowDbDefs70425V1,
                 _ => return Err("product_plan_schema_catalog"),
             },
+            58 => match field(&mut lines, "schema-catalog")? {
+                "wowdbdefs-70862-v1" => SchemaCatalog::WowDbDefs70862V1,
+                _ => return Err("product_plan_schema_catalog"),
+            },
             15..=57 => match field(&mut lines, "schema-catalog")? {
                 "wowdbdefs-70450-v1" => SchemaCatalog::WowDbDefs70450V1,
                 _ => return Err("product_plan_schema_catalog"),
@@ -580,14 +589,14 @@ impl Plan {
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
-            3..=6 | 8..=57 => match field(&mut lines, "decryption")? {
+            3..=6 | 8..=58 => match field(&mut lines, "decryption")? {
                 "disabled" => Decryption::Disabled,
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
             _ => unreachable!("version was validated above"),
         };
-        if (matches!(version, 25..=50) || version == 51)
+        if (matches!(version, 25..=50) || version == 51 || version == 58)
             && field(&mut lines, "partial_encrypted_sections")
                 .map_err(|_| "product_plan_partial_encrypted_sections")?
                 != "declared-skip"
@@ -884,7 +893,9 @@ impl Plan {
             });
         }
         let plan = Self {
-            publication_profile: if version == 52 {
+            publication_profile: if version == 58 {
+                PublicationProfile::Build70862Db2PartialV1
+            } else if version == 52 {
                 PublicationProfile::Build70450AvailableNavigationV2
             } else if version == 51 {
                 PublicationProfile::Build70450LiquidTerrainVmapCombinedV1
@@ -1022,6 +1033,7 @@ impl Plan {
             && !self.is_v24()
             && !self.is_v25()
             && !self.is_v26()
+            && !self.is_v58()
             && !self.is_v27()
             && !self.is_v29()
             && !self.is_v30()
@@ -1082,6 +1094,7 @@ impl Plan {
             && !self.is_v24()
             && !self.is_v25()
             && !self.is_v26()
+            && !self.is_v58()
             && !self.is_v27()
             && !self.is_v29()
             && !self.is_v30()
@@ -1131,6 +1144,11 @@ impl Plan {
         }
         if (self.schema_catalog == SchemaCatalog::WowDbDefs70425V1 || self.build == 70425)
             && !self.is_v14()
+        {
+            return Err("product_plan_schema_catalog");
+        }
+        if (self.schema_catalog == SchemaCatalog::WowDbDefs70862V1 || self.build == 70862)
+            && !self.is_v58()
         {
             return Err("product_plan_schema_catalog");
         }
@@ -1216,7 +1234,8 @@ impl Plan {
                 SchemaCatalog::WowDbDefs70338V1
                 | SchemaCatalog::WowDbDefs70374V1
                 | SchemaCatalog::WowDbDefs70425V1
-                | SchemaCatalog::WowDbDefs70450V1 => {
+                | SchemaCatalog::WowDbDefs70450V1
+                | SchemaCatalog::WowDbDefs70862V1 => {
                     catalog::resolve_for(self.schema_catalog.id(), &entry.name)
                         .map_err(|_| "product_plan_schema")?
                         .ok_or("product_plan_schema")?
@@ -1301,6 +1320,9 @@ impl Plan {
     }
 
     pub const fn version(&self) -> u8 {
+        if self.is_v58() {
+            return 58;
+        }
         if self.is_v57() {
             return 57;
         }
@@ -1459,7 +1481,8 @@ impl Plan {
             SchemaCatalog::WowDbDefs70338V1 => return 5,
             SchemaCatalog::WowDbDefs70374V1
             | SchemaCatalog::WowDbDefs70425V1
-            | SchemaCatalog::WowDbDefs70450V1 => {}
+            | SchemaCatalog::WowDbDefs70450V1
+            | SchemaCatalog::WowDbDefs70862V1 => {}
             SchemaCatalog::PinnedMetadataV1 => {}
         }
         if matches!(self.collision_storage, CollisionStorage::LeasedDiskV1(_)) {
@@ -1506,6 +1529,15 @@ impl Plan {
         )
     }
 
+    /// Explicit Linux build-70862 (`wowf`) DB2-only publication with declared
+    /// skipped sections. It is a separate gate from the build-70450 v26 profile.
+    pub const fn is_v58(&self) -> bool {
+        matches!(
+            self.publication_profile,
+            PublicationProfile::Build70862Db2PartialV1
+        )
+    }
+
     pub const fn is_v57(&self) -> bool {
         matches!(
             self.publication_profile,
@@ -1514,6 +1546,9 @@ impl Plan {
     }
 
     pub const fn contract(&self) -> &'static str {
+        if self.is_v58() {
+            return "forever-product-v58";
+        }
         if self.is_v57() {
             return "forever-product-v57";
         }
@@ -1672,7 +1707,8 @@ impl Plan {
             SchemaCatalog::WowDbDefs70338V1 => return "forever-product-v5",
             SchemaCatalog::WowDbDefs70374V1
             | SchemaCatalog::WowDbDefs70425V1
-            | SchemaCatalog::WowDbDefs70450V1 => {}
+            | SchemaCatalog::WowDbDefs70450V1
+            | SchemaCatalog::WowDbDefs70862V1 => {}
             SchemaCatalog::PinnedMetadataV1 => {}
         }
         if matches!(self.collision_storage, CollisionStorage::LeasedDiskV1(_)) {
@@ -2155,13 +2191,14 @@ impl Plan {
             SchemaCatalog::WowDbDefs70374V1 => "schema-catalog\twowdbdefs-70374-v1\n",
             SchemaCatalog::WowDbDefs70425V1 => "schema-catalog\twowdbdefs-70425-v1\n",
             SchemaCatalog::WowDbDefs70450V1 => "schema-catalog\twowdbdefs-70450-v1\n",
+            SchemaCatalog::WowDbDefs70862V1 => "schema-catalog\twowdbdefs-70862-v1\n",
         };
         let decryption = match (self.version(), self.decryption) {
-            (3..=6 | 8..=51, Decryption::Disabled) => "decryption\tdisabled\n",
+            (3..=6 | 8..=51 | 58, Decryption::Disabled) => "decryption\tdisabled\n",
             (_, Decryption::Disabled) => "",
             (_, Decryption::ProvidedSalsa20V1) => "decryption\tprovided-salsa20-v1\n",
         };
-        let partial_encrypted_sections = if matches!(self.version(), 25..=51) {
+        let partial_encrypted_sections = if matches!(self.version(), 25..=51 | 58) {
             "partial_encrypted_sections\tdeclared-skip\n"
         } else {
             ""
@@ -2401,6 +2438,8 @@ mod v25_tests;
 
 #[cfg(test)]
 mod v26_tests;
+#[cfg(test)]
+mod v58_tests;
 
 #[cfg(test)]
 mod v27_tests;

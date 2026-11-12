@@ -39,6 +39,9 @@ mod v26_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "verify/v27_tests.rs"]
 mod v27_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "verify/v58_tests.rs"]
+mod v58_tests;
 #[cfg(target_os = "linux")]
 mod v9;
 
@@ -446,7 +449,7 @@ fn verify_inner(
             },
             inspect,
         )
-    } else if plan.is_v26() || plan.is_v27() {
+    } else if plan.is_v26() || plan.is_v27() || plan.is_v58() {
         package::verify_with_preflight_and_partial_declarations(
             output,
             expected,
@@ -541,7 +544,7 @@ fn verify_inner(
         }
     }
     #[cfg(target_os = "linux")]
-    if plan.is_v26() || plan.is_v27() {
+    if plan.is_v26() || plan.is_v27() || plan.is_v58() {
         verify_v26_partial_declarations(
             &facts.partial_db2_payload_sizes,
             &manifest_partial_sections,
@@ -750,7 +753,7 @@ impl Facts {
                 .inspect(artifact, bytes);
         }
         #[cfg(target_os = "linux")]
-        if plan.is_v26() || plan.is_v27() {
+        if plan.is_v26() || plan.is_v27() || plan.is_v58() {
             if artifact.component != Component::Db2 || bytes.len() > 16 * 1024 * 1024 {
                 return Err("product_inventory".into());
             }
@@ -771,10 +774,17 @@ impl Facts {
                 .iter()
                 .any(|path| path == &artifact.path)
             {
-                forever_db2::availability::read_structure_70450_for_table(
-                    &CompleteDb2Source(bytes),
-                    name,
-                )
+                if plan.is_v58() {
+                    forever_db2::availability::read_structure_70862_for_table(
+                        &CompleteDb2Source(bytes),
+                        name,
+                    )
+                } else {
+                    forever_db2::availability::read_structure_70450_for_table(
+                        &CompleteDb2Source(bytes),
+                        name,
+                    )
+                }
                 .map_err(|error| Error::from(error.code()))?
                 .tact_payload_sizes
             } else {
