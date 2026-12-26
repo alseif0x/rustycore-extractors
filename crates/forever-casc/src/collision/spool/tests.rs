@@ -61,6 +61,29 @@ impl Drop for Paths {
 fn write(spool: &mut Spool, bytes: &[u8]) -> Record {
     spool.write(bytes.len(), |out| out.bytes(bytes)).unwrap()
 }
+/// Create sealed on-disk records with their real captured identities, without the
+/// per-write rescan of every earlier record. The next `write` still verifies all.
+fn seed_empty_records(spool: &mut Spool, count: usize) {
+    let digest = Sha256::new().finish();
+    for _ in 0..count {
+        let ordinal = spool.entries.len();
+        let path = spool.path(ordinal);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.set_permissions(Permissions::from_mode(0o400)).unwrap();
+        let identity = Identity::of(&file.metadata().unwrap());
+        spool.entries.push(Entry {
+            identity,
+            mount: mount_id(&file).unwrap(),
+            digest,
+            bytes: 0,
+        });
+    }
+}
 #[test]
 fn roundtrip_ordinal_private_files_and_no_drop_cleanup() {
     let p = Paths::new();
@@ -131,10 +154,22 @@ fn model_heavy_spool_accepts_only_the_profiled_model_record_capacity() {
     assert!(!p.path.exists());
 
     let mut spool = p.create_with_resources(profile.spool_limits(), profile);
-    for _ in 0..4097 {
-        write(&mut spool, b"");
-    }
+    // The older profiles stop at 4,096 records: cross that boundary through the
+    // real API, which verifies every earlier record before and after writing.
+    seed_empty_records(&mut spool, 4095);
+    let last_default = write(&mut spool, b"");
+    let first_heavy = write(&mut spool, b"x");
+    assert_eq!((last_default.0, first_heavy.0), (4095, 4096));
     assert_eq!(spool.stats().unwrap().records, 4097);
+    assert_eq!(
+        spool
+            .with_record(first_heavy, 1, |b| Ok(b.to_vec()))
+            .unwrap(),
+        b"x"
+    );
+    // The seeded records are really guarded: changing one is detected.
+    fs::set_permissions(spool.path(0), Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(spool.verify_unchanged(), Err(Error::Changed));
     assert_eq!(
         Limits {
             max_records: 4097,
