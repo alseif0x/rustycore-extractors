@@ -50,7 +50,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedBuild {
     pub product: &'static str,
-    pub version: &'static str,
+    pub version: std::borrow::Cow<'static, str>,
     pub build: u32,
     pub build_key: [u8; 16],
     pub cdn_key: [u8; 16],
@@ -378,6 +378,8 @@ enum BootstrapTarget {
     Db2Build70450,
     #[cfg(target_os = "linux")]
     Db2Build70862,
+    #[cfg(target_os = "linux")]
+    Db2SchemaBound,
 }
 
 impl LocalStore {
@@ -504,6 +506,14 @@ impl LocalStore {
         Self::open_inner(client, options, None, BootstrapTarget::Db2Build70862)
     }
 
+    /// Schema-bound Linux bootstrap for a later `wowf` 1.60.x build, with keys
+    /// disabled. The caller must compare `build()` with its exact planned build
+    /// and prove each selected table against the pinned 70862 schema.
+    #[cfg(target_os = "linux")]
+    pub fn open_db2_schema_bound(client: &Path, options: OpenOptions) -> Result<Self, Error> {
+        Self::open_inner(client, options, None, BootstrapTarget::Db2SchemaBound)
+    }
+
     /// Explicit supplied-key Linux build70450 bootstrap. The product revision
     /// decides whether this capability is admitted; disabled revisions continue
     /// to call `open_db2_70450` and reject caller-supplied keys.
@@ -565,8 +575,15 @@ impl LocalStore {
             BootstrapTarget::Db2Build70862 => {
                 build_info::parse_db2_70862(&build_bytes, limits.max_build_info_rows)?
             }
+            #[cfg(target_os = "linux")]
+            BootstrapTarget::Db2SchemaBound => {
+                build_info::parse_db2_schema_bound(&build_bytes, limits.max_build_info_rows)?
+            }
         };
         budget.retain(build.tags.capacity())?;
+        if let std::borrow::Cow::Owned(version) = &build.version {
+            budget.retain(version.capacity())?;
+        }
         budget.retain(build_bytes.capacity())?;
         let build_guard = build_guard.with_bytes(build_bytes);
         budget.phase(0)?;

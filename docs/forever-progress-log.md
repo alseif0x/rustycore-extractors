@@ -6717,3 +6717,12 @@ only `max_dependency_requests=16000000`, retain RequestHeavyV1
 the same intended lists. Its target status is `target-not-run`. It requires its
 own versioned contract and acceptance and inherits no v36 admission claim. See
 [v36 scope and acceptance gate](forever-product-v36.md).
+
+### Product v59, schema-bound later builds — 2026-12-26
+
+The operator chose to admit any later build whose DB2 schema is unchanged
+instead of adding one revision per build. v59 admits `wowf` 1.60.x builds later
+than 70862 table by table against `wowdbdefs-70862-v1`. The real build-71542 run
+`v59-db2-71542-20261226T054958Z` passed inspect, extract (1,161 files /
+57,360,162 bytes), verify and verify-links. Build 71619 has not been run. See
+`docs/forever-product-v59.md`.

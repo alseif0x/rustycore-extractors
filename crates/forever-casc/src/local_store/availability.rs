@@ -29,6 +29,7 @@ enum Target {
     Build70425,
     Build70450,
     Build70862,
+    SchemaBound(u32),
 }
 impl Target {
     const fn build(self) -> u32 {
@@ -37,6 +38,7 @@ impl Target {
             Self::Build70425 => 70425,
             Self::Build70450 => 70450,
             Self::Build70862 => 70862,
+            Self::SchemaBound(build) => build,
         }
     }
 }
@@ -264,6 +266,26 @@ impl LocalStore {
     ) -> Result<AvailableSource, Error> {
         self.read_file_data_id_available_for_target(
             Target::Build70862,
+            file_data_id,
+            max_decoded_bytes,
+            0,
+            self.limits.max_memory_bytes,
+        )
+    }
+
+    /// Schema-bound Linux disabled-key capability for a later `wowf` build. It
+    /// authenticates bytes only; the caller proves the table schema.
+    pub fn read_file_data_id_available_schema_bound_with_limit(
+        &mut self,
+        file_data_id: u32,
+        max_decoded_bytes: u64,
+    ) -> Result<AvailableSource, Error> {
+        let build = self.build.build;
+        if self.build.product != crate::PRODUCT_70862 || !crate::is_schema_bound_build(build) {
+            return Err(Error::Build);
+        }
+        self.read_file_data_id_available_for_target(
+            Target::SchemaBound(build),
             file_data_id,
             max_decoded_bytes,
             0,

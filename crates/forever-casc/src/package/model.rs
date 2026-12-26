@@ -54,7 +54,8 @@ pub struct Context {
 }
 impl Context {
     pub fn validate(self) -> Result<(), Error> {
-        if ![70170, 70205, 70338, 70374, 70425, 70450, 70862].contains(&self.build)
+        if (![70170, 70205, 70338, 70374, 70425, 70450, 70862].contains(&self.build)
+            && !crate::is_schema_bound_build(self.build))
             || self.components == 0
             || self.components & !63 != 0
             || [self.source_sha256, self.plan_sha256, self.producer_sha256].contains(&[0; 32])
@@ -87,9 +88,11 @@ impl Context {
             .contains(&self.components),
             // Build 70862 admits only the v58 DB2 (1) revision.
             70862 => self.components == Component::Db2.bit(),
+            // Later builds admit only the schema-bound v59 DB2 (1) revision.
+            build if crate::is_schema_bound_build(build) => self.components == Component::Db2.bit(),
             _ => true,
         };
-        if [70425, 70450, 70862].contains(&self.build)
+        if ([70425, 70450, 70862].contains(&self.build) || crate::is_schema_bound_build(self.build))
             && (!product_scope || !cfg!(target_os = "linux"))
         {
             return Err(Error::Context);
@@ -827,6 +830,33 @@ mod product70862_context_tests {
                 expected,
                 "mask {components}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod schema_bound_context_tests {
+    use super::*;
+    #[test]
+    fn later_builds_admit_only_the_linux_db2_mask() {
+        for build in [70861, 70863, 71542, 71619] {
+            for components in 0..=u8::MAX {
+                let c = Context {
+                    build,
+                    locale: crate::Locale::EsEs,
+                    source_sha256: [1; 32],
+                    plan_sha256: [2; 32],
+                    producer_sha256: [3; 32],
+                    components,
+                };
+                let expected = cfg!(target_os = "linux")
+                    && build > 70862
+                    && components == Component::Db2.bit();
+                assert_eq!(c.validate().is_ok(), expected, "{build} mask {components}");
+                if expected {
+                    assert_eq!(Context::parse(&c.json()).unwrap(), c);
+                }
+            }
         }
     }
 }

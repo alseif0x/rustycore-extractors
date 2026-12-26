@@ -50,8 +50,10 @@ Forever summary: the operator made this repository public, renamed `main` to
 `3.4.3`, and selected `forever` as default on 2026-10-03. Forever's development
 target is modern WoW `1.60.1` Beta x64. Admit each build only through its own
 implemented, versioned gates; never transfer older-build acceptance to a new
-target. Full Rust extraction, complete real geometry/world resources, RustyCore
-runtime acceptance and the reproducible Linux distribution remain open goals.
+target. Exception chosen by the operator on 2026-12-26, for DB2 only: v59 admits
+any later `wowf` 1.60.x build whose selected tables all match the pinned 70862
+schema. Record real acceptance per build as before. Full Rust extraction,
+complete real geometry/world resources, RustyCore runtime acceptance and the reproducible Linux distribution remain open goals.
 
 ## Local Forever distribution boundary
 

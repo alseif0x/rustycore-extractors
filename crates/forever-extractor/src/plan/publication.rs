@@ -19,6 +19,7 @@ pub enum PublicationProfile {
     Build70450Db2OnlyV1,
     Build70450Db2PartialV1,
     Build70862Db2PartialV1,
+    SchemaBoundDb2PartialV1,
     Build70450Db2ProvidedKeysV1,
     Build70450Db2GtCamerasV1,
     Build70450NavigationV1,
@@ -328,8 +329,16 @@ impl PublicationProfile {
             }
             return Ok(());
         }
-        if self == Self::Build70862Db2PartialV1 {
-            if plan.build != 70862 {
+        if matches!(
+            self,
+            Self::Build70862Db2PartialV1 | Self::SchemaBoundDb2PartialV1
+        ) {
+            let build_admitted = if self == Self::SchemaBoundDb2PartialV1 {
+                forever_casc::is_schema_bound_build(plan.build)
+            } else {
+                plan.build == 70862
+            };
+            if !build_admitted {
                 return Err("product_plan_build");
             }
             if plan.schema_catalog != SchemaCatalog::WowDbDefs70862V1 {
@@ -763,6 +772,7 @@ impl PublicationProfile {
             | Self::Build70450CollisionProvidedKeysV1
             | Self::Build70450Db2PartialV1
             | Self::Build70862Db2PartialV1
+            | Self::SchemaBoundDb2PartialV1
             | Self::Build70450PartialCatalogTerrainV1
             | Self::Build70450CompatibleTerrainV1
             | Self::Build70450NavigationV1

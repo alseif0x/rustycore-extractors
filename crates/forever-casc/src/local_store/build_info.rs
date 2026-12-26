@@ -3,6 +3,7 @@
 
 use super::{AdmittedBuild, Error};
 use crate::{PRODUCT, SUPPORTED_CLIENTS};
+use std::borrow::Cow;
 
 const COLUMNS: [&str; 6] = [
     "Product!STRING:0",
@@ -57,11 +58,41 @@ pub(super) fn parse_db2_70862(bytes: &[u8], max_rows: usize) -> Result<AdmittedB
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn parse_db2_schema_bound(
+    bytes: &[u8],
+    max_rows: usize,
+) -> Result<AdmittedBuild, Error> {
+    parse_with(
+        bytes,
+        max_rows,
+        crate::admission::PRODUCT_70862,
+        |version| {
+            crate::admission::schema_bound_build(version)
+                .map(|build| (Cow::Owned(version.to_owned()), build))
+        },
+    )
+}
+
 fn parse_supported(
     bytes: &[u8],
     max_rows: usize,
     product: &'static str,
     supported: &'static [(&'static str, u32)],
+) -> Result<AdmittedBuild, Error> {
+    parse_with(bytes, max_rows, product, |version| {
+        supported
+            .iter()
+            .find(|(candidate, _)| *candidate == version)
+            .map(|(version, build)| (Cow::Borrowed(*version), *build))
+    })
+}
+
+fn parse_with(
+    bytes: &[u8],
+    max_rows: usize,
+    product: &'static str,
+    admit: impl FnOnce(&str) -> Option<(Cow<'static, str>, u32)>,
 ) -> Result<AdmittedBuild, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::BuildMetadata)?;
     if text
@@ -114,10 +145,7 @@ fn parse_supported(
         }
     }
     let (version, build_key, cdn_key, tags) = selected.ok_or(Error::UnsupportedClient)?;
-    let (version, build) = supported
-        .iter()
-        .find(|(candidate, _)| *candidate == version)
-        .ok_or(Error::UnsupportedClient)?;
+    let (version, build) = admit(version).ok_or(Error::UnsupportedClient)?;
     if tags.len() < 4 || !tags.is_ascii() {
         return Err(Error::BuildMetadata);
     }
@@ -129,7 +157,7 @@ fn parse_supported(
     Ok(AdmittedBuild {
         product,
         version,
-        build: *build,
+        build,
         build_key: hash(build_key)?,
         cdn_key: hash(cdn_key)?,
         tags: owned_tags,

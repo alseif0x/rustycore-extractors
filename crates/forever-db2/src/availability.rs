@@ -340,6 +340,52 @@ pub fn read_structure_70862_for_table(
     )
 }
 
+/// Fixed v59 structural ceilings shared by every table. Later builds change row
+/// and section counts without changing schemas, so these bound work instead of
+/// recording one build's shapes. The reader's 16 MiB, 100,000-row, copy and
+/// encrypted-ID limits still apply.
+pub const SCHEMA_BOUND_MAX_SECTIONS: usize = 64;
+pub const SCHEMA_BOUND_MAX_VALUES: usize = 4_000_000;
+
+/// Validate bounded WDC5 structure and require the header to match the exact
+/// table in the pinned build-70862 catalog: table hash, layout and field counts.
+pub fn read_structure_schema_bound(
+    input: &impl Source,
+    table_name: &str,
+) -> Result<StructuralFacts, RecordError> {
+    let header: &[u8; crate::HEADER_SIZE] = input
+        .range(0, crate::HEADER_SIZE)
+        .map_err(|_| RecordError::Bounds)?
+        .try_into()
+        .map_err(|_| RecordError::Bounds)?;
+    require_schema_70862(header, table_name)?;
+    available_sections::read_structure_with_limits(
+        input,
+        available_sections::Target::Build70862,
+        SCHEMA_BOUND_MAX_SECTIONS,
+        SCHEMA_BOUND_MAX_VALUES,
+    )
+}
+
+/// The schema identity every v59 table must carry, complete or partial.
+pub fn require_schema_70862(
+    header: &[u8; crate::HEADER_SIZE],
+    table_name: &str,
+) -> Result<(), RecordError> {
+    let header = crate::Header::parse(header).map_err(|_| RecordError::Metadata)?;
+    let table = crate::CharacterTable::from_catalog_id(
+        crate::catalog::WOWDBDEFS_70862_CATALOG_ID,
+        table_name,
+    )
+    .map_err(|_| RecordError::Schema)?
+    .ok_or(RecordError::Schema)?;
+    if table.matches(&header) {
+        Ok(())
+    } else {
+        Err(RecordError::Schema)
+    }
+}
+
 #[cfg(test)]
 mod vmap_capacity_tests {
     use super::*;

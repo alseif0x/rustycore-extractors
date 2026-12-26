@@ -58,6 +58,38 @@ pub fn admit_db2_70862(client: &Path) -> Result<u32, Error> {
 #[cfg(target_os = "linux")]
 pub(crate) const DB2_70862_CLIENTS: &[(&str, u32)] = &[("1.60.1.70862", 70862)];
 
+/// Schema-bound Linux admission for a later `wowf` 1.60.x build. This reads the
+/// client identity only: the caller must require the exact planned build and
+/// prove every selected table against the pinned build-70862 schema catalog.
+#[cfg(target_os = "linux")]
+pub fn admit_db2_schema_bound(client: &Path) -> Result<u32, Error> {
+    admit_selected_for(client, PRODUCT_70862, |info| {
+        schema_bound_build(selected_version(info, PRODUCT_70862)?.ok_or(Error::UnsupportedClient)?)
+            .ok_or(Error::UnsupportedClient)
+    })
+}
+
+/// Builds later than the pinned schema build; build 70862 keeps its own gate.
+pub const fn is_schema_bound_build(build: u32) -> bool {
+    build > 70862
+}
+
+/// Exact canonical `1.60.<patch>.<build>` with a later build number.
+#[cfg(target_os = "linux")]
+pub(crate) fn schema_bound_build(version: &str) -> Option<u32> {
+    fn canonical(text: &str) -> Option<u32> {
+        let value = text.parse::<u32>().ok()?;
+        (value.to_string() == text).then_some(value)
+    }
+    let mut parts = version.strip_prefix("1.60.")?.split('.');
+    let (patch, build) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    canonical(patch)?;
+    canonical(build).filter(|build| is_schema_bound_build(*build))
+}
+
 fn admit_selected(client: &Path, select: fn(&str) -> Result<u32, Error>) -> Result<u32, Error> {
     admit_selected_for(client, PRODUCT, select)
 }
@@ -175,6 +207,15 @@ fn parse_supported_for(
     product_name: &str,
     supported: &[(&str, u32)],
 ) -> Result<u32, Error> {
+    let selected = selected_version(info, product_name)?;
+    supported
+        .iter()
+        .find(|(version, _)| Some(*version) == selected)
+        .map(|(_, build)| *build)
+        .ok_or(Error::UnsupportedClient)
+}
+
+fn selected_version<'a>(info: &'a str, product_name: &str) -> Result<Option<&'a str>, Error> {
     let mut lines = info.lines();
     let fields: Vec<_> = lines
         .next()
@@ -209,11 +250,7 @@ fn parse_supported_for(
             return Err(Error::AmbiguousClient);
         }
     }
-    supported
-        .iter()
-        .find(|(version, _)| Some(*version) == selected)
-        .map(|(_, build)| *build)
-        .ok_or(Error::UnsupportedClient)
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -309,3 +346,7 @@ mod bootstrap_70450_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "admission/bootstrap_70862_tests.rs"]
 mod bootstrap_70862_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "admission/schema_bound_tests.rs"]
+mod schema_bound_tests;

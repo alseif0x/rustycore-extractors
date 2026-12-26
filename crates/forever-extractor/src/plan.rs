@@ -536,6 +536,7 @@ impl Plan {
             "56" => 56,
             "57" => 57,
             "58" => 58,
+            "59" => 59,
             _ => return Err("product_plan_version"),
         };
         let build = decimal(field(&mut lines, "build")?)?;
@@ -569,7 +570,7 @@ impl Plan {
                 "wowdbdefs-70425-v1" => SchemaCatalog::WowDbDefs70425V1,
                 _ => return Err("product_plan_schema_catalog"),
             },
-            58 => match field(&mut lines, "schema-catalog")? {
+            58 | 59 => match field(&mut lines, "schema-catalog")? {
                 "wowdbdefs-70862-v1" => SchemaCatalog::WowDbDefs70862V1,
                 _ => return Err("product_plan_schema_catalog"),
             },
@@ -589,14 +590,14 @@ impl Plan {
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
-            3..=6 | 8..=58 => match field(&mut lines, "decryption")? {
+            3..=6 | 8..=59 => match field(&mut lines, "decryption")? {
                 "disabled" => Decryption::Disabled,
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
             _ => unreachable!("version was validated above"),
         };
-        if (matches!(version, 25..=50) || version == 51 || version == 58)
+        if (matches!(version, 25..=50) || version == 51 || matches!(version, 58 | 59))
             && field(&mut lines, "partial_encrypted_sections")
                 .map_err(|_| "product_plan_partial_encrypted_sections")?
                 != "declared-skip"
@@ -893,7 +894,9 @@ impl Plan {
             });
         }
         let plan = Self {
-            publication_profile: if version == 58 {
+            publication_profile: if version == 59 {
+                PublicationProfile::SchemaBoundDb2PartialV1
+            } else if version == 58 {
                 PublicationProfile::Build70862Db2PartialV1
             } else if version == 52 {
                 PublicationProfile::Build70450AvailableNavigationV2
@@ -1034,6 +1037,7 @@ impl Plan {
             && !self.is_v25()
             && !self.is_v26()
             && !self.is_v58()
+            && !self.is_v59()
             && !self.is_v27()
             && !self.is_v29()
             && !self.is_v30()
@@ -1095,6 +1099,7 @@ impl Plan {
             && !self.is_v25()
             && !self.is_v26()
             && !self.is_v58()
+            && !self.is_v59()
             && !self.is_v27()
             && !self.is_v29()
             && !self.is_v30()
@@ -1149,6 +1154,7 @@ impl Plan {
         }
         if (self.schema_catalog == SchemaCatalog::WowDbDefs70862V1 || self.build == 70862)
             && !self.is_v58()
+            && !self.is_v59()
         {
             return Err("product_plan_schema_catalog");
         }
@@ -1320,6 +1326,9 @@ impl Plan {
     }
 
     pub const fn version(&self) -> u8 {
+        if self.is_v59() {
+            return 59;
+        }
         if self.is_v58() {
             return 58;
         }
@@ -1538,6 +1547,16 @@ impl Plan {
         )
     }
 
+    /// Linux DB2-only publication for a later `wowf` build whose selected tables
+    /// all carry the pinned build-70862 schema identities. The plan still names
+    /// one exact build.
+    pub const fn is_v59(&self) -> bool {
+        matches!(
+            self.publication_profile,
+            PublicationProfile::SchemaBoundDb2PartialV1
+        )
+    }
+
     pub const fn is_v57(&self) -> bool {
         matches!(
             self.publication_profile,
@@ -1546,6 +1565,9 @@ impl Plan {
     }
 
     pub const fn contract(&self) -> &'static str {
+        if self.is_v59() {
+            return "forever-product-v59";
+        }
         if self.is_v58() {
             return "forever-product-v58";
         }
@@ -2194,11 +2216,11 @@ impl Plan {
             SchemaCatalog::WowDbDefs70862V1 => "schema-catalog\twowdbdefs-70862-v1\n",
         };
         let decryption = match (self.version(), self.decryption) {
-            (3..=6 | 8..=51 | 58, Decryption::Disabled) => "decryption\tdisabled\n",
+            (3..=6 | 8..=51 | 58 | 59, Decryption::Disabled) => "decryption\tdisabled\n",
             (_, Decryption::Disabled) => "",
             (_, Decryption::ProvidedSalsa20V1) => "decryption\tprovided-salsa20-v1\n",
         };
-        let partial_encrypted_sections = if matches!(self.version(), 25..=51 | 58) {
+        let partial_encrypted_sections = if matches!(self.version(), 25..=51 | 58 | 59) {
             "partial_encrypted_sections\tdeclared-skip\n"
         } else {
             ""
@@ -2440,6 +2462,8 @@ mod v25_tests;
 mod v26_tests;
 #[cfg(test)]
 mod v58_tests;
+#[cfg(test)]
+mod v59_tests;
 
 #[cfg(test)]
 mod v27_tests;
