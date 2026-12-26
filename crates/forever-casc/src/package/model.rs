@@ -88,8 +88,9 @@ impl Context {
             .contains(&self.components),
             // Build 70862 admits only the v58 DB2 (1) revision.
             70862 => self.components == Component::Db2.bit(),
-            // Later builds admit only the schema-bound v59 DB2 (1) revision.
-            build if crate::is_schema_bound_build(build) => self.components == Component::Db2.bit(),
+            build if crate::is_schema_bound_build(build) => {
+                crate::admission::is_schema_bound_components(self.components)
+            }
             _ => true,
         };
         if ([70425, 70450, 70862].contains(&self.build) || crate::is_schema_bound_build(self.build))
@@ -838,7 +839,7 @@ mod product70862_context_tests {
 mod schema_bound_context_tests {
     use super::*;
     #[test]
-    fn later_builds_admit_only_the_linux_db2_mask() {
+    fn later_builds_admit_only_the_implemented_linux_masks() {
         for build in [70861, 70863, 71542, 71619] {
             for components in 0..=u8::MAX {
                 let c = Context {
@@ -849,9 +850,8 @@ mod schema_bound_context_tests {
                     producer_sha256: [3; 32],
                     components,
                 };
-                let expected = cfg!(target_os = "linux")
-                    && build > 70862
-                    && components == Component::Db2.bit();
+                let expected =
+                    cfg!(target_os = "linux") && build > 70862 && [1, 7].contains(&components);
                 assert_eq!(c.validate().is_ok(), expected, "{build} mask {components}");
                 if expected {
                     assert_eq!(Context::parse(&c.json()).unwrap(), c);

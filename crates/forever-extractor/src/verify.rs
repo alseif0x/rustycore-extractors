@@ -449,7 +449,7 @@ fn verify_inner(
             },
             inspect,
         )
-    } else if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
+    } else if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_schema_bound() {
         package::verify_with_preflight_and_partial_declarations(
             output,
             expected,
@@ -474,6 +474,12 @@ fn verify_inner(
                 Ok(())
             },
             |artifacts| {
+                if plan.is_v60() {
+                    v9::admit_metadata(plan, artifacts).map_err(|error| {
+                        metadata_failure = Some(error);
+                        package::Error::Schema
+                    })?;
+                }
                 if plan.is_v27() {
                     crate::driver::terrain_v20::admit_metadata_v24(plan, artifacts).map_err(
                         |error| {
@@ -544,7 +550,7 @@ fn verify_inner(
         }
     }
     #[cfg(target_os = "linux")]
-    if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
+    if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_schema_bound() {
         verify_v26_partial_declarations(
             &facts.partial_db2_payload_sizes,
             &manifest_partial_sections,
@@ -753,7 +759,9 @@ impl Facts {
                 .inspect(artifact, bytes);
         }
         #[cfg(target_os = "linux")]
-        if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
+        if (plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_schema_bound())
+            && !(plan.is_v60() && artifact.component != Component::Db2)
+        {
             if artifact.component != Component::Db2 || bytes.len() > 16 * 1024 * 1024 {
                 return Err("product_inventory".into());
             }
@@ -768,7 +776,7 @@ impl Facts {
             {
                 return Err("product_inventory".into());
             }
-            if plan.is_v59() {
+            if plan.is_schema_bound() {
                 crate::driver::require_schema_bound(bytes, name)?;
             }
             let payload_sizes = if self
@@ -777,7 +785,7 @@ impl Facts {
                 .iter()
                 .any(|path| path == &artifact.path)
             {
-                if plan.is_v59() {
+                if plan.is_schema_bound() {
                     forever_db2::availability::read_structure_schema_bound(
                         &CompleteDb2Source(bytes),
                         name,
@@ -807,6 +815,9 @@ impl Facts {
                 }
                 Vec::new()
             };
+            if plan.is_v60() && name == "CinematicCamera" {
+                self.camera_source = Some(cameras::discover_70862(bytes)?.file_ids().clone());
+            }
             if plan.is_v27() && name == "Map" {
                 if self.authenticated_map.is_some() {
                     return Err("product_inventory".into());

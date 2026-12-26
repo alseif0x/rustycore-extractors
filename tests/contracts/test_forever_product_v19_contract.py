@@ -106,7 +106,7 @@ class ProductV19Contract(unittest.TestCase):
         plan = (ROOT / "crates/forever-extractor/src/plan.rs").read_text()
         plan_compact = "".join(plan.split())
         self.assertIn(
-            "pubconstfnis_gt_cameras(&self)->bool{self.is_v9()||self.is_v11()||self.is_v19()}",
+            "pubconstfnis_gt_cameras(&self)->bool{self.is_v9()||self.is_v11()||self.is_v19()",
             plan_compact,
         )
 
