@@ -826,7 +826,7 @@ fn extract_inner(
         };
         liquid_object_evidence = Some(preflight_liquid_object(plan, &mut store)?);
         package_limits = collision_geometry_v22::package_limits_v28_with_extra_files(budget, 1);
-    } else if plan.is_v27() {
+    } else if plan.is_v27() || plan.is_v61() {
         package_limits = terrain_v20::package_limits_v27();
     } else if plan.has_authenticated_map_terrain() {
         package_limits = terrain_v20::package_limits_v24();
@@ -1920,7 +1920,7 @@ fn camera_plan(
             sha256: integrity::digest(source),
         })?;
     }
-    let discovered = if product.is_v60() {
+    let discovered = if product.is_v60() || product.is_v61() {
         cameras::discover_70862(source)?
     } else if product.is_v11() {
         cameras::discover_70374(source)?
@@ -2317,6 +2317,8 @@ mod v59_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "driver/v60_tests.rs"]
 mod v60_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod v61_tests;
 
 #[cfg(test)]
 mod platform_tests;

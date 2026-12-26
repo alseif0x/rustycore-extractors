@@ -74,10 +74,10 @@ pub const fn is_schema_bound_build(build: u32) -> bool {
     build > 70862
 }
 
-/// Implemented schema-bound component masks: v59 DB2 (1) and v60
-/// DB2+GameTables+cameras (7).
+/// Implemented schema-bound component masks: v59 DB2 (1), v60
+/// DB2+GameTables+cameras (7) and v61 with terrain (15).
 pub(crate) const fn is_schema_bound_components(components: u8) -> bool {
-    matches!(components, 1 | 7)
+    matches!(components, 1 | 7 | 15)
 }
 
 /// Exact canonical `1.60.<patch>.<build>` with a later build number.

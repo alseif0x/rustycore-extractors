@@ -773,3 +773,33 @@ fn build70450_maps_v10_round_trip_and_target_gates_are_explicit() {
         Some(Error::Header)
     );
 }
+
+#[test]
+fn schema_bound_maps_change_only_the_exact_later_build_tag() {
+    let (area, height) = (area(true), heights(Encoding::Uint8, true));
+    let sections = MapSections {
+        area: &area,
+        height: &height,
+        liquid: None,
+        holes: None,
+    };
+    let mut expected = assemble_70450(70450, sections, MAX_MAP_BYTES).unwrap();
+    for build in [70_863u32, 71_619] {
+        expected[8..12].copy_from_slice(&build.to_le_bytes());
+        let output = assemble_schema_bound(build, sections, MAX_MAP_BYTES).unwrap();
+        assert_eq!(output, expected);
+        assert!(verify_schema_bound(&output, build, MAX_MAP_BYTES).is_ok());
+        assert!(verify_schema_bound(&output, build + 1, MAX_MAP_BYTES).is_err());
+        assert!(verify_70450(&output, 70450, MAX_MAP_BYTES).is_err());
+    }
+    for build in [0, 70_170, 70_450, 70_862] {
+        assert_eq!(
+            assemble_schema_bound(build, sections, MAX_MAP_BYTES).err(),
+            Some(Error::UnsupportedBuild)
+        );
+        assert_eq!(
+            verify_schema_bound(&expected, build, MAX_MAP_BYTES).err(),
+            Some(Error::UnsupportedBuild)
+        );
+    }
+}

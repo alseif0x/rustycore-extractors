@@ -6735,3 +6735,11 @@ GameTables and cameras under the same schema rule: run
 `v60-db2-gt-cameras-71619-20261226T064151Z`, 1,191 files / 57,607,719 bytes; verify and
 verify-links pass. Terrain is the next component. See
 `docs/forever-product-v60.md`.
+
+### Product v61: terrain for later builds — 2026-12-26
+
+v61 adds terrain to v60 under the same schema rule. Run `v61-all-71619-20261226T065703Z`
+on build 71619: 4,587 files / 273,275,748 bytes in 132 s, with
+3,322 MAPS tiles for 73 maps (2 encrypted, 2 without a WDT,
+0 missing root ADTs). verify and verify-links pass. Collision is the next component. See
+`docs/forever-product-v61.md`.

@@ -39,6 +39,6 @@ Plan SHA-256 `9dd023168cce1729dd07b6a0b1aaf29ba5c803a5953fd895af3f50040c02d3f9`,
 
 ## Boundary
 
-Linux only. Terrain, collision and navigation have no revision for 70862 or
-later. There is no decryption, native comparison, RustyCore runtime or release
+Linux only; [v61](forever-product-v61.md) adds terrain. Collision and navigation
+have no revision for 70862 or later. There is no decryption, native comparison, RustyCore runtime or release
 acceptance.

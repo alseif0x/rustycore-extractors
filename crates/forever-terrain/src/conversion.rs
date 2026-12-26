@@ -160,6 +160,20 @@ pub fn convert_adt_70450(
     convert_impl(bytes, lookup, context, limits, Some(70450))
 }
 
+/// Conversion for a build after 70862 under
+/// `maps::SCHEMA_BOUND_FORMAT_ASSUMPTION`; the context names the exact build.
+pub fn convert_adt_schema_bound(
+    bytes: &[u8],
+    lookup: &impl liquid::LiquidLookup,
+    context: Context,
+    limits: Limits,
+) -> Result<ConvertedTile, Error> {
+    if !maps::is_schema_bound_build(context.build) {
+        return Err(Error::Maps(maps::Error::UnsupportedBuild));
+    }
+    convert_impl(bytes, lookup, context, limits, Some(context.build))
+}
+
 fn convert_impl(
     bytes: &[u8],
     lookup: &impl liquid::LiquidLookup,
@@ -239,6 +253,7 @@ fn convert_impl(
     let assemble = match current_build {
         Some(70374) => maps::assemble_70374,
         Some(70450) => maps::assemble_70450,
+        Some(build) if maps::is_schema_bound_build(build) => maps::assemble_schema_bound,
         None => maps::assemble,
         Some(_) => return Err(Error::Maps(maps::Error::UnsupportedBuild)),
     };

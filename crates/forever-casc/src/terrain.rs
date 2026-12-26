@@ -18,3 +18,5 @@ pub mod available_70374;
 /// target-bound entry points and profile tokens.
 #[cfg(target_os = "linux")]
 pub mod available_70450;
+#[cfg(target_os = "linux")]
+pub mod available_schema_bound;

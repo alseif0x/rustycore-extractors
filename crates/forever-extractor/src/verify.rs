@@ -370,7 +370,7 @@ fn verify_inner(
         limits.total_bytes = budget.output_bytes;
     }
     #[cfg(target_os = "linux")]
-    if plan.is_v27() {
+    if plan.is_v27() || plan.is_v61() {
         limits = crate::driver::terrain_v20::package_limits_v27();
     } else if plan.has_authenticated_map_terrain() {
         limits = crate::driver::terrain_v20::package_limits_v24();
@@ -479,6 +479,20 @@ fn verify_inner(
                         metadata_failure = Some(error);
                         package::Error::Schema
                     })?;
+                }
+                if plan.is_v61() {
+                    let (terrain, others): (Vec<_>, Vec<_>) = artifacts
+                        .iter()
+                        .cloned()
+                        .partition(|artifact| artifact.component == Component::Terrain);
+                    v9::admit_metadata(plan, &others)
+                        .and_then(|()| {
+                            crate::driver::terrain_v20::admit_metadata_v61(plan, &terrain)
+                        })
+                        .map_err(|error| {
+                            metadata_failure = Some(error);
+                            package::Error::Schema
+                        })?;
                 }
                 if plan.is_v27() {
                     crate::driver::terrain_v20::admit_metadata_v24(plan, artifacts).map_err(
@@ -752,15 +766,15 @@ impl Facts {
             return Err("product_empty_artifact".into());
         }
         #[cfg(target_os = "linux")]
-        if plan.is_v27() && artifact.component == Component::Terrain {
+        if (plan.is_v27() || plan.is_v61()) && artifact.component == Component::Terrain {
             return self
                 .terrain_v20
                 .get_or_insert_with(crate::driver::terrain_v20::VerifyFacts::new)
-                .inspect(artifact, bytes);
+                .inspect(artifact, bytes, plan.build);
         }
         #[cfg(target_os = "linux")]
         if (plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_schema_bound())
-            && !(plan.is_v60() && artifact.component != Component::Db2)
+            && !((plan.is_v60() || plan.is_v61()) && artifact.component != Component::Db2)
         {
             if artifact.component != Component::Db2 || bytes.len() > 16 * 1024 * 1024 {
                 return Err("product_inventory".into());
@@ -815,14 +829,16 @@ impl Facts {
                 }
                 Vec::new()
             };
-            if plan.is_v60() && name == "CinematicCamera" {
+            if (plan.is_v60() || plan.is_v61()) && name == "CinematicCamera" {
                 self.camera_source = Some(cameras::discover_70862(bytes)?.file_ids().clone());
             }
-            if plan.is_v27() && name == "Map" {
+            if (plan.is_v27() || plan.is_v61()) && name == "Map" {
                 if self.authenticated_map.is_some() {
                     return Err("product_inventory".into());
                 }
-                self.authenticated_map = Some(crate::driver::terrain_v20::authenticate_map(bytes)?);
+                self.authenticated_map = Some(crate::driver::terrain_v20::authenticate_map(
+                    bytes, plan.build,
+                )?);
             }
             if self
                 .partial_db2_payload_sizes
@@ -851,8 +867,9 @@ impl Facts {
                     } else {
                         validate_db2(plan, "Map", bytes)?;
                     }
-                    self.authenticated_map =
-                        Some(crate::driver::terrain_v20::authenticate_map(bytes)?);
+                    self.authenticated_map = Some(crate::driver::terrain_v20::authenticate_map(
+                        bytes, plan.build,
+                    )?);
                     self.db2.insert("Map".into());
                     return Ok(());
                 }
@@ -860,7 +877,7 @@ impl Facts {
                     return self
                         .terrain_v20
                         .get_or_insert_with(crate::driver::terrain_v20::VerifyFacts::new)
-                        .inspect(artifact, bytes);
+                        .inspect(artifact, bytes, plan.build);
                 }
                 _ => return Err("product_inventory".into()),
             }
@@ -870,7 +887,7 @@ impl Facts {
             return self
                 .terrain_v20
                 .get_or_insert_with(crate::driver::terrain_v20::VerifyFacts::new)
-                .inspect(artifact, bytes);
+                .inspect(artifact, bytes, plan.build);
         }
         #[cfg(target_os = "linux")]
         if plan.is_v13() {
