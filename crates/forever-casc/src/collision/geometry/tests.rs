@@ -671,6 +671,7 @@ fn all_with_root_absence_declares_raw_missing_wdt_while_previous_route_rejects()
         &[run::RootAbsent {
             map_id: 7,
             wdt_file_data_id: 100,
+            encrypted: false,
         }]
     );
     assert_eq!((out.report().run.maps, out.report().run.wdt_files), (1, 0));

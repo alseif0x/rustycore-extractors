@@ -65,6 +65,8 @@ pub const PROFILE_70450_AVAILABLE_GAMEOBJECT_EXPANDED_MATERIAL_FILTERED_WMO_GEOM
     "linux70450-available-gameobject-expanded-material-filtered-wmo-collision-v1";
 pub const PROFILE_70450_AVAILABLE_GAMEOBJECT_MISSING_ROOT_MATERIAL_FILTERED_WMO_GEOMETRY: &str =
     "linux70450-available-gameobject-missing-root-material-filtered-wmo-collision-v1";
+pub const PROFILE_SCHEMA_BOUND_GEOMETRY: &str =
+    "linux-schema70862-available-map-gameobject-root-encrypted-unavailable-geometry-v1";
 pub const PROFILE_70450_AVAILABLE_GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_GEOMETRY: &str =
     "linux70450-available-gameobject-root-encrypted-unavailable-material-filtered-wmo-collision-v1";
 static EMPTY: gameobjects::EmptyLookup = gameobjects::EmptyLookup;
@@ -369,6 +371,25 @@ pub fn extract_startup_fdid_70450_with_root_or_encrypted_unavailable(
 }
 
 #[cfg(target_os = "linux")]
+pub fn extract_startup_fdid_schema_bound_with_root_or_encrypted_unavailable(
+    store: &mut LocalStore,
+    limits: gameobjects::Limits,
+    build: u32,
+) -> Result<Startup<'_>, Error> {
+    super::target::Target::SchemaBound(build)
+        .check(store)
+        .map_err(Error::Collision)?;
+    extract_startup_fdid_with_target(
+        store,
+        limits,
+        super::target::Target::SchemaBound(build),
+        crate::collision::resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1,
+        true,
+        true,
+    )
+}
+
+#[cfg(target_os = "linux")]
 pub fn extract_startup_fdid_70450_with_root_absence(
     store: &mut LocalStore,
     limits: gameobjects::Limits,
@@ -412,6 +433,7 @@ fn extract_startup_fdid_with_target(
         super::target::Target::Build70374 => db2::read_gameobject_display_info_70374(&file),
         super::target::Target::Build70425 => db2::read_gameobject_display_info_70425(&file),
         super::target::Target::Build70450 => db2::read_gameobject_display_info_70450(&file),
+        super::target::Target::SchemaBound(_) => db2::read_gameobject_display_info_70862(&file),
     }
     .map_err(Error::Db2)?;
     let mut table = table_facts(
@@ -958,6 +980,30 @@ pub(in crate::collision) fn extract_all_with_gameobject_root_or_encrypted_unavai
 }
 
 #[cfg(target_os = "linux")]
+pub(in crate::collision) fn extract_all_schema_bound(
+    startup: Startup<'_>,
+    sink: &mut impl run::Sink,
+    limits: world::Limits,
+    build: u32,
+) -> Result<Completed, Error> {
+    let resource =
+        crate::collision::resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1;
+    extract_with_omissions(
+        startup,
+        sink,
+        limits,
+        super::target::Target::SchemaBound(build),
+        plan::MapSelection::All,
+        OmissionOptions {
+            missing_wdt: run::MissingWdtPolicy::DeclareRootAbsent,
+            missing_model: run::MissingModelPolicy::DeclareRootAbsentWmoDoodadM2,
+            missing_wmo: run::MissingWmoPolicy::DeclareVacatedAfterRootAbsentM2OrEmptyOrUnselectedOrMaterialFiltered,
+            resource,
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn extract_all_with_assembly_expanded_startup_70450(
     startup: Startup<'_>,
     sink: &mut impl run::Sink,
@@ -1299,6 +1345,14 @@ fn completion_profile_with_omissions(
             run::MissingWmoPolicy::DeclareVacatedAfterRootAbsentM2OrEmptyOrUnselectedOrMaterialFiltered,
             crate::collision::resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1,
         ) => Ok(PROFILE_70450_AVAILABLE_GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_GEOMETRY),
+        (
+            super::target::Target::SchemaBound(_),
+            plan::MapSelection::All,
+            run::MissingWdtPolicy::DeclareRootAbsent,
+            run::MissingModelPolicy::DeclareRootAbsentWmoDoodadM2,
+            run::MissingWmoPolicy::DeclareVacatedAfterRootAbsentM2OrEmptyOrUnselectedOrMaterialFiltered,
+            crate::collision::resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1,
+        ) => Ok(PROFILE_SCHEMA_BOUND_GEOMETRY),
         (
             super::target::Target::Build70450,
             plan::MapSelection::MapAndAncestors(_),
@@ -1690,6 +1744,7 @@ pub(in crate::collision) fn prepare_available_target<A: AvailableAccess>(
         super::target::Target::Build70374 => db2::read_vmap_maps_70374(&file),
         super::target::Target::Build70425 => db2::read_vmap_maps_70425(&file),
         super::target::Target::Build70450 => db2::read_vmap_maps_70450(&file),
+        super::target::Target::SchemaBound(_) => db2::read_vmap_maps_70862(&file),
     }
     .map_err(Error::Db2)?;
     let mut map = table_facts(

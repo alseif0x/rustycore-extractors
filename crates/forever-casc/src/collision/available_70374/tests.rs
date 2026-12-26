@@ -1220,6 +1220,7 @@ fn root_absent_completion_charges_declaration_capacity_and_explicit_profile() {
         &[run::RootAbsent {
             map_id: 7,
             wdt_file_data_id: 999,
+            encrypted: false,
         }]
     );
     assert_eq!((out.report().run.maps, out.report().run.wdt_files), (1, 0));

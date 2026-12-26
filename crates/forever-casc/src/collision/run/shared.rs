@@ -144,6 +144,9 @@ pub enum MissingWmoPolicy {
 pub struct RootAbsent {
     pub map_id: u32,
     pub wdt_file_data_id: u32,
+    /// The WDT exists in ROOT but every local copy needs a key this store
+    /// lacks. Only later schema-bound builds report it.
+    pub encrypted: bool,
 }
 
 /// Successful values are ordered as `(report, root_absent, missing_m2, missing_wmo, empty_wmo)`.
@@ -615,13 +618,18 @@ fn execute<L: LiquidLookup + ?Sized, S: Sink + ?Sized>(
                     .map_err(Error::Collision)?
                 {
                     crate::collision::WdtRead::Present(bytes, facts) => (bytes, facts),
-                    crate::collision::WdtRead::RootAbsent(absent_id) => {
+                    unavailable @ (crate::collision::WdtRead::RootAbsent(absent_id)
+                    | crate::collision::WdtRead::Encrypted(absent_id)) => {
                         if absent_id != id || id == 0 || root_absent.len() == count {
                             return Err(Error::State);
                         }
                         root_absent.push(RootAbsent {
                             map_id: map.id(),
                             wdt_file_data_id: id,
+                            encrypted: matches!(
+                                unavailable,
+                                crate::collision::WdtRead::Encrypted(_)
+                            ),
                         });
                         states.push(SharedMapState {
                             id: map.id(),

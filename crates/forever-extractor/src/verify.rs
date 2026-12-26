@@ -370,7 +370,10 @@ fn verify_inner(
         limits.total_bytes = budget.output_bytes;
     }
     #[cfg(target_os = "linux")]
-    if plan.is_v27() || plan.is_v61() {
+    if let (true, CollisionStorage::LeasedDiskV1(budget)) = (plan.is_v62(), plan.collision_storage)
+    {
+        limits = crate::driver::terrain_v20::package_limits_v51(budget);
+    } else if plan.is_v27() || plan.is_v61() {
         limits = crate::driver::terrain_v20::package_limits_v27();
     } else if plan.has_authenticated_map_terrain() {
         limits = crate::driver::terrain_v20::package_limits_v24();
@@ -480,9 +483,12 @@ fn verify_inner(
                         package::Error::Schema
                     })?;
                 }
-                if plan.is_v61() {
+                if plan.is_schema_bound_terrain() {
                     let (terrain, others): (Vec<_>, Vec<_>) = artifacts
                         .iter()
+                        .filter(|artifact| {
+                            !(plan.is_v62() && artifact.component == Component::Collision)
+                        })
                         .cloned()
                         .partition(|artifact| artifact.component == Component::Terrain);
                     v9::admit_metadata(plan, &others)
@@ -538,7 +544,7 @@ fn verify_inner(
                     .camera_source
                     .as_ref()
                     .ok_or("product_camera_source")?)
-        || (plan.contains(Component::Collision) && !facts.dtree)
+        || (plan.contains(Component::Collision) && !plan.is_v62() && !facts.dtree)
     {
         return Err("product_inventory".into());
     }
@@ -609,6 +615,13 @@ fn verify_inner(
     #[cfg(target_os = "linux")]
     if let Some(links) = link_facts {
         links.finish(plan)?;
+    }
+    #[cfg(target_os = "linux")]
+    if plan.is_v62() {
+        let geometry = compatible_vmaps::verify_schema_bound_geometry(plan, output, Some(context))?;
+        if geometry.inventory_sha256 != summary.inventory_sha256 {
+            return Err("product_input_changed".into());
+        }
     }
     Ok(summary)
 }
@@ -762,11 +775,19 @@ impl Facts {
         Ok(())
     }
     fn inspect(&mut self, plan: &Plan, artifact: &Artifact, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        if plan.is_v62() && artifact.component == Component::Collision {
+            // Verified as one inventory after this pass; a map without
+            // placements has an empty list.
+            return Ok(());
+        }
         if bytes.is_empty() {
             return Err("product_empty_artifact".into());
         }
         #[cfg(target_os = "linux")]
-        if (plan.is_v27() || plan.is_v61()) && artifact.component == Component::Terrain {
+        if (plan.is_v27() || plan.is_schema_bound_terrain())
+            && artifact.component == Component::Terrain
+        {
             return self
                 .terrain_v20
                 .get_or_insert_with(crate::driver::terrain_v20::VerifyFacts::new)
@@ -774,7 +795,8 @@ impl Facts {
         }
         #[cfg(target_os = "linux")]
         if (plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_schema_bound())
-            && !((plan.is_v60() || plan.is_v61()) && artifact.component != Component::Db2)
+            && !((plan.is_v60() || plan.is_schema_bound_terrain())
+                && artifact.component != Component::Db2)
         {
             if artifact.component != Component::Db2 || bytes.len() > 16 * 1024 * 1024 {
                 return Err("product_inventory".into());
@@ -829,10 +851,10 @@ impl Facts {
                 }
                 Vec::new()
             };
-            if (plan.is_v60() || plan.is_v61()) && name == "CinematicCamera" {
+            if (plan.is_v60() || plan.is_schema_bound_terrain()) && name == "CinematicCamera" {
                 self.camera_source = Some(cameras::discover_70862(bytes)?.file_ids().clone());
             }
-            if (plan.is_v27() || plan.is_v61()) && name == "Map" {
+            if (plan.is_v27() || plan.is_schema_bound_terrain()) && name == "Map" {
                 if self.authenticated_map.is_some() {
                     return Err("product_inventory".into());
                 }

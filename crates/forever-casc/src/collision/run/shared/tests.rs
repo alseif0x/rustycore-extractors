@@ -1707,6 +1707,7 @@ fn missing_wdt_reject_is_unchanged_and_root_absence_is_explicit() {
         [RootAbsent {
             map_id: 1,
             wdt_file_data_id: 101,
+            encrypted: false,
         }]
     );
     assert_eq!((report.run.maps, report.run.wdt_files), (1, 0));
@@ -1741,6 +1742,7 @@ fn root_absent_parent_blocks_replay_and_emits_no_parent_only_work() {
         [RootAbsent {
             map_id: 2,
             wdt_file_data_id: 202,
+            encrypted: false,
         }]
     );
     assert_eq!((report.run.maps, report.run.wdt_files), (3, 2));

@@ -199,7 +199,7 @@ impl Coverage {
                     || (self.map_wdt_file_data_ids.is_some() && self.context.components == 25)))
                 || (forever_casc::is_schema_bound_build(self.context.build)
                     && self.map_wdt_file_data_ids.is_some()
-                    && self.context.components == 15),
+                    && matches!(self.context.components, 15 | 31)),
         )?;
         selection_text(self.selection)?;
         require(
@@ -822,7 +822,7 @@ pub fn extract(
         expected_map_identities: producer_maps.as_ref().map(|maps| maps.selected.clone()),
         error: None,
     };
-    let completed = if product.is_v61() {
+    let completed = if product.is_schema_bound_terrain() {
         available_schema_bound::run_compatible_full_maps(
             store,
             selection,
@@ -1258,9 +1258,9 @@ pub fn admit_metadata_v24(product: &Plan, artifacts: &[Artifact]) -> Result<(), 
     admit_metadata_with_coverage_path(product, &terrain, COVERAGE_PATH_V24)
 }
 
-/// v61 terrain files; the caller admits every other component separately.
+/// v61 and v62 terrain files; the caller admits every other component separately.
 pub fn admit_metadata_v61(product: &Plan, terrain: &[Artifact]) -> Result<(), Error> {
-    if !product.is_v61() {
+    if !product.is_schema_bound_terrain() {
         return Err("product_terrain_profile".into());
     }
     admit_metadata_with_coverage_path(product, terrain, COVERAGE_PATH_V24)
@@ -1557,6 +1557,33 @@ mod tests {
         bytes[172..174].copy_from_slice(&4u16.to_le_bytes());
         bytes
     }
+    /// One row without a model, carrying the pinned 70862 identity.
+    fn gameobject_db2() -> Vec<u8> {
+        use forever_db2::catalog::{FieldType, WOWDBDEFS_70862_CATALOG_ID, resolve_for};
+        let metadata = resolve_for(WOWDBDEFS_70862_CATALOG_ID, "GameObjectDisplayInfo")
+            .unwrap()
+            .unwrap()
+            .metadata();
+        let fields: Vec<_> = metadata.fields[..metadata.file_field_count]
+            .iter()
+            .map(|field| {
+                let bits = match field.kind {
+                    FieldType::Byte => 8,
+                    FieldType::Short => 16,
+                    FieldType::Long => 64,
+                    _ => 32,
+                };
+                (bits, u16::from(field.array_size))
+            })
+            .collect();
+        wdc_table(
+            metadata.layout_hash,
+            metadata.table_hash.unwrap(),
+            &fields,
+            &[(7, vec![0; width_size(&fields)])],
+            &[],
+        )
+    }
     fn material_db2() -> Vec<u8> {
         wdc_table(
             0x98E5_D7AA,
@@ -1611,7 +1638,7 @@ mod tests {
         output.extend_from_slice(payload);
         output
     }
-    fn wdt() -> Vec<u8> {
+    fn wdt(object_adt: u32) -> Vec<u8> {
         let mut output = frame(b"MVER", &18u32.to_le_bytes());
         let mut mphd = [0; 32];
         put32(&mut mphd, 0, 0x200);
@@ -1622,6 +1649,7 @@ mod tests {
         put32(&mut main, cell * 8, 1);
         put32(&mut main, cell * 8 + 4, 1234);
         put32(&mut maid, cell * 32, 201);
+        put32(&mut maid, cell * 32 + 4, object_adt);
         output.extend(frame(b"MAIN", &main));
         output.extend(frame(b"MAID", &maid));
         output
@@ -1711,8 +1739,14 @@ mod tests {
             (OBJECT_ID, object_db2(), None),
             (TYPE_ID, type_db2(), None),
         ];
+        if product == "wowf" {
+            inputs.push((1_266_277, gameobject_db2(), None));
+            // An object ADT without placements.
+            inputs.push((202, frame(b"MVER", &18u32.to_le_bytes()), None));
+        }
         if with_wdt {
-            inputs.push((100, wdt(), wdt_hole));
+            let object_adt = if product == "wowf" { 202 } else { 0 };
+            inputs.push((100, wdt(object_adt), wdt_hole));
         }
         inputs.push((201, adt(), None));
 
@@ -1726,7 +1760,13 @@ mod tests {
                 None => {
                     let mut body = b"BLTE\0\0\0\0N".to_vec();
                     body.extend_from_slice(&data);
-                    ([0x60u8.wrapping_add(ordinal as u8); 16], body)
+                    // Collision reads authenticate the encoded key itself.
+                    let ekey = if product == "wowf" {
+                        md5(&body)
+                    } else {
+                        [0x60u8.wrapping_add(ordinal as u8); 16]
+                    };
+                    (ekey, body)
                 }
             };
             source_routes.push(Route {
@@ -2407,6 +2447,100 @@ mod tests {
             let old = text.replace(profile(build), profile(70450));
             assert_ne!(old, text);
             assert!(Coverage::parse(old.as_bytes()).is_err());
+        }
+    }
+
+    /// The complete v62 package of a later client, collision producer included.
+    fn package_v62(lab: &Lab) -> (Plan, Context) {
+        let product = Plan::parse(
+            &include_str!("../../../../tests/contracts/fixtures/forever-product-v62/available.tsv")
+                .replace("locale\tesES", "locale\tenUS"),
+        )
+        .unwrap();
+        let crate::plan::CollisionStorage::LeasedDiskV1(budget) = product.collision_storage else {
+            panic!("v62 needs a disk budget");
+        };
+        let scratch = lab.root.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::set_permissions(
+            &scratch,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let preflight =
+            super::super::disk::Preflight::open(budget, &scratch, &lab.output, &lab.client, None)
+                .unwrap();
+        let mut store = LocalStore::open_db2_schema_bound(
+            &lab.client,
+            forever_casc::local_store::OpenOptions {
+                locale: Locale::EnUs,
+                index_layouts: [local_index::Layout::Contiguous; 16],
+                root_layout: root::Layout::Header50893V2,
+                limits: Default::default(),
+            },
+        )
+        .unwrap();
+        let context = Context {
+            build: product.build,
+            locale: product.locale,
+            source_sha256: [1; 32],
+            plan_sha256: integrity::digest(product.render().as_bytes()),
+            producer_sha256: [2; 32],
+            components: product.components,
+        };
+        let mut run = Run::create(&lab.output, context, &[], package_limits_v51(budget)).unwrap();
+        super::super::admit_partial_manifest_scope(&product, &mut run).unwrap();
+        super::super::v61_tests::publish_small_components(&product, &mut store, &mut run);
+        extract(&product, &mut store, &mut run, context).unwrap();
+        run.finish_component(Component::Terrain).unwrap();
+        super::super::collision_geometry_v22::extract_v62(
+            &product, &mut store, &mut run, &preflight, context, budget,
+        )
+        .unwrap();
+        run.finish_component(Component::Collision).unwrap();
+        run.finish().unwrap();
+        (product, context)
+    }
+
+    #[test]
+    fn v62_extracts_and_verifies_geometry_with_present_and_encrypted_wdts() {
+        use super::super::collision_geometry_v22::{
+            Coverage as Geometry, SCHEMA_BOUND_COVERAGE_PATH,
+        };
+        for hole in [None, Some(20..100)] {
+            let encrypted = hole.is_some();
+            let lab = Lab::new_v61("wowf", 71_619, hole);
+            let (product, context) = package_v62(&lab);
+            let path = lab.output.join(SCHEMA_BOUND_COVERAGE_PATH);
+            let bytes = fs::read(&path).unwrap();
+            let coverage = Geometry::parse_v62(&bytes).unwrap();
+            assert_eq!(coverage.context, context);
+            assert_eq!(coverage.maps.len(), 1);
+            assert_eq!(coverage.maps[0].root_absent, encrypted);
+            assert_eq!(coverage.maps[0].wdt_encrypted, encrypted);
+            assert_eq!(coverage.encode().unwrap(), bytes);
+            assert!(Geometry::parse_v51(&bytes).is_err());
+            assert!(Geometry::parse_v49(&bytes).is_err());
+            assert_eq!(
+                lab.output.join("vmaps/0002/0002.vmtree").exists(),
+                !encrypted
+            );
+
+            // The encrypted mark cannot stand on a map that has a WDT, nor in
+            // the coverage of an older product.
+            let mut wrong = Geometry::parse_v62(&bytes).unwrap();
+            wrong.maps[0].wdt_encrypted = true;
+            wrong.maps[0].root_absent = false;
+            assert!(wrong.encode().is_err());
+
+            let summary = crate::verify::verify(&product, &lab.output, Some(context)).unwrap();
+            assert_eq!(summary.context, context);
+            crate::verify::verify_links(&product, &lab.output, Some(context)).unwrap();
+
+            let mut changed = bytes;
+            *changed.last_mut().unwrap() ^= 1;
+            fs::write(&path, changed).unwrap();
+            assert!(crate::verify::verify(&product, &lab.output, Some(context)).is_err());
         }
     }
 

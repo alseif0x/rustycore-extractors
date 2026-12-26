@@ -243,6 +243,17 @@ pub const LIQUID_TERRAIN_VMAP_VERIFY_PROFILE: &str =
     "linux70450-liquid-terrain-vmap-verification-v1";
 pub const LIQUID_TERRAIN_VMAP_VERIFY_SCOPE: &str =
     "authenticated_all_available_map_terrain_and_v49_geometry_with_complete_liquid_sources";
+pub const SCHEMA_BOUND_GEOMETRY_PRODUCT_PROFILE: &str =
+    "linux-schema70862-db2-gt-cameras-terrain-vmap-product-v1";
+pub const SCHEMA_BOUND_GEOMETRY_COVERAGE_PROFILE: &str =
+    "linux-schema70862-available-map-geometry-coverage-v1";
+pub const SCHEMA_BOUND_GEOMETRY_CODEC_PROFILE: &str = "linux-schema70862-available-map-geometry-v1";
+pub const SCHEMA_BOUND_GEOMETRY_DOMAIN_PROFILE: &str =
+    "available-map-root-or-encrypted-wdt-omissions-v1";
+pub const SCHEMA_BOUND_GEOMETRY_VERIFY_PROFILE: &str =
+    "linux-schema70862-db2-gt-cameras-terrain-vmap-verification-v1";
+pub const SCHEMA_BOUND_GEOMETRY_VERIFY_SCOPE: &str =
+    "artifact_integrity_db2_gametables_cameras_authenticated_terrain_and_geometry";
 pub const DB2_TERRAIN_LIQUID_VMAP_PRODUCT_PROFILE: &str =
     "linux70450-db2-terrain-liquid-vmap-product-v1";
 pub const DB2_TERRAIN_LIQUID_VMAP_COMPLETION_PROFILE: &str =
@@ -543,6 +554,7 @@ impl Plan {
             "59" => 59,
             "60" => 60,
             "61" => 61,
+            "62" => 62,
             _ => return Err("product_plan_version"),
         };
         let build = decimal(field(&mut lines, "build")?)?;
@@ -576,7 +588,7 @@ impl Plan {
                 "wowdbdefs-70425-v1" => SchemaCatalog::WowDbDefs70425V1,
                 _ => return Err("product_plan_schema_catalog"),
             },
-            58..=61 => match field(&mut lines, "schema-catalog")? {
+            58..=62 => match field(&mut lines, "schema-catalog")? {
                 "wowdbdefs-70862-v1" => SchemaCatalog::WowDbDefs70862V1,
                 _ => return Err("product_plan_schema_catalog"),
             },
@@ -596,21 +608,21 @@ impl Plan {
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
-            3..=6 | 8..=61 => match field(&mut lines, "decryption")? {
+            3..=6 | 8..=62 => match field(&mut lines, "decryption")? {
                 "disabled" => Decryption::Disabled,
                 "provided-salsa20-v1" => Decryption::ProvidedSalsa20V1,
                 _ => return Err("product_plan_decryption"),
             },
             _ => unreachable!("version was validated above"),
         };
-        if (matches!(version, 25..=50) || version == 51 || matches!(version, 58..=61))
+        if (matches!(version, 25..=50) || version == 51 || matches!(version, 58..=62))
             && field(&mut lines, "partial_encrypted_sections")
                 .map_err(|_| "product_plan_partial_encrypted_sections")?
                 != "declared-skip"
         {
             return Err("product_plan_partial_encrypted_sections");
         }
-        let collision_storage = if matches!(version, 3 | 8 | 14 | 15 | 18 | 21 | 22 | 28..=51)
+        let collision_storage = if matches!(version, 3 | 8 | 14 | 15 | 18 | 21 | 22 | 28..=51 | 62)
             || (matches!(version, 4..=6)
                 && lines
                     .clone()
@@ -621,8 +633,13 @@ impl Plan {
         } else {
             CollisionStorage::Resident
         };
-        let map_domain = if matches!(version, 30..=51) {
-            let (profile, coverage) = if version == 51 {
+        let map_domain = if matches!(version, 30..=51 | 62) {
+            let (profile, coverage) = if version == 62 {
+                (
+                    SCHEMA_BOUND_GEOMETRY_PRODUCT_PROFILE,
+                    SCHEMA_BOUND_GEOMETRY_COVERAGE_PROFILE,
+                )
+            } else if version == 51 {
                 (
                     DB2_TERRAIN_LIQUID_VMAP_PRODUCT_PROFILE,
                     DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PROFILE,
@@ -736,7 +753,7 @@ impl Plan {
             if field(&mut lines, "collision-coverage")? != coverage {
                 return Err("product_plan_collision_coverage");
             }
-            let (gameobject_scope, model_scope) = if version == 51 {
+            let (gameobject_scope, model_scope) = if matches!(version, 51 | 62) {
                 (
                     GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_GAMEOBJECT_SCOPE,
                     GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_MODEL_SCOPE,
@@ -841,13 +858,13 @@ impl Plan {
             components |= component.bit();
         }
         let terrain_text = field(&mut lines, "terrain")?;
-        let terrain = if matches!(version, 12 | 13 | 20 | 24 | 25 | 27 | 51 | 61)
+        let terrain = if matches!(version, 12 | 13 | 20 | 24 | 25 | 27 | 51 | 61 | 62)
             && terrain_text == "all-available-maps"
         {
             Selection::All
         } else {
             let selected = Selection::parse(terrain_text)?;
-            if matches!(version, 12 | 13 | 20 | 24 | 25 | 27 | 51 | 61)
+            if matches!(version, 12 | 13 | 20 | 24 | 25 | 27 | 51 | 61 | 62)
                 && selected == Selection::All
             {
                 return Err("product_plan_selection");
@@ -902,7 +919,9 @@ impl Plan {
             });
         }
         let plan = Self {
-            publication_profile: if version == 61 {
+            publication_profile: if version == 62 {
+                PublicationProfile::SchemaBoundDb2GtCamerasTerrainVmapV1
+            } else if version == 61 {
                 PublicationProfile::SchemaBoundDb2GtCamerasTerrainV1
             } else if version == 60 {
                 PublicationProfile::SchemaBoundDb2GtCamerasV1
@@ -1338,6 +1357,9 @@ impl Plan {
     }
 
     pub const fn version(&self) -> u8 {
+        if self.is_v62() {
+            return 62;
+        }
         if self.is_v61() {
             return 61;
         }
@@ -1591,9 +1613,22 @@ impl Plan {
         )
     }
 
+    /// v61 plus the all-available-map collision geometry route.
+    pub const fn is_v62(&self) -> bool {
+        matches!(
+            self.publication_profile,
+            PublicationProfile::SchemaBoundDb2GtCamerasTerrainVmapV1
+        )
+    }
+
+    /// Later-build revisions that carry terrain.
+    pub const fn is_schema_bound_terrain(&self) -> bool {
+        self.is_v61() || self.is_v62()
+    }
+
     /// Revisions admitting later builds by pinned 70862 table schema.
     pub const fn is_schema_bound(&self) -> bool {
-        self.is_v59() || self.is_v60() || self.is_v61()
+        self.is_v59() || self.is_v60() || self.is_schema_bound_terrain()
     }
 
     pub const fn is_v57(&self) -> bool {
@@ -1604,6 +1639,9 @@ impl Plan {
     }
 
     pub const fn contract(&self) -> &'static str {
+        if self.is_v62() {
+            return "forever-product-v62";
+        }
         if self.is_v61() {
             return "forever-product-v61";
         }
@@ -2116,7 +2154,11 @@ impl Plan {
     }
 
     pub const fn has_authenticated_map_terrain(&self) -> bool {
-        self.is_v24() || self.is_v25() || self.is_v27() || self.is_v51() || self.is_v61()
+        self.is_v24()
+            || self.is_v25()
+            || self.is_v27()
+            || self.is_v51()
+            || self.is_schema_bound_terrain()
     }
 
     pub const fn is_available_terrain(&self) -> bool {
@@ -2139,7 +2181,11 @@ impl Plan {
     }
 
     pub const fn is_gt_cameras(&self) -> bool {
-        self.is_v9() || self.is_v11() || self.is_v19() || self.is_v60() || self.is_v61()
+        self.is_v9()
+            || self.is_v11()
+            || self.is_v19()
+            || self.is_v60()
+            || self.is_schema_bound_terrain()
     }
 
     pub const fn requires_keys(&self) -> bool {
@@ -2261,17 +2307,21 @@ impl Plan {
             SchemaCatalog::WowDbDefs70862V1 => "schema-catalog\twowdbdefs-70862-v1\n",
         };
         let decryption = match (self.version(), self.decryption) {
-            (3..=6 | 8..=51 | 58..=61, Decryption::Disabled) => "decryption\tdisabled\n",
+            (3..=6 | 8..=51 | 58..=62, Decryption::Disabled) => "decryption\tdisabled\n",
             (_, Decryption::Disabled) => "",
             (_, Decryption::ProvidedSalsa20V1) => "decryption\tprovided-salsa20-v1\n",
         };
-        let partial_encrypted_sections = if matches!(self.version(), 25..=51 | 58..=61) {
+        let partial_encrypted_sections = if matches!(self.version(), 25..=51 | 58..=62) {
             "partial_encrypted_sections\tdeclared-skip\n"
         } else {
             ""
         };
         let collision_storage = self.collision_storage.render();
-        let map_domain = if self.is_v51() {
+        let map_domain = if self.is_v62() {
+            format!(
+                "collision-profile\t{SCHEMA_BOUND_GEOMETRY_PRODUCT_PROFILE}\ncollision-domain\tall-available-maps\ncollision-coverage\t{SCHEMA_BOUND_GEOMETRY_COVERAGE_PROFILE}\ngameobject-scope\t{GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_GAMEOBJECT_SCOPE}\nmodel-scope\t{GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_MODEL_SCOPE}\n"
+            )
+        } else if self.is_v51() {
             format!(
                 "collision-profile\t{DB2_TERRAIN_LIQUID_VMAP_PRODUCT_PROFILE}\ncollision-domain\tall-available-maps\ncollision-coverage\t{DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PROFILE}\ngameobject-scope\t{GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_GAMEOBJECT_SCOPE}\nmodel-scope\t{GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_MODEL_SCOPE}\n"
             )
@@ -2513,6 +2563,8 @@ mod v59_tests;
 mod v60_tests;
 #[cfg(test)]
 mod v61_tests;
+#[cfg(test)]
+mod v62_tests;
 
 #[cfg(test)]
 mod v27_tests;

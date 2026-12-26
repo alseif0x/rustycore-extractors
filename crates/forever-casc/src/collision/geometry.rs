@@ -789,7 +789,13 @@ pub fn extract_all_with_gameobject_expanded_material_filtered_wmo(
     sink: &mut impl run::Sink,
     limits: Limits,
 ) -> Result<Completed, Error> {
-    extract_gameobject_material_filtered_wmo(store, sink, limits, GameObjectStartupPolicy::Strict)
+    extract_gameobject_material_filtered_wmo(
+        store,
+        sink,
+        limits,
+        GameObjectStartupPolicy::Strict,
+        target::Target::Build70450,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -803,6 +809,7 @@ pub fn extract_all_with_gameobject_missing_root_material_filtered_wmo(
         sink,
         limits,
         GameObjectStartupPolicy::MissingRoot,
+        target::Target::Build70450,
     )
 }
 
@@ -817,6 +824,7 @@ pub fn extract_all_with_gameobject_root_or_encrypted_unavailable_material_filter
         sink,
         limits,
         GameObjectStartupPolicy::RootOrEncryptedUnavailable,
+        target::Target::Build70450,
     )
 }
 
@@ -834,14 +842,29 @@ fn extract_gameobject_material_filtered_wmo(
     sink: &mut impl run::Sink,
     limits: Limits,
     gameobject_policy: GameObjectStartupPolicy,
+    target: target::Target,
 ) -> Result<Completed, Error> {
-    target::Target::Build70450
-        .check(store)
-        .map_err(Error::Target)?;
+    target.check(store).map_err(Error::Target)?;
+    let schema_bound = match target {
+        target::Target::Build70450 => None,
+        target::Target::SchemaBound(build)
+            if gameobject_policy == GameObjectStartupPolicy::RootOrEncryptedUnavailable =>
+        {
+            Some(build)
+        }
+        _ => return Err(Error::Available(available_70374::Error::State)),
+    };
     let allow_missing_root = gameobject_policy != GameObjectStartupPolicy::Strict;
     let allow_encrypted_unavailable =
         gameobject_policy == GameObjectStartupPolicy::RootOrEncryptedUnavailable;
     let startup = match gameobject_policy {
+        GameObjectStartupPolicy::RootOrEncryptedUnavailable if schema_bound.is_some() => {
+            available_70374::extract_startup_fdid_schema_bound_with_root_or_encrypted_unavailable(
+                store,
+                limits.startup,
+                schema_bound.ok_or(Error::Available(available_70374::Error::State))?,
+            )
+        }
         GameObjectStartupPolicy::Strict => {
             available_70374::extract_startup_fdid_70450(store, limits.startup)
         }
@@ -859,7 +882,14 @@ fn extract_gameobject_material_filtered_wmo(
         }
     }
     .map_err(Error::Available)?;
-    let world = if allow_encrypted_unavailable {
+    let world = if let Some(build) = schema_bound {
+        available_70374::extract_all_schema_bound(
+            startup,
+            sink,
+            limits.world,
+            build,
+        )
+    } else if allow_encrypted_unavailable {
         available_70374::extract_all_with_gameobject_root_or_encrypted_unavailable_material_filtered_wmo_70450(
             startup,
             sink,
@@ -960,6 +990,24 @@ fn extract_gameobject_material_filtered_wmo(
         coverage,
         gameobject_facts: Some(facts),
     })
+}
+
+/// The v49 geometry policy for a later build whose Map, GameObjectDisplayInfo and
+/// liquid tables carry the pinned 70862 schema.
+#[cfg(target_os = "linux")]
+pub fn extract_all_schema_bound(
+    store: &mut LocalStore,
+    sink: &mut impl run::Sink,
+    limits: Limits,
+) -> Result<Completed, Error> {
+    let build = store.build().build;
+    extract_gameobject_material_filtered_wmo(
+        store,
+        sink,
+        limits,
+        GameObjectStartupPolicy::RootOrEncryptedUnavailable,
+        target::Target::SchemaBound(build),
+    )
 }
 
 #[cfg(target_os = "linux")]
