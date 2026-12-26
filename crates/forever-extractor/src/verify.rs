@@ -449,7 +449,7 @@ fn verify_inner(
             },
             inspect,
         )
-    } else if plan.is_v26() || plan.is_v27() || plan.is_v58() {
+    } else if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
         package::verify_with_preflight_and_partial_declarations(
             output,
             expected,
@@ -544,7 +544,7 @@ fn verify_inner(
         }
     }
     #[cfg(target_os = "linux")]
-    if plan.is_v26() || plan.is_v27() || plan.is_v58() {
+    if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
         verify_v26_partial_declarations(
             &facts.partial_db2_payload_sizes,
             &manifest_partial_sections,
@@ -753,7 +753,7 @@ impl Facts {
                 .inspect(artifact, bytes);
         }
         #[cfg(target_os = "linux")]
-        if plan.is_v26() || plan.is_v27() || plan.is_v58() {
+        if plan.is_v26() || plan.is_v27() || plan.is_v58() || plan.is_v59() {
             if artifact.component != Component::Db2 || bytes.len() > 16 * 1024 * 1024 {
                 return Err("product_inventory".into());
             }
@@ -768,13 +768,21 @@ impl Facts {
             {
                 return Err("product_inventory".into());
             }
+            if plan.is_v59() {
+                crate::driver::require_schema_bound(bytes, name)?;
+            }
             let payload_sizes = if self
                 .partial_db2_paths
                 .borrow()
                 .iter()
                 .any(|path| path == &artifact.path)
             {
-                if plan.is_v58() {
+                if plan.is_v59() {
+                    forever_db2::availability::read_structure_schema_bound(
+                        &CompleteDb2Source(bytes),
+                        name,
+                    )
+                } else if plan.is_v58() {
                     forever_db2::availability::read_structure_70862_for_table(
                         &CompleteDb2Source(bytes),
                         name,

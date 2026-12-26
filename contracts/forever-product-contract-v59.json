@@ -1,0 +1,191 @@
+{
+  "contract": "forever-product-v59",
+  "version": 59,
+  "publication_profile": "SchemaBoundDb2PartialV1",
+  "builds": {
+    "product": "wowf",
+    "version": "1.60.<patch>.<build>",
+    "minimum_exclusive": 70862,
+    "plan_names_one_exact_build": true,
+    "admission": "every selected table must match the pinned build-70862 schema identity"
+  },
+  "reference": {
+    "product": "wowf",
+    "client_version": "any canonical 1.60.x wowf build later than 70862, exactly as named by the plan",
+    "schema_source": "wowdev/WoWDBDefs pinned at fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c (CC-BY-SA-4.0), generated as wowdbdefs-70862-v1",
+    "native_reference": "none",
+    "comparison_performed": false,
+    "scope": "table-by-table schema identity; no v58, v26 or older acceptance transfer"
+  },
+  "platform": "linux",
+  "backend": "rust-local",
+  "offline": true,
+  "commands": [
+    "inspect",
+    "extract",
+    "resume",
+    "verify",
+    "verify-links"
+  ],
+  "plan": {
+    "encoding": "ASCII canonical TSV with final LF",
+    "ordered_keys": [
+      "forever-product",
+      "build",
+      "locale",
+      "index",
+      "root",
+      "schema-catalog",
+      "decryption",
+      "partial_encrypted_sections",
+      "components",
+      "terrain",
+      "pack",
+      "navigation",
+      "big-base-unit",
+      "skip-liquids",
+      "maximum-slope",
+      "non-steep-slope"
+    ],
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 1,
+    "components": [
+      "db2"
+    ],
+    "component_bits": {
+      "db2": 1,
+      "gt": 2,
+      "cameras": 4,
+      "maps": 8
+    },
+    "decryption": "disabled",
+    "keys": "refused",
+    "partial_encrypted_sections": "declared-skip, required",
+    "db2_entries": "1..=1161 exact catalog name/FileDataID pairs, alphabetical names and unique IDs",
+    "storage": "resident",
+    "terrain": [
+      "none"
+    ],
+    "navigation": [
+      "none"
+    ],
+    "map_domain": "absent",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "maximum_slope": 55,
+    "non_steep_slope": 55
+  },
+  "admission": {
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 1,
+    "collision_storage": "resident",
+    "decryption": "disabled",
+    "terrain": "none",
+    "navigation": "none",
+    "map_domain": "absent",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "slopes": [
+      55,
+      55
+    ],
+    "product": "wowf",
+    "build": "installed wowf build equals plan build and is later than 70862"
+  },
+  "package": {
+    "manifest": "forever-package.json with deterministic per-entry partial-section declarations",
+    "component_order": [
+      "db2"
+    ],
+    "db2_path": "dbc/<locale>/<table-name>.db2",
+    "partial_encrypted_sections_by_entry": "For each selected DB2 table with TACT-declared available-source sections, emit deterministic declarations [{lookup, frame_ordinal, decoded_size}]; a complete table has no declaration. The table path binds each declaration to its containing DB2 entry. One or more declarations may tile an extent; no one-frame-per-section assumption is made.",
+    "declaration_boundary": "Per-table declarations are admitted for a later build only with the DB2-only mask 1, after schema identity, bounded WDC5 structure and zero-fill validation. Offline verification repeats all three checks; no decryption is performed."
+  },
+  "limits": {
+    "max_db2_entries": 1161,
+    "db2_file_bytes": 16777216,
+    "db2_total_bytes": 17179869184,
+    "db2_sections": "64 total WDC5 sections for every partial table; the existing 65,536 frames-per-table and 18,576 total declaration limits are unchanged.",
+    "db2_structural_values": "4,000,000 declared values for every partial table; the reader's 16 MiB, 100,000-row, copy and encrypted-ID limits are unchanged.",
+    "declaration_contents": [
+      "redacted lookup",
+      "frame ordinal",
+      "decoded size"
+    ],
+    "client_bytes_in_reports_or_repository": false
+  },
+  "source_policy": {
+    "db2": "Only exact selected catalog entries use the disabled-key available-source route of the active wowf row. Every table must match its pinned 70862 schema identity before publication; partial tables also pass the bounded structural and zero-fill checks.",
+    "partial_sections": "Only authenticated available-source encrypted frames whose decoded coverage exactly tiles the containing selected DB2's ordered TACT-declared extents may be zero-filled and declared per table. Multiple frames per extent are admitted; frame ordinals and sizes must match coverage. Bounded WDC5 framing and zero-fill checks are mandatory; non-zero TACT-declared payload is product_partial_zerofill. No decryption or key material is admitted.",
+    "failure_policy": "A selected entry that fails source authentication, WDC5 framing, zero-fill validation, or a resource limit remains fatal; it is not silently omitted."
+  },
+  "verification": {
+    "scope": "offline package integrity, intrinsic selected-DB2 WDC5/zero-fill validation, and exact per-entry partial-section declaration matching",
+    "partial_decryption_claim": false,
+    "client_reads": false,
+    "full_extractor_complete": false,
+    "whole_client_db2_coverage": false,
+    "runtime_claim": false,
+    "format_parity_claim": false
+  },
+  "acceptance_matrix": [
+    {
+      "case": "canonical-profile",
+      "expect": "v59, a build later than 70862, wowdbdefs-70862-v1, mask 1, disabled decryption, declared-skip"
+    },
+    {
+      "case": "build-separation",
+      "expect": "v59 rejects 70862 and earlier; v58 rejects every other build; an installed build different from the plan is product_build_mismatch"
+    },
+    {
+      "case": "schema-identity",
+      "expect": "a changed table hash, layout hash or field count is product_db2_schema_mismatch when publishing and when verifying offline"
+    },
+    {
+      "case": "shared-ceilings",
+      "expect": "64 sections and 4,000,000 values are accepted and one more is rejected"
+    },
+    {
+      "case": "real-build-71542",
+      "expect": "all 1,161 selected esES DB2 artifacts of the local wowf 1.60.1.71542 client pass inspect, extract, verify and verify-links"
+    },
+    {
+      "case": "other-builds",
+      "expect": "software support only until a real run for that build is recorded; build 71619 has not been run"
+    }
+  ],
+  "legacy_preservation": {
+    "v58_contract": "forever-product-v58; Build70862Db2PartialV1; build 70862 only",
+    "v58_acceptance_transferred_to_v59": false,
+    "older_revisions_unchanged": true
+  },
+  "boundary": {
+    "decryption": false,
+    "key_discovery_or_use": false,
+    "complete_db2_or_client_coverage": false,
+    "runtime_acceptance": false,
+    "format_parity": false,
+    "full_extractor_complete": false,
+    "windows": false,
+    "release_acceptance": false,
+    "gt_cameras_terrain_collision_navigation_for_later_builds": false,
+    "inspect_db2_and_census_for_later_builds": false
+  },
+  "full_extractor_complete": false,
+  "schema_identity": {
+    "catalog": "wowdbdefs-70862-v1",
+    "checked": [
+      "table hash",
+      "layout hash",
+      "physical field count",
+      "total field count"
+    ],
+    "applies_to": "every selected table, complete or partial, when publishing and when verifying offline",
+    "mismatch": "fatal product_db2_schema_mismatch; never skipped",
+    "limit": "A meaning change that keeps every checked identity is not detectable from the file."
+  }
+}

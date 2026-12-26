@@ -21,10 +21,11 @@ pub mod root;
 mod sha256;
 pub mod terrain;
 pub mod verify;
-pub use admission::{PRODUCT, SUPPORTED_CLIENTS, admit};
+pub use admission::{PRODUCT, SUPPORTED_CLIENTS, admit, is_schema_bound_build};
 #[cfg(target_os = "linux")]
 pub use admission::{
     PRODUCT_70862, admit_db2_70374, admit_db2_70425, admit_db2_70450, admit_db2_70862,
+    admit_db2_schema_bound,
 };
 
 #[cfg(feature = "native")]
