@@ -85,6 +85,8 @@ pub(crate) const GAMEOBJECT_EXPANDED_MATERIAL_FILTERED_WMO_COVERAGE_PATH: &str =
 pub(crate) const GAMEOBJECT_MISSING_ROOT_MATERIAL_FILTERED_WMO_COVERAGE_PATH: &str =
     "vmaps/available-gameobject-missing-root-material-filtered-wmo-geometry-coverage-v21.bin";
 pub(crate) const GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_MATERIAL_FILTERED_WMO_COVERAGE_PATH: &str = "vmaps/available-gameobject-root-encrypted-unavailable-material-filtered-wmo-geometry-coverage-v22.bin";
+pub(crate) const SCHEMA_BOUND_COVERAGE_PATH: &str =
+    "vmaps/available-schema-bound-geometry-coverage-v1.bin";
 pub(crate) const DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH: &str = "vmaps/available-db2-terrain-liquid-gameobject-root-encrypted-unavailable-geometry-coverage-v1.bin";
 pub(crate) const GAMEOBJECT_MISSING_ROOT_MAX: usize =
     forever_casc::collision::gameobjects::MAX_CANDIDATE_REQUESTS;
@@ -206,6 +208,10 @@ const GAMEOBJECT_MODEL_SCOPE_PROFILE: &str = "placement-and-gameobject-v1";
 const GAMEOBJECT_MISSING_ROOT_SCOPE_PROFILE: &str = "available-fdid-direct-missing-root-v1";
 const GAMEOBJECT_MISSING_ROOT_MODEL_SCOPE_PROFILE: &str =
     "placement-and-gameobject-with-missing-root-v1";
+/// DB2, GameTables, cameras, terrain and collision of a later build.
+const SCHEMA_BOUND_COMPONENTS: u8 = 31;
+const SCHEMA_BOUND_COMPLETION_PROFILE: &str =
+    "linux-schema70862-available-map-gameobject-root-encrypted-unavailable-geometry-v1";
 const COVERAGE_VERSION: u32 = 1;
 const AVAILABLE_COVERAGE_VERSION: u32 = 2;
 const ROOT_ABSENT_COVERAGE_VERSION: u32 = 3;
@@ -493,7 +499,10 @@ pub(crate) struct DomainMapFact {
     pub wdt_file_data_id: u32,
     pub depth: u32,
     pub is_parent: bool,
+    /// No WDT bytes were available, so the map has no geometry.
     pub root_absent: bool,
+    /// The absent WDT is in ROOT but encrypted. Only later builds record it.
+    pub wdt_encrypted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1297,6 +1306,7 @@ fn completed_domain(
             depth: u32::try_from(entry.depth()).map_err(|_| LIMIT)?,
             is_parent: entry.is_parent(),
             root_absent: omission.is_some(),
+            wdt_encrypted: omission.is_some_and(|fact| fact.encrypted),
         });
     }
     if !declarations.is_empty() {
@@ -1851,6 +1861,11 @@ impl Coverage {
                 return Err(SCHEMA.into());
             }
             (scope, None)
+        };
+        let expected_profile = if context.components == SCHEMA_BOUND_COMPONENTS {
+            SCHEMA_BOUND_COMPLETION_PROFILE
+        } else {
+            expected_profile
         };
         if completed.profile() != expected_profile || completed.selection() != selection {
             return Err(SCHEMA.into());
@@ -2414,7 +2429,11 @@ impl Coverage {
                 run::MissingWmoPolicy::DeclareVacatedAfterRootAbsentM2OrEmptyOrUnselectedOrMaterialFiltered,
                 resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1,
             ) => {
-                if self.context.components == 25 {
+                if self.context.components == SCHEMA_BOUND_COMPONENTS {
+                    writer.text(crate::plan::SCHEMA_BOUND_GEOMETRY_COVERAGE_PROFILE)?;
+                    writer.text(crate::plan::SCHEMA_BOUND_GEOMETRY_CODEC_PROFILE)?;
+                    writer.text(crate::plan::SCHEMA_BOUND_GEOMETRY_DOMAIN_PROFILE)?;
+                } else if self.context.components == 25 {
                     writer.text(crate::plan::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PROFILE)?;
                     writer.text(DB2_TERRAIN_LIQUID_VMAP_CODEC_PROFILE)?;
                     writer.text(crate::plan::DB2_TERRAIN_LIQUID_VMAP_DOMAIN_PROFILE)?;
@@ -2581,6 +2600,14 @@ impl Coverage {
                     | GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_COVERAGE_VERSION
             ) {
                 writer.bit(map.root_absent)?;
+            }
+            if self.context.components == SCHEMA_BOUND_COMPONENTS {
+                writer.bit(map.wdt_encrypted)?;
+            } else if map.wdt_encrypted {
+                return Err(SCHEMA.into());
+            }
+            if map.wdt_encrypted && !map.root_absent {
+                return Err(SCHEMA.into());
             }
         }
         if matches!(
@@ -2950,6 +2977,14 @@ impl Coverage {
         )
     }
 
+    pub(crate) fn parse_v62(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_with_components(
+            bytes,
+            SCHEMA_BOUND_COMPONENTS,
+            GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_COVERAGE_VERSION,
+        )
+    }
+
     fn parse_with_components(
         bytes: &[u8],
         expected_components: u8,
@@ -2967,7 +3002,12 @@ impl Coverage {
             return Err(SCHEMA.into());
         }
         let context = Context::parse(reader.text()?)?;
-        if context.build != 70450 || context.components != expected_components {
+        let build_admitted = if expected_components == SCHEMA_BOUND_COMPONENTS {
+            forever_casc::is_schema_bound_build(context.build)
+        } else {
+            context.build == 70450
+        };
+        if !build_admitted || context.components != expected_components {
             return Err(SCHEMA.into());
         }
         let (selection, coverage_profile, profile, domain_profile) = match version {
@@ -3097,6 +3137,16 @@ impl Coverage {
                 GAMEOBJECT_MISSING_ROOT_CODEC_PROFILE,
                 GAMEOBJECT_MISSING_ROOT_DOMAIN_PROFILE,
             ),
+            GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_COVERAGE_VERSION
+                if expected_components == SCHEMA_BOUND_COMPONENTS =>
+            {
+                (
+                    MapSelection::All,
+                    crate::plan::SCHEMA_BOUND_GEOMETRY_COVERAGE_PROFILE,
+                    crate::plan::SCHEMA_BOUND_GEOMETRY_CODEC_PROFILE,
+                    crate::plan::SCHEMA_BOUND_GEOMETRY_DOMAIN_PROFILE,
+                )
+            }
             GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_COVERAGE_VERSION if expected_components == 25 => {
                 (
                     MapSelection::All,
@@ -3427,7 +3477,11 @@ impl Coverage {
                         | GAMEOBJECT_MISSING_ROOT_COVERAGE_VERSION
                         | GAMEOBJECT_ROOT_ENCRYPTED_UNAVAILABLE_COVERAGE_VERSION
                 ) && reader.bit()?,
+                wdt_encrypted: expected_components == SCHEMA_BOUND_COMPONENTS && reader.bit()?,
             };
+            if entry.wdt_encrypted && !entry.root_absent {
+                return Err(SCHEMA.into());
+            }
             if (!has_parent && parent != 0)
                 || entry.wdt_file_data_id == 0
                 || previous_id.is_some_and(|value| value >= id)
@@ -5466,6 +5520,27 @@ pub(crate) fn extract_v51(
     extract_v49_geometry(store, run, preflight, context, budget)
 }
 
+/// v51 geometry for a later build, next to DB2, GameTables, cameras and terrain.
+pub(crate) fn extract_v62(
+    plan: &crate::plan::Plan,
+    store: &mut forever_casc::local_store::LocalStore,
+    run: &mut Run,
+    preflight: &Preflight,
+    context: Context,
+    budget: DiskBudget,
+) -> Result<(), Error> {
+    if !plan.is_v62()
+        || !forever_casc::is_schema_bound_build(context.build)
+        || context.build != plan.build
+        || context.components != plan.components
+        || context.components != SCHEMA_BOUND_COMPONENTS
+        || plan.map_domain.is_some()
+    {
+        return Err("product_plan_component_scope".into());
+    }
+    extract_v49_geometry(store, run, preflight, context, budget)
+}
+
 fn extract_v49_geometry(
     store: &mut forever_casc::local_store::LocalStore,
     run: &mut Run,
@@ -5762,11 +5837,15 @@ fn extract_inner(
             run::MissingWmoPolicy::DeclareVacatedAfterRootAbsentM2OrEmptyOrUnselectedOrMaterialFiltered,
             resources::Profile::GameObjectRootAndEncryptedUnavailableExpandedV1,
         ) if allow_gameobject_missing_root && allow_gameobject_encrypted_unavailable => {
-            geometry::extract_all_with_gameobject_root_or_encrypted_unavailable_material_filtered_wmo_70450(
-                store,
-                &mut sink,
-                limits,
-            )
+            if context.components == SCHEMA_BOUND_COMPONENTS {
+                geometry::extract_all_schema_bound(store, &mut sink, limits)
+            } else {
+                geometry::extract_all_with_gameobject_root_or_encrypted_unavailable_material_filtered_wmo_70450(
+                    store,
+                    &mut sink,
+                    limits,
+                )
+            }
         }
         _ => return Err("product_plan_component_scope".into()),
     };
@@ -5780,7 +5859,7 @@ fn extract_inner(
         }
     };
     let report = completed.report().run;
-    if report.build != 70450
+    if report.build != context.build
         || report.wdt_resident_bytes as u64 > budget.wdt_bytes
         || report.cache_peak_bytes as u64 > budget.cache_bytes
         || report.model_raw_bytes > budget.raw_bytes
@@ -6232,7 +6311,9 @@ fn extract_inner(
         &artifacts,
     )?;
     let bytes = coverage.encode()?;
-    let coverage_path = if context.components == 25 {
+    let coverage_path = if context.components == SCHEMA_BOUND_COMPONENTS {
+        SCHEMA_BOUND_COVERAGE_PATH
+    } else if context.components == 25 {
         DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH
     } else {
         coverage_path(policy)?

@@ -64,6 +64,8 @@ pub enum InputRef<'a> {
 pub(in crate::collision) enum WdtRead {
     Present(Vec<u8>, SourceFacts),
     RootAbsent(u32),
+    /// ROOT lists the WDT, but every local copy needs a key this store lacks.
+    Encrypted(u32),
 }
 fn diagnostic_kind_for_input(input: InputRef<'_>) -> local_store::ProductDiagnosticRequestKind {
     match input {
@@ -999,6 +1001,8 @@ impl<'s, 'l, L: LiquidLookup + ?Sized> Extractor<'s, 'l, L> {
     ) -> Result<WdtRead, Error> {
         let result = (|| {
             self.ready()?;
+            // Older builds keep an encrypted WDT fatal.
+            let tolerate_encrypted = crate::is_schema_bound_build(self.store.build().build);
             names::Prepared::new(InputRef::FileDataId(id), Class::M2)?;
             let read = self.read_capped_policy_impl(
                 InputRef::FileDataId(id),
@@ -1006,9 +1010,14 @@ impl<'s, 'l, L: LiquidLookup + ?Sized> Extractor<'s, 'l, L> {
                 false,
                 local_store::ProductDiagnosticRequestKind::Wdt,
                 true,
-                false,
+                tolerate_encrypted,
             )?;
             match read {
+                // A tolerated encrypted WDT has no bytes and no source key.
+                Some((bytes, facts)) if tolerate_encrypted && facts.id == 0 && bytes.is_empty() => {
+                    self.store.verify_unchanged().map_err(Error::Store)?;
+                    Ok(WdtRead::Encrypted(id))
+                }
                 Some((bytes, facts)) => {
                     self.external_sources = add(self.external_sources, bytes.capacity())?;
                     Ok(WdtRead::Present(bytes, facts))
@@ -1078,6 +1087,14 @@ impl<'s, 'l, L: LiquidLookup + ?Sized> Extractor<'s, 'l, L> {
                 target::Target::Build70450 => self
                     .store
                     .read_file_data_id_available_70450_with_external_budget(
+                        id,
+                        cap as u64,
+                        self.live,
+                        memory_limit,
+                    ),
+                target::Target::SchemaBound(_) => self
+                    .store
+                    .read_file_data_id_available_schema_bound_with_external_budget(
                         id,
                         cap as u64,
                         self.live,

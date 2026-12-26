@@ -447,6 +447,8 @@ fn run(contract: &mut &'static str) -> Result<String, Error> {
         ",\"collision_source_profile\":\"linux70450-authenticated-selected-map-geometry-v1\",\"coverage_profile\":\"linux70450-selected-map-geometry-coverage-v1\",\"coverage_authentication\":\"independently_derived\",\"source_authentication_flags\":\"producer_reported\",\"map_source_scope\":\"available_sections+vmap_materialization\",\"liquid_sources\":\"LiquidMaterial+LiquidType_complete\",\"liquid_object_scope\":\"out_of_scope\",\"complete_global_map_coverage_claim\":false,\"partial_db2_declarations\":\"per-table-including-Map\""
     } else if plan.is_v22() {
         ",\"collision_source_profile\":\"linux70450-selected-map-geometry-v1\",\"coverage_profile\":\"linux70450-selected-map-geometry-coverage-v1\",\"coverage_authentication\":\"producer_reported\",\"map_source_scope\":\"available_sections\",\"liquid_sources\":\"LiquidMaterial+LiquidType_complete\",\"liquid_object_scope\":\"out_of_scope\",\"complete_global_map_coverage_claim\":false"
+    } else if plan.is_v62() {
+        ",\"terrain_source_profile\":\"linux-schema70862-authenticated-available-map-terrain-v1\",\"collision_source_profile\":\"linux-schema70862-available-map-geometry-v1\",\"collision_domain\":\"all-available-maps\",\"gameobject_scope\":\"available-fdid-direct-root-absent-or-encrypted-unavailable-v1\",\"model_scope\":\"placement-and-gameobject-with-root-absent-or-encrypted-unavailable-v1\",\"verification_coverage_authentication\":\"independently_derived\",\"wdt_availability\":\"producer_reported\",\"partial_encrypted_sections\":\"declared-skip\",\"partial_db2_declarations\":\"per-table-including-Map\",\"whole_client_map_coverage\":false"
     } else if plan.is_v61() {
         ",\"terrain_source_profile\":\"linux-schema70862-authenticated-available-map-terrain-v1\",\"verification_coverage_authentication\":\"independently_derived\",\"partial_encrypted_sections\":\"declared-skip\",\"partial_db2_declarations\":\"per-table-including-Map\",\"whole_client_map_coverage\":false"
     } else if plan.is_v27() {
@@ -680,6 +682,8 @@ fn run(contract: &mut &'static str) -> Result<String, Error> {
                         forever_extractor::plan::AUTHENTICATED_SELECTED_GEOMETRY_VERIFY_SCOPE
                     } else if plan.is_v22() {
                         forever_extractor::plan::SELECTED_GEOMETRY_VERIFY_SCOPE
+                    } else if plan.is_v62() {
+                        forever_extractor::plan::SCHEMA_BOUND_GEOMETRY_VERIFY_SCOPE
                     } else if plan.is_v61() {
                         forever_extractor::plan::SCHEMA_BOUND_TERRAIN_VERIFY_SCOPE
                     } else if plan.is_v27() {
@@ -747,6 +751,8 @@ fn run(contract: &mut &'static str) -> Result<String, Error> {
                         forever_extractor::plan::AUTHENTICATED_SELECTED_GEOMETRY_VERIFY_PROFILE
                     } else if plan.is_v22() {
                         forever_extractor::plan::SELECTED_GEOMETRY_VERIFY_PROFILE
+                    } else if plan.is_v62() {
+                        forever_extractor::plan::SCHEMA_BOUND_GEOMETRY_VERIFY_PROFILE
                     } else if plan.is_v61() {
                         forever_extractor::plan::SCHEMA_BOUND_TERRAIN_VERIFY_PROFILE
                     } else if plan.is_v27() {

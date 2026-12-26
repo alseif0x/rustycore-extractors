@@ -677,7 +677,7 @@ fn leased_package_limits(
     mut package_limits: package::Limits,
     budget: DiskBudget,
 ) -> package::Limits {
-    if plan.is_v51() {
+    if plan.is_v51() || plan.is_v62() {
         terrain_v20::package_limits_v51(budget)
     } else if plan.is_v50()
         || plan.is_v28()
@@ -770,7 +770,8 @@ fn extract_inner(
             || plan.is_v48()
             || plan.is_v49()
             || plan.is_v50()
-            || plan.is_v51())
+            || plan.is_v51()
+            || plan.is_v62())
         .then_some(output);
         disk::product_diagnostic_for_db2(client, diagnostic_output, package_output)?
     } else {
@@ -936,6 +937,7 @@ fn product_diagnostic_supported(plan: &Plan) -> bool {
         || plan.is_v48()
         || plan.is_v49()
         || plan.is_v51()
+        || plan.is_v62()
 }
 
 #[cfg(target_os = "linux")]
@@ -1153,6 +1155,7 @@ impl execution::Adapter for LinuxExecution {
         run: &mut Run,
     ) -> Result<(), Error> {
         if plan.is_v51()
+            || plan.is_v62()
             || plan.is_v50()
             || plan.has_selected_geometry()
             || plan.is_v29()
@@ -1181,10 +1184,12 @@ impl execution::Adapter for LinuxExecution {
                 return Err("product_scratch_required".into());
             };
             #[cfg(target_os = "linux")]
-            if plan.is_v48() || plan.is_v49() || plan.is_v50() || plan.is_v51() {
+            if plan.is_v48() || plan.is_v49() || plan.is_v50() || plan.is_v51() || plan.is_v62() {
                 store.set_product_diagnostic_phase(ProductDiagnosticPhase::Startup);
             }
-            let extract = if plan.is_v51() {
+            let extract = if plan.is_v62() {
+                collision_geometry_v22::extract_v62
+            } else if plan.is_v51() {
                 collision_geometry_v22::extract_v51
             } else if plan.is_v50() || plan.is_v49() {
                 collision_geometry_v22::extract_v49
@@ -1920,7 +1925,7 @@ fn camera_plan(
             sha256: integrity::digest(source),
         })?;
     }
-    let discovered = if product.is_v60() || product.is_v61() {
+    let discovered = if product.is_v60() || product.is_schema_bound_terrain() {
         cameras::discover_70862(source)?
     } else if product.is_v11() {
         cameras::discover_70374(source)?

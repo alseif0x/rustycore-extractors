@@ -22,6 +22,7 @@ pub enum PublicationProfile {
     SchemaBoundDb2PartialV1,
     SchemaBoundDb2GtCamerasV1,
     SchemaBoundDb2GtCamerasTerrainV1,
+    SchemaBoundDb2GtCamerasTerrainVmapV1,
     Build70450Db2ProvidedKeysV1,
     Build70450Db2GtCamerasV1,
     Build70450NavigationV1,
@@ -337,19 +338,24 @@ impl PublicationProfile {
                 | Self::SchemaBoundDb2PartialV1
                 | Self::SchemaBoundDb2GtCamerasV1
                 | Self::SchemaBoundDb2GtCamerasTerrainV1
+                | Self::SchemaBoundDb2GtCamerasTerrainVmapV1
         ) {
             let build_admitted = if self == Self::Build70862Db2PartialV1 {
                 plan.build == 70862
             } else {
                 forever_casc::is_schema_bound_build(plan.build)
             };
-            let terrain = self == Self::SchemaBoundDb2GtCamerasTerrainV1;
+            let collision = self == Self::SchemaBoundDb2GtCamerasTerrainVmapV1;
+            let terrain = collision || self == Self::SchemaBoundDb2GtCamerasTerrainV1;
             let mut components = Component::Db2.bit();
             if terrain || self == Self::SchemaBoundDb2GtCamerasV1 {
                 components |= Component::GameTables.bit() | Component::Cameras.bit();
             }
             if terrain {
                 components |= Component::Terrain.bit();
+            }
+            if collision {
+                components |= Component::Collision.bit();
             }
             if !build_admitted {
                 return Err("product_plan_build");
@@ -358,7 +364,7 @@ impl PublicationProfile {
                 return Err("product_plan_schema_catalog");
             }
             if plan.components != components
-                || !matches!(plan.collision_storage, CollisionStorage::Resident)
+                || collision == matches!(plan.collision_storage, CollisionStorage::Resident)
                 || plan.decryption != super::Decryption::Disabled
                 || plan.map_domain.is_some()
                 || (!terrain && plan.terrain != Selection::None)
@@ -378,6 +384,31 @@ impl PublicationProfile {
                 }
                 if !matches!(plan.terrain, Selection::All | Selection::Map(_)) {
                     return Err("product_terrain_selection");
+                }
+            }
+            if collision {
+                if plan.terrain != Selection::All {
+                    return Err("product_terrain_selection");
+                }
+                // The package carries every table its geometry was built from.
+                if ["GameObjectDisplayInfo", "LiquidMaterial", "LiquidType"]
+                    .iter()
+                    .any(|name| !plan.db2.iter().any(|entry| entry.name == *name))
+                {
+                    return Err("product_plan_dependencies");
+                }
+                let CollisionStorage::LeasedDiskV1(budget) = plan.collision_storage else {
+                    return Err("product_plan_component_scope");
+                };
+                if budget.raw_bytes > 2 * 1024 * 1024 * 1024
+                    || budget.output_bytes > 2 * 1024 * 1024 * 1024
+                    || budget.wdt_bytes > 256 * 1024 * 1024
+                    || budget.cache_bytes > 256 * 1024 * 1024
+                    || budget.placement_bytes > 256 * 1024 * 1024
+                    || budget.map_bytes > 256 * 1024 * 1024
+                    || budget.vmo_bytes > 512 * 1024 * 1024
+                {
+                    return Err("product_plan_disk_budget");
                 }
             }
             return Ok(());
@@ -796,6 +827,7 @@ impl PublicationProfile {
             | Self::SchemaBoundDb2PartialV1
             | Self::SchemaBoundDb2GtCamerasV1
             | Self::SchemaBoundDb2GtCamerasTerrainV1
+            | Self::SchemaBoundDb2GtCamerasTerrainVmapV1
             | Self::Build70450PartialCatalogTerrainV1
             | Self::Build70450CompatibleTerrainV1
             | Self::Build70450NavigationV1

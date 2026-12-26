@@ -1,0 +1,242 @@
+{
+  "contract": "forever-product-v62",
+  "version": 62,
+  "publication_profile": "SchemaBoundDb2GtCamerasTerrainVmapV1",
+  "builds": {
+    "product": "wowf",
+    "version": "1.60.<patch>.<build>",
+    "minimum_exclusive": 70862,
+    "plan_names_one_exact_build": true,
+    "admission": "every selected table must match the pinned build-70862 schema identity"
+  },
+  "reference": {
+    "product": "wowf",
+    "client_version": "any canonical 1.60.x wowf build later than 70862, exactly as named by the plan",
+    "schema_source": "wowdev/WoWDBDefs pinned at fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c (CC-BY-SA-4.0), generated as wowdbdefs-70862-v1",
+    "native_reference": "none",
+    "comparison_performed": false,
+    "scope": "table-by-table schema identity; no v58, v26 or older acceptance transfer"
+  },
+  "platform": "linux",
+  "backend": "rust-local",
+  "offline": true,
+  "commands": [
+    "inspect",
+    "extract",
+    "resume",
+    "verify",
+    "verify-links"
+  ],
+  "plan": {
+    "encoding": "ASCII canonical TSV with final LF",
+    "ordered_keys": [
+      "forever-product",
+      "build",
+      "locale",
+      "index",
+      "root",
+      "schema-catalog",
+      "decryption",
+      "partial_encrypted_sections",
+      "collision-storage",
+      "collision-raw-bytes",
+      "collision-wdt-bytes",
+      "collision-cache-bytes",
+      "collision-placement-bytes",
+      "collision-vmo-bytes",
+      "collision-map-bytes",
+      "collision-output-bytes",
+      "collision-profile",
+      "collision-domain",
+      "collision-coverage",
+      "gameobject-scope",
+      "model-scope",
+      "components",
+      "terrain",
+      "pack",
+      "navigation",
+      "big-base-unit",
+      "skip-liquids",
+      "maximum-slope",
+      "non-steep-slope"
+    ],
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 31,
+    "components": [
+      "db2",
+      "gt",
+      "cameras",
+      "maps",
+      "vmaps"
+    ],
+    "component_bits": {
+      "db2": 1,
+      "gt": 2,
+      "cameras": 4,
+      "maps": 8,
+      "vmaps": 16
+    },
+    "decryption": "disabled",
+    "keys": "refused",
+    "partial_encrypted_sections": "declared-skip, required",
+    "db2_entries": "1..=1161 exact catalog name/FileDataID pairs including CinematicCamera, GameObjectDisplayInfo, LiquidMaterial, LiquidType and Map, alphabetical names and unique IDs",
+    "storage": "leased disk",
+    "terrain": "all-available-maps",
+    "navigation": [
+      "none"
+    ],
+    "map_domain": "all-available-maps",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "maximum_slope": 55,
+    "non_steep_slope": 55,
+    "scratch": "extract needs --scratch: an existing private directory outside the client and the output"
+  },
+  "admission": {
+    "schema_catalog": "wowdbdefs-70862-v1",
+    "component_mask": 31,
+    "collision_storage": "linux-leased-append-disk-world-v1",
+    "decryption": "disabled",
+    "terrain": "all-available-maps",
+    "navigation": "none",
+    "map_domain": "all-available-maps",
+    "offmesh": "absent",
+    "pack": true,
+    "big_base_unit": false,
+    "skip_liquids": false,
+    "slopes": [
+      55,
+      55
+    ],
+    "product": "wowf",
+    "build": "installed wowf build equals plan build and is later than 70862"
+  },
+  "package": {
+    "manifest": "forever-package.json with deterministic per-entry partial-section declarations",
+    "component_order": [
+      "db2",
+      "gt",
+      "cameras",
+      "maps",
+      "vmaps"
+    ],
+    "db2_path": "dbc/<locale>/<table-name>.db2",
+    "partial_encrypted_sections_by_entry": "For each selected DB2 table with TACT-declared available-source sections, emit deterministic declarations [{lookup, frame_ordinal, decoded_size}]; a complete table has no declaration. The table path binds each declaration to its containing DB2 entry. One or more declarations may tile an extent; no one-frame-per-section assumption is made.",
+    "declaration_boundary": "Per-table declarations are admitted for a later build only with the mask 31, after schema identity, bounded WDC5 structure and zero-fill validation. Offline verification repeats all three checks; no decryption is performed.",
+    "game_tables": "exactly the 20 fixed GameTables; numeric tables are parsed when publishing and verifying",
+    "cameras": "exactly the direct-row FileDataIDs of the sealed CinematicCamera table; opaque bytes",
+    "terrain": {
+      "coverage": "maps/compatible-terrain-coverage-v3.tsv",
+      "coverage_profile": "linux-schema70862-compatible-full-maps-available-map-v1",
+      "coverage_authentication": "rebuilt from the sealed Map table",
+      "omissions": "only an explicitly missing WDT or root ADT, or a WDT whose every local copy needs an absent key; the coverage row says unavailable or encrypted",
+      "format_assumption": "builds after 70862 assume the build 70374 ADT and MAPS v10 wire layouts"
+    },
+    "collision": {
+      "coverage": "vmaps/available-schema-bound-geometry-coverage-v1.bin",
+      "source_profile": "linux-schema70862-available-map-gameobject-root-encrypted-unavailable-geometry-v1",
+      "coverage_authentication": "trees, tiles, models and GameObject list are rebuilt from the coverage records and the sealed DB2 tables",
+      "map_domain": "every map in the available sections of the sealed Map table",
+      "wdt_outcomes": [
+        "present",
+        "missing from ROOT",
+        "encrypted"
+      ],
+      "wdt_outcome_authentication": "producer reported; it cannot be repeated without the client",
+      "model_omissions": "recorded per FileDataID: an M2 inside a WMO missing from ROOT, and a GameObject model missing from ROOT or encrypted in every local copy",
+      "liquid_sources": "LiquidMaterial and LiquidType, complete; LiquidObject is not used for collision",
+      "format_assumption": "builds after 70862 assume the build 70374 WDT, ADT, M2, WMO and GameObjectDisplayInfo layouts"
+    }
+  },
+  "limits": {
+    "max_db2_entries": 1161,
+    "db2_file_bytes": 16777216,
+    "db2_total_bytes": 17179869184,
+    "db2_sections": "64 total WDC5 sections for every partial table; the existing 65,536 frames-per-table and 18,576 total declaration limits are unchanged.",
+    "db2_structural_values": "4,000,000 declared values for every partial table; the reader's 16 MiB, 100,000-row, copy and encrypted-ID limits are unchanged.",
+    "declaration_contents": [
+      "redacted lookup",
+      "frame ordinal",
+      "decoded size"
+    ],
+    "client_bytes_in_reports_or_repository": false,
+    "collision": "the v51 leased-disk budgets, declared in the plan"
+  },
+  "source_policy": {
+    "db2": "Only exact selected catalog entries use the disabled-key available-source route of the active wowf row. Every table must match its pinned 70862 schema identity before publication; partial tables also pass the bounded structural and zero-fill checks.",
+    "partial_sections": "Only authenticated available-source encrypted frames whose decoded coverage exactly tiles the containing selected DB2's ordered TACT-declared extents may be zero-filled and declared per table. Multiple frames per extent are admitted; frame ordinals and sizes must match coverage. Bounded WDC5 framing and zero-fill checks are mandatory; non-zero TACT-declared payload is product_partial_zerofill. No decryption or key material is admitted.",
+    "failure_policy": "A selected entry that fails source authentication, WDC5 framing, zero-fill validation, or a resource limit remains fatal; it is not silently omitted.",
+    "game_tables_and_cameras": "Complete authenticated reads only. An encrypted camera source, GameTable or camera is fatal.",
+    "liquid_tables": "LiquidMaterial, LiquidObject and LiquidType must be complete and carry the pinned 70862 schema"
+  },
+  "verification": {
+    "scope": "offline package integrity, intrinsic selected-DB2 WDC5/zero-fill validation, and exact per-entry partial-section declaration matching; terrain and geometry coverage checked against the sealed tables",
+    "partial_decryption_claim": false,
+    "client_reads": false,
+    "full_extractor_complete": false,
+    "whole_client_db2_coverage": false,
+    "runtime_claim": false,
+    "format_parity_claim": false
+  },
+  "acceptance_matrix": [
+    {
+      "case": "component-separation",
+      "expect": "v59 admits only mask 1, v60 mask 7, v61 mask 15 and v62 mask 31"
+    },
+    {
+      "case": "required-tables",
+      "expect": "a plan without one of the five required tables is product_plan_dependencies"
+    },
+    {
+      "case": "encrypted-wdt",
+      "expect": "the map has no geometry and is marked encrypted in the coverage; older builds still fail"
+    },
+    {
+      "case": "older-coverage",
+      "expect": "v49 and v51 coverage readers reject the v62 coverage"
+    },
+    {
+      "case": "real-build-71619",
+      "expect": "69 map trees, 2188 tiles and 5810 models plus the v61 components pass inspect, extract, verify and verify-links"
+    },
+    {
+      "case": "other-builds",
+      "expect": "software support only until a real run for that build is recorded"
+    }
+  ],
+  "legacy_preservation": {
+    "v61_contract": "forever-product-v61; DB2, GameTables, cameras and terrain",
+    "v61_acceptance_transferred_to_v62": false,
+    "older_revisions_unchanged": true
+  },
+  "boundary": {
+    "decryption": false,
+    "key_discovery_or_use": false,
+    "complete_db2_or_client_coverage": false,
+    "runtime_acceptance": false,
+    "format_parity": false,
+    "full_extractor_complete": false,
+    "windows": false,
+    "release_acceptance": false,
+    "inspect_db2_and_census_for_later_builds": false,
+    "terrain_format_parity": false,
+    "navigation_for_later_builds": false,
+    "collision_format_parity": false,
+    "liquid_object_collision": false
+  },
+  "full_extractor_complete": false,
+  "schema_identity": {
+    "catalog": "wowdbdefs-70862-v1",
+    "checked": [
+      "table hash",
+      "layout hash",
+      "physical field count",
+      "total field count"
+    ],
+    "applies_to": "every selected table, complete or partial, when publishing and when verifying offline",
+    "mismatch": "fatal product_db2_schema_mismatch; never skipped",
+    "limit": "A meaning change that keeps every checked identity is not detectable from the file."
+  }
+}

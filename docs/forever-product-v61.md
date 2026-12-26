@@ -56,5 +56,5 @@ at map 2981, whose WDT is encrypted; map 3052 is the other one.
 ## Boundary
 
 Linux only. Maps in encrypted `Map` sections are unknown and are not extracted.
-Collision and navigation have no revision for 70862 or later. There is no
-decryption, native comparison, RustyCore runtime or release acceptance.
+[v62](forever-product-v62.md) adds collision; navigation has no revision for
+70862 or later. There is no decryption, native comparison, RustyCore runtime or release acceptance.

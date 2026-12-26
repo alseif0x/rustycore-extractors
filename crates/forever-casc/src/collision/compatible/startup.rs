@@ -232,6 +232,7 @@ fn profile(target: Target, native_order: bool) -> &'static str {
         (Target::Build70374, true) => PROFILE_GNU15_70374,
         (Target::Build70425, true) => PROFILE_GNU15_70425,
         (Target::Build70450, true) => PROFILE_GNU15_70450,
+        (Target::SchemaBound(_), _) => crate::collision::target::UNSUPPORTED_SPOOL_PROFILE,
     }
 }
 fn bridge(e: CallbackFailure<Error>) -> Error {
@@ -310,6 +311,7 @@ fn extract_data(
         Target::Build70374 => db2::read_gameobject_display_info_70374(&file),
         Target::Build70425 => db2::read_gameobject_display_info_70425(&file),
         Target::Build70450 => db2::read_gameobject_display_info_70450(&file),
+        Target::SchemaBound(_) => db2::read_gameobject_display_info_70862(&file),
     }
     .map_err(available::Error::Db2)?;
     let mut table = available::table_facts(

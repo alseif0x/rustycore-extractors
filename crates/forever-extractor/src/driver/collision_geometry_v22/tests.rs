@@ -98,6 +98,7 @@ fn sample() -> Coverage {
             depth: 0,
             is_parent: false,
             root_absent: false,
+            wdt_encrypted: false,
         }],
         artifacts: vec![ArtifactFact {
             path: "vmaps/0002/0002.vmtree".into(),
@@ -125,6 +126,7 @@ fn root_absent_sample() -> Coverage {
             depth: 0,
             is_parent: true,
             root_absent: false,
+            wdt_encrypted: false,
         },
         DomainMapFact {
             id: 2,
@@ -133,6 +135,7 @@ fn root_absent_sample() -> Coverage {
             depth: 1,
             is_parent: true,
             root_absent: true,
+            wdt_encrypted: false,
         },
         DomainMapFact {
             id: 3,
@@ -141,6 +144,7 @@ fn root_absent_sample() -> Coverage {
             depth: 2,
             is_parent: false,
             root_absent: false,
+            wdt_encrypted: false,
         },
         DomainMapFact {
             id: 5,
@@ -149,6 +153,7 @@ fn root_absent_sample() -> Coverage {
             depth: 2,
             is_parent: false,
             root_absent: true,
+            wdt_encrypted: false,
         },
     ];
     coverage.artifacts.clear();
@@ -567,6 +572,7 @@ fn rich_sample() -> Coverage {
             depth: 0,
             is_parent: true,
             root_absent: false,
+            wdt_encrypted: false,
         },
         DomainMapFact {
             id: 2,
@@ -575,6 +581,7 @@ fn rich_sample() -> Coverage {
             depth: 1,
             is_parent: false,
             root_absent: false,
+            wdt_encrypted: false,
         },
     ];
     coverage.artifacts.insert(
@@ -4913,6 +4920,7 @@ fn coverage_policies_and_domain_limits_remain_strict() {
             depth: 0,
             is_parent: false,
             root_absent: false,
+            wdt_encrypted: false,
         })
         .collect();
     let bytes = too_many_maps.encode().unwrap();

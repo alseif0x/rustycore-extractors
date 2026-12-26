@@ -196,6 +196,13 @@ pub(in crate::collision) fn prepare_liquids_target<A: Access>(
             source::read_liquid_materials_70450,
             source::read_liquid_types_70450,
         ),
+        crate::collision::target::Target::SchemaBound(_) => prepare_liquids_with_readers(
+            access,
+            limits,
+            retained,
+            source::read_liquid_materials_70862,
+            source::read_liquid_types_70862,
+        ),
     }
 }
 

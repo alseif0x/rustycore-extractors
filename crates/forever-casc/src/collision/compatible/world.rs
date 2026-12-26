@@ -129,6 +129,7 @@ fn profile(target: Target, native: bool) -> &'static str {
         (Target::Build70374, true) => PROFILE_GNU15_70374,
         (Target::Build70425, true) => PROFILE_GNU15_70425,
         (Target::Build70450, true) => PROFILE_GNU15_70450,
+        (Target::SchemaBound(_), _) => crate::collision::target::UNSUPPORTED_SPOOL_PROFILE,
     }
 }
 /// Owns authentic startup, available Map materialization, complete liquids,

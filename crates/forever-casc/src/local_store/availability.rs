@@ -343,6 +343,12 @@ impl LocalStore {
     pub(crate) fn check_available_70450(&self) -> Result<(), Error> {
         self.check_available_target(Target::Build70450)
     }
+    pub(crate) fn check_available_schema_bound(&self, build: u32) -> Result<(), Error> {
+        if self.build.product != crate::PRODUCT_70862 || !crate::is_schema_bound_build(build) {
+            return Err(Error::Build);
+        }
+        self.check_available_target(Target::SchemaBound(build))
+    }
     fn check_available_target(&self, target: Target) -> Result<(), Error> {
         if self.build.build != target.build() {
             return Err(Error::Build);

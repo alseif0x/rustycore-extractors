@@ -338,6 +338,9 @@ fn profile(target: crate::collision::target::Target, native: bool, coverage: boo
             (crate::collision::target::Target::Build70374, true) => COVERAGE_PROFILE_GNU15_70374,
             (crate::collision::target::Target::Build70425, true) => COVERAGE_PROFILE_GNU15_70425,
             (crate::collision::target::Target::Build70450, true) => COVERAGE_PROFILE_GNU15_70450,
+            (crate::collision::target::Target::SchemaBound(_), _) => {
+                crate::collision::target::UNSUPPORTED_SPOOL_PROFILE
+            }
         };
     }
 
@@ -348,6 +351,9 @@ fn profile(target: crate::collision::target::Target, native: bool, coverage: boo
         (crate::collision::target::Target::Build70374, true) => PROFILE_GNU15_70374,
         (crate::collision::target::Target::Build70425, true) => PROFILE_GNU15_70425,
         (crate::collision::target::Target::Build70450, true) => PROFILE_GNU15_70450,
+        (crate::collision::target::Target::SchemaBound(_), _) => {
+            crate::collision::target::UNSUPPORTED_SPOOL_PROFILE
+        }
     }
 }
 /// Consume genuine startup and two fresh inventories. All-map traversal and

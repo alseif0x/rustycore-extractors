@@ -6743,3 +6743,10 @@ on build 71619: 4,587 files / 273,275,748 bytes in 132 s, with
 3,322 MAPS tiles for 73 maps (2 encrypted, 2 without a WDT,
 0 missing root ADTs). verify and verify-links pass. Collision is the next component. See
 `docs/forever-product-v61.md`.
+
+### Product v62: collision geometry for later builds — 2026-12-26
+
+v62 adds VMaps to v61 under the same schema rule. Run `v62-all-71619-20261226T201759Z`
+on build 71619: 16,644 files / 766,215,589 bytes in 706 s, with 69 map trees,
+2,188 tiles and 5,810 models (2 maps with an encrypted WDT, 2 without one). verify and
+verify-links pass. Navigation is the next component. See `docs/forever-product-v62.md`.

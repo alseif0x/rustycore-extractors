@@ -640,12 +640,29 @@ struct V28MapAuthentication {
     owner: forever_db2::availability::MaterializedVMapMaps,
 }
 
-fn authenticate_v28_map(bytes: &[u8]) -> Result<V28MapAuthentication, Error> {
-    let structural =
-        forever_db2::availability::read_structure_70450_for_table(&CompleteDb2Source(bytes), "Map")
-            .map_err(|error| Error::from(error.code()))?;
-    let available = forever_db2::availability::read_vmap_maps_70450(&CompleteDb2Source(bytes))
-        .map_err(|error| Error::from(error.code()))?;
+fn read_structure(
+    bytes: &[u8],
+    name: &str,
+    build: u32,
+) -> Result<forever_db2::availability::StructuralFacts, Error> {
+    let source = CompleteDb2Source(bytes);
+    if forever_casc::is_schema_bound_build(build) {
+        forever_db2::availability::read_structure_schema_bound(&source, name)
+    } else {
+        forever_db2::availability::read_structure_70450_for_table(&source, name)
+    }
+    .map_err(|error| Error::from(error.code()))
+}
+
+fn authenticate_v28_map(bytes: &[u8], build: u32) -> Result<V28MapAuthentication, Error> {
+    let structural = read_structure(bytes, "Map", build)?;
+    let source = CompleteDb2Source(bytes);
+    let available = if forever_casc::is_schema_bound_build(build) {
+        forever_db2::availability::read_vmap_maps_70862(&source)
+    } else {
+        forever_db2::availability::read_vmap_maps_70450(&source)
+    }
+    .map_err(|error| Error::from(error.code()))?;
     let direct_rows = available.direct_records().len();
     let copy_records = available.copies().len();
     let owner = available
@@ -669,15 +686,18 @@ struct V47GameObjectAuthentication {
     rows: Vec<(u32, u32)>,
 }
 
-fn authenticate_v47_gameobjects(bytes: &[u8]) -> Result<V47GameObjectAuthentication, Error> {
-    let structural = forever_db2::availability::read_structure_70450_for_table(
-        &CompleteDb2Source(bytes),
-        "GameObjectDisplayInfo",
-    )
+fn authenticate_v47_gameobjects(
+    bytes: &[u8],
+    build: u32,
+) -> Result<V47GameObjectAuthentication, Error> {
+    let structural = read_structure(bytes, "GameObjectDisplayInfo", build)?;
+    let source = CompleteDb2Source(bytes);
+    let available = if forever_casc::is_schema_bound_build(build) {
+        forever_db2::availability::read_gameobject_display_info_70862(&source)
+    } else {
+        forever_db2::availability::read_gameobject_display_info_70450(&source)
+    }
     .map_err(|error| Error::from(error.code()))?;
-    let available =
-        forever_db2::availability::read_gameobject_display_info_70450(&CompleteDb2Source(bytes))
-            .map_err(|error| Error::from(error.code()))?;
     let direct_rows = available.direct_records().len();
     let copy_records = available.copies().len();
     let mut rows = Vec::new();
@@ -1074,6 +1094,18 @@ pub(super) fn verify_selected_geometry_v50(
     verify_selected_geometry(plan, output, expected, SelectedGeometryProfile::V50)
 }
 
+/// The caller has already verified every other component of this package.
+pub(super) fn verify_schema_bound_geometry(
+    plan: &Plan,
+    output: &Path,
+    expected: Option<Context>,
+) -> Result<package::Summary, Error> {
+    if !plan.is_v62() || plan.components != 31 || plan.map_domain.is_some() {
+        return Err("product_plan_component_scope".into());
+    }
+    verify_selected_geometry(plan, output, expected, SelectedGeometryProfile::V49)
+}
+
 fn verify_selected_geometry(
     plan: &Plan,
     output: &Path,
@@ -1116,12 +1148,14 @@ fn verify_selected_geometry(
             usize::from(profile == SelectedGeometryProfile::V50),
         ),
     };
-    let limits = if plan.is_v51() {
+    let limits = if plan.is_v51() || plan.is_v62() {
         crate::driver::terrain_v20::package_limits_v51(budget)
     } else {
         limits
     };
-    let coverage_path = if plan.is_v51() {
+    let coverage_path = if plan.is_v62() {
+        geometry_v22::SCHEMA_BOUND_COVERAGE_PATH
+    } else if plan.is_v51() {
         geometry_v22::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH
     } else {
         profile.coverage_path()
@@ -1159,25 +1193,28 @@ fn verify_selected_geometry(
             + usize::from(profile.has_authenticated_gameobjects())
             + usize::from(profile == SelectedGeometryProfile::V50)
             + 2 * usize::from(plan.is_v51());
-        let valid_components = artifacts.iter().all(|artifact| match artifact.component {
-            Component::Collision => artifact.path.starts_with("vmaps/"),
-            Component::Terrain => plan.is_v51(),
-            Component::Db2 => {
-                Some(artifact.path.as_str()) == map_path.as_deref()
-                    || Some(artifact.path.as_str()) == gameobject_path.as_deref()
-                    || Some(artifact.path.as_str()) == liquid_object_path.as_deref()
-                    || (plan.is_v51()
-                        && ["LiquidMaterial", "LiquidType"].iter().any(|name| {
-                            artifact.path == format!("dbc/{}/{name}.db2", plan.locale.name())
-                        }))
-            }
-            _ => false,
-        }) && artifacts.iter().all(|artifact| {
-            (Some(artifact.path.as_str()) != liquid_object_evidence_path
-                || artifact.component == Component::Collision)
-                && (Some(artifact.path.as_str()) != liquid_object_path.as_deref()
-                    || artifact.component == Component::Db2)
-        });
+        // The general verifier admitted every v62 component and table before.
+        let db2_admitted = plan.is_v62() || db2_count == expected_db2;
+        let valid_components = plan.is_v62()
+            || artifacts.iter().all(|artifact| match artifact.component {
+                Component::Collision => artifact.path.starts_with("vmaps/"),
+                Component::Terrain => plan.is_v51(),
+                Component::Db2 => {
+                    Some(artifact.path.as_str()) == map_path.as_deref()
+                        || Some(artifact.path.as_str()) == gameobject_path.as_deref()
+                        || Some(artifact.path.as_str()) == liquid_object_path.as_deref()
+                        || (plan.is_v51()
+                            && ["LiquidMaterial", "LiquidType"].iter().any(|name| {
+                                artifact.path == format!("dbc/{}/{name}.db2", plan.locale.name())
+                            }))
+                }
+                _ => false,
+            }) && artifacts.iter().all(|artifact| {
+                (Some(artifact.path.as_str()) != liquid_object_evidence_path
+                    || artifact.component == Component::Collision)
+                    && (Some(artifact.path.as_str()) != liquid_object_path.as_deref()
+                        || artifact.component == Component::Db2)
+            });
         if plan.is_v51() {
             let terrain_artifacts: Vec<_> = artifacts
                 .iter()
@@ -1187,7 +1224,7 @@ fn verify_selected_geometry(
             crate::driver::terrain_v20::admit_metadata_v24(plan, &terrain_artifacts)
                 .map_err(|_| package::Error::Inventory)?;
         }
-        let expected_files = if plan.is_v51() {
+        let expected_files = if plan.is_v51() || plan.is_v62() {
             limits.files
         } else {
             geometry_v22::PACKAGE_MAX_FILES + usize::from(profile == SelectedGeometryProfile::V50)
@@ -1198,7 +1235,7 @@ fn verify_selected_geometry(
             .count();
         if artifacts.len() > expected_files
             || evidence_count != usize::from(profile == SelectedGeometryProfile::V50)
-            || db2_count != expected_db2
+            || !db2_admitted
             || !valid_components
             || artifacts
                 .iter()
@@ -1217,7 +1254,7 @@ fn verify_selected_geometry(
         } else {
             collision_artifacts(artifacts)?
         };
-        if plan.is_v51() {
+        if plan.is_v51() || plan.is_v62() {
             let bytes = geometry
                 .iter()
                 .try_fold(0u64, |total, artifact| total.checked_add(artifact.bytes))
@@ -1236,7 +1273,7 @@ fn verify_selected_geometry(
         let is_liquid_object = liquid_object_path.as_deref() == Some(artifact.path.as_str());
         let is_liquid_object_evidence = Some(artifact.path.as_str()) == liquid_object_evidence_path;
         let is_terrain = plan.is_v51() && artifact.component == Component::Terrain;
-        let is_liquid_table = plan.is_v51()
+        let is_liquid_table = (plan.is_v51() || plan.is_v62())
             && artifact.component == Component::Db2
             && (artifact.path.ends_with("/LiquidMaterial.db2")
                 || artifact.path.ends_with("/LiquidType.db2"));
@@ -1279,38 +1316,46 @@ fn verify_selected_geometry(
                 } else {
                     "LiquidType"
                 };
-                crate::driver::validate_db2(plan, name, &bytes)?;
-                let structural = forever_db2::availability::read_structure_70450_for_table(
-                    &crate::driver::CompleteDb2Source(&bytes),
-                    name,
-                )
-                .map_err(|_| Error::from("product_liquid_source"))?;
+                if plan.is_v62() {
+                    crate::driver::require_schema_bound(&bytes, name)?;
+                } else {
+                    crate::driver::validate_db2(plan, name, &bytes)?;
+                }
+                let structural = read_structure(&bytes, name, plan.build)
+                    .map_err(|_| Error::from("product_liquid_source"))?;
                 if structural.sections.iter().any(|section| {
                     section.state != forever_db2::availability::SectionState::Admitted
                 }) {
                     return Err("product_liquid_source_partial".into());
                 }
-                let (index, file_data_id, direct_rows, copy_records, materialized_rows) = if name
-                    == "LiquidMaterial"
-                {
-                    let source = forever_db2::terrain_sources::read_liquid_materials_70450(&bytes)
+                let (index, file_data_id, direct_rows, copy_records, materialized_rows) =
+                    if name == "LiquidMaterial" {
+                        let source = if plan.is_v62() {
+                            forever_db2::terrain_sources::read_liquid_materials_70862(&bytes)
+                        } else {
+                            forever_db2::terrain_sources::read_liquid_materials_70450(&bytes)
+                        }
                         .map_err(|_| Error::from("product_liquid_source"))?;
-                    let counts = (source.direct_records().len(), source.copies().len());
-                    let rows = source
-                        .materialize()
-                        .map_err(|_| Error::from("product_liquid_source"))?
-                        .len();
-                    (0, 1_132_538, counts.0, counts.1, rows)
-                } else {
-                    let source = forever_db2::terrain_sources::read_liquid_types_70450(&bytes)
+                        let counts = (source.direct_records().len(), source.copies().len());
+                        let rows = source
+                            .materialize()
+                            .map_err(|_| Error::from("product_liquid_source"))?
+                            .len();
+                        (0, 1_132_538, counts.0, counts.1, rows)
+                    } else {
+                        let source = if plan.is_v62() {
+                            forever_db2::terrain_sources::read_liquid_types_70862(&bytes)
+                        } else {
+                            forever_db2::terrain_sources::read_liquid_types_70450(&bytes)
+                        }
                         .map_err(|_| Error::from("product_liquid_source"))?;
-                    let counts = (source.direct_records().len(), source.copies().len());
-                    let rows = source
-                        .materialize()
-                        .map_err(|_| Error::from("product_liquid_source"))?
-                        .len();
-                    (1, 1_371_380, counts.0, counts.1, rows)
-                };
+                        let counts = (source.direct_records().len(), source.copies().len());
+                        let rows = source
+                            .materialize()
+                            .map_err(|_| Error::from("product_liquid_source"))?
+                            .len();
+                        (1, 1_371_380, counts.0, counts.1, rows)
+                    };
                 liquid_facts[index] = Some(geometry_v22::LiquidFact {
                     file_data_id,
                     bytes: bytes.len() as u64,
@@ -1320,13 +1365,13 @@ fn verify_selected_geometry(
                     materialized_rows: materialized_rows as u64,
                 });
             } else if is_map {
-                map_authentication = Some(authenticate_v28_map(&bytes)?);
+                map_authentication = Some(authenticate_v28_map(&bytes, plan.build)?);
                 if plan.is_v51() {
                     terrain_map =
                         Some(crate::driver::terrain_v20::authenticate_map(&bytes, 70450)?);
                 }
             } else if is_gameobjects {
-                gameobject_authentication = Some(authenticate_v47_gameobjects(&bytes)?);
+                gameobject_authentication = Some(authenticate_v47_gameobjects(&bytes, plan.build)?);
             } else if is_liquid_object {
                 liquid_object_bytes = Some(bytes);
             } else if is_liquid_object_evidence {
@@ -1415,7 +1460,9 @@ fn verify_selected_geometry(
         SelectedGeometryProfile::V47 => geometry_v22::Coverage::parse_v47(&bytes)?,
         SelectedGeometryProfile::V48 => geometry_v22::Coverage::parse_v48(&bytes)?,
         SelectedGeometryProfile::V49 | SelectedGeometryProfile::V50 => {
-            if plan.is_v51() {
+            if plan.is_v62() {
+                geometry_v22::Coverage::parse_v62(&bytes)?
+            } else if plan.is_v51() {
                 geometry_v22::Coverage::parse_v51(&bytes)?
             } else {
                 geometry_v22::Coverage::parse_v49(&bytes)?
@@ -1450,10 +1497,13 @@ fn verify_selected_geometry(
         | SelectedGeometryProfile::V50 => MapSelection::All,
     };
     if coverage.context != summary.context
-        || coverage.context.build != 70450
+        || coverage.context.build != plan.build
+        || (!plan.is_v62() && plan.build != 70450)
         || coverage.context.locale != plan.locale
         || coverage.context.components
-            != if plan.is_v51() {
+            != if plan.is_v62() {
+                31
+            } else if plan.is_v51() {
                 25
             } else {
                 profile.components()
@@ -1478,6 +1528,18 @@ fn verify_selected_geometry(
         if liquid_facts != coverage.liquids.map(Some) {
             return Err("product_liquid_source_facts".into());
         }
+    }
+    if plan.is_v62() {
+        if liquid_facts != coverage.liquids.map(Some) {
+            return Err("product_liquid_source_facts".into());
+        }
+        // Geometry declares only its own two tables; the general verifier has
+        // already matched every declaration against its table.
+        table_declarations.retain(|table| {
+            ["Map", "GameObjectDisplayInfo"]
+                .iter()
+                .any(|name| table.path == format!("dbc/{}/{name}.db2", plan.locale.name()))
+        });
     }
     match profile {
         SelectedGeometryProfile::V22 => verify_geometry_domain(&coverage)?,
@@ -2525,6 +2587,7 @@ mod selected_geometry_v22_tests {
                 depth: 0,
                 is_parent: false,
                 root_absent: false,
+                wdt_encrypted: false,
             }],
             artifacts: Vec::new(),
         };
@@ -2706,7 +2769,7 @@ mod selected_geometry_v22_tests {
             fn authenticate(&self) -> Result<(), Error> {
                 verify_v28_coverage(
                     &self.coverage,
-                    authenticate_v28_map(&self.map)?,
+                    authenticate_v28_map(&self.map, 70_450)?,
                     &[],
                     std::slice::from_ref(&self.declaration),
                 )
@@ -2975,6 +3038,7 @@ mod selected_geometry_v22_tests {
                     depth: 0,
                     is_parent: true,
                     root_absent: false,
+                    wdt_encrypted: false,
                 },
                 geometry_v22::DomainMapFact {
                     id: 2,
@@ -2983,6 +3047,7 @@ mod selected_geometry_v22_tests {
                     depth: 1,
                     is_parent: true,
                     root_absent: false,
+                    wdt_encrypted: false,
                 },
             ];
             let mut files = Vec::new();
@@ -3124,7 +3189,7 @@ mod selected_geometry_v22_tests {
             let fixture = fixture();
             let error = verify_v28_coverage(
                 &fixture.coverage,
-                authenticate_v28_map(&fixture.map).unwrap(),
+                authenticate_v28_map(&fixture.map, 70_450).unwrap(),
                 &[section(0, 1)],
                 std::slice::from_ref(&fixture.declaration),
             )
@@ -3250,6 +3315,7 @@ mod selected_geometry_v22_tests {
                         depth: 0,
                         is_parent: true,
                         root_absent: false,
+                        wdt_encrypted: false,
                     },
                     geometry_v22::DomainMapFact {
                         id: 2,
@@ -3258,6 +3324,7 @@ mod selected_geometry_v22_tests {
                         depth: 1,
                         is_parent: true,
                         root_absent: false,
+                        wdt_encrypted: false,
                     },
                     geometry_v22::DomainMapFact {
                         id: 3,
@@ -3266,6 +3333,7 @@ mod selected_geometry_v22_tests {
                         depth: 2,
                         is_parent: false,
                         root_absent: false,
+                        wdt_encrypted: false,
                     },
                 ];
                 fixture.files.clear();
@@ -3291,7 +3359,7 @@ mod selected_geometry_v22_tests {
                 let fixture = available_fixture();
                 assert_eq!(fixture.plan.map_domain, None);
                 assert_eq!(fixture.coverage.context.components, 17);
-                let authentication = authenticate_v28_map(&fixture.map).unwrap();
+                let authentication = authenticate_v28_map(&fixture.map, 70_450).unwrap();
                 let (rows, active_maps, inactive_rows, inactive_selected, omitted_unknown) = {
                     let maps = Maps::from_materialized_selection(
                         authentication.owner.rows(),
@@ -3383,6 +3451,7 @@ mod selected_geometry_v22_tests {
                     depth: 0,
                     is_parent: false,
                     root_absent: false,
+                    wdt_encrypted: false,
                 });
                 push_map(&mut fixture.files, 6, &[]);
                 fixture.coverage.artifacts = artifact_facts(&fixture.files);
@@ -3411,6 +3480,7 @@ mod selected_geometry_v22_tests {
                     depth: 0,
                     is_parent: false,
                     root_absent: false,
+                    wdt_encrypted: false,
                 });
                 push_map(&mut fixture.files, 4, &[]);
                 fixture.coverage.artifacts = artifact_facts(&fixture.files);
@@ -3532,7 +3602,7 @@ mod selected_geometry_v22_tests {
                 let global = available_fixture();
                 let error = verify_v28_coverage(
                     &global.coverage,
-                    authenticate_v28_map(&global.map).unwrap(),
+                    authenticate_v28_map(&global.map, 70_450).unwrap(),
                     &[section(0, 1)],
                     std::slice::from_ref(&global.declaration),
                 )
@@ -3641,6 +3711,7 @@ mod selected_geometry_v22_tests {
                             depth: 0,
                             is_parent: true,
                             root_absent: false,
+                            wdt_encrypted: false,
                         },
                         geometry_v22::DomainMapFact {
                             id: 2,
@@ -3649,6 +3720,7 @@ mod selected_geometry_v22_tests {
                             depth: 1,
                             is_parent: true,
                             root_absent: true,
+                            wdt_encrypted: false,
                         },
                         geometry_v22::DomainMapFact {
                             id: 3,
@@ -3657,6 +3729,7 @@ mod selected_geometry_v22_tests {
                             depth: 2,
                             is_parent: false,
                             root_absent: false,
+                            wdt_encrypted: false,
                         },
                         geometry_v22::DomainMapFact {
                             id: 5,
@@ -3665,6 +3738,7 @@ mod selected_geometry_v22_tests {
                             depth: 2,
                             is_parent: false,
                             root_absent: true,
+                            wdt_encrypted: false,
                         },
                     ];
                     fixture.files.clear();
@@ -3701,7 +3775,7 @@ mod selected_geometry_v22_tests {
                     let lab = Lab::new();
                     let fixture = root_absent_fixture();
                     assert_eq!(fixture.plan.map_domain, None);
-                    let authentication = authenticate_v28_map(&fixture.map).unwrap();
+                    let authentication = authenticate_v28_map(&fixture.map, 70_450).unwrap();
                     let (rows, active_maps, inactive_rows, unknown_omitted_id) = {
                         let maps = Maps::from_materialized_selection(
                             authentication.owner.rows(),
@@ -3775,6 +3849,7 @@ mod selected_geometry_v22_tests {
                         depth: 0,
                         is_parent: false,
                         root_absent: true,
+                        wdt_encrypted: false,
                     });
                     assert_eq!(extra.authenticate().unwrap_err().code, BAD);
                     let output = extra.publish(&lab, "extra-omission");
@@ -6049,6 +6124,7 @@ mod selected_geometry_v22_tests {
                 depth: 0,
                 is_parent: false,
                 root_absent: false,
+                wdt_encrypted: false,
             }];
             files.extend(empty_geometry_files(1));
             coverage.artifacts = artifact_facts(&files);
@@ -6672,8 +6748,8 @@ mod selected_geometry_v22_tests {
             assert_eq!(
                 verify_gameobject_coverage(
                     &mismatched_list,
-                    authenticate_v28_map(&map).unwrap(),
-                    authenticate_v47_gameobjects(&godi).unwrap(),
+                    authenticate_v28_map(&map, 70_450).unwrap(),
+                    authenticate_v47_gameobjects(&godi, 70_450).unwrap(),
                     true,
                     true,
                     &[],
@@ -6881,8 +6957,8 @@ mod selected_geometry_v22_tests {
 
                 verify_gameobject_coverage(
                     &coverage,
-                    authenticate_v28_map(&map).unwrap(),
-                    authenticate_v47_gameobjects(&godi).unwrap(),
+                    authenticate_v28_map(&map, 70_450).unwrap(),
+                    authenticate_v47_gameobjects(&godi, 70_450).unwrap(),
                     false,
                     false,
                     &[],
@@ -6909,8 +6985,8 @@ mod selected_geometry_v22_tests {
             assert_eq!(
                 verify_gameobject_coverage(
                     &mismatched,
-                    authenticate_v28_map(&map).unwrap(),
-                    authenticate_v47_gameobjects(&godi).unwrap(),
+                    authenticate_v28_map(&map, 70_450).unwrap(),
+                    authenticate_v47_gameobjects(&godi, 70_450).unwrap(),
                     false,
                     false,
                     &[],
