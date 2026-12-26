@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Modified by the RustyCore Extractors project, 2026-10-19.
 // Authored 2026-10-11: serial Rust-local producers behind the common package.
+#[cfg(target_os = "linux")]
+use crate::plan::DiskBudget;
 use crate::{
     Error,
-    plan::{CollisionStorage, DiskBudget, Plan, Selection},
+    plan::{CollisionStorage, Plan, Selection},
 };
 #[cfg(target_os = "linux")]
 use forever_casc::local_store::{ProductDiagnosticPhase, ProductDiagnosticRequestKind};
@@ -55,6 +57,22 @@ mod execution;
 pub(crate) mod inspect_db2;
 #[cfg(target_os = "linux")]
 pub(crate) mod liquid_object_v23;
+/// LiquidObject evidence belongs to Linux-only products. Elsewhere the type is
+/// uninhabited: the shared DB2 path compiles but can never carry a value.
+#[cfg(not(target_os = "linux"))]
+mod liquid_object_v23 {
+    pub(super) const PATH: &str = "";
+    #[derive(Clone, Copy)]
+    pub(super) enum Evidence {}
+    impl Evidence {
+        pub(super) fn matches_source(self, _: &[u8]) -> Result<bool, crate::Error> {
+            match self {}
+        }
+        pub(super) fn encode(self) -> Result<Vec<u8>, crate::Error> {
+            match self {}
+        }
+    }
+}
 #[cfg(target_os = "linux")]
 pub(crate) mod navigation_v23;
 #[cfg(target_os = "linux")]
@@ -1436,7 +1454,6 @@ pub(crate) fn validate_v26_partial_coverage(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn partial_db2_table_admitted(plan: &Plan, table_name: &str) -> bool {
     if plan.is_v51() {
         matches!(table_name, "GameObjectDisplayInfo" | "Map")
