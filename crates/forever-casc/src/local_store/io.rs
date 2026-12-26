@@ -364,7 +364,7 @@ fn open_archive_candidate(path: &Path, strict: bool) -> std::io::Result<File> {
     }
 }
 
-#[cfg(not(all(target_os = "linux", unix)))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 fn open_archive_candidate(path: &Path, _: bool) -> std::io::Result<File> {
     File::open(path)
 }

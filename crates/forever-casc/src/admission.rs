@@ -6,6 +6,7 @@ use std::{fs::File, io::Read};
 pub const PRODUCT: &str = "wow_classic_beta";
 /// Product code declared by the installed Forever client from build 70862;
 /// selected only by the explicit 70862 admission, never by older selectors.
+#[cfg(target_os = "linux")]
 pub const PRODUCT_70862: &str = "wowf";
 pub const SUPPORTED_CLIENTS: &[(&str, u32)] = &[
     ("1.60.1.70170", 70170),

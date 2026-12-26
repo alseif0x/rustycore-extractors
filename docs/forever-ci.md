@@ -84,6 +84,8 @@ requested by the workflow.
 
 Windows run blocks explicitly inspect `$LASTEXITCODE` after every external
 command, so a failed early command cannot be hidden by a successful later one.
+The Linux job compiles its debug profile with `opt-level = 3`; debug assertions
+and overflow checks stay enabled, and the release profile is unchanged.
 Each job has a twenty-minute limit, and newer runs cancel older runs of the same
 workflow/ref. No tests modify source formatting.
 
