@@ -175,7 +175,8 @@ fn v51_context_uses_stable_component_bits_without_aliases() {
         components: product.components,
     };
     assert_eq!(context.components, 25);
-    assert_eq!(context.validate(), Ok(()));
+    // Build 70450 packages are admitted on Linux only.
+    assert_eq!(context.validate().is_ok(), cfg!(target_os = "linux"));
     assert!(context.contains(Component::Db2));
     assert!(context.contains(Component::Terrain));
     assert!(context.contains(Component::Collision));
