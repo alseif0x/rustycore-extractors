@@ -154,8 +154,12 @@
       "expect": "all 1,161 selected esES DB2 artifacts of the local wowf 1.60.1.71542 client pass inspect, extract, verify and verify-links"
     },
     {
+      "case": "real-build-71619",
+      "expect": "all 1,161 selected esES DB2 artifacts of the local wowf 1.60.1.71619 client pass inspect, extract, verify and verify-links with unchanged source"
+    },
+    {
       "case": "other-builds",
-      "expect": "software support only until a real run for that build is recorded; build 71619 has not been run"
+      "expect": "software support only until a real run for that build is recorded"
     }
   ],
   "legacy_preservation": {

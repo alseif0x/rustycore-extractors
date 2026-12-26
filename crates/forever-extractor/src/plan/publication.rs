@@ -20,6 +20,7 @@ pub enum PublicationProfile {
     Build70450Db2PartialV1,
     Build70862Db2PartialV1,
     SchemaBoundDb2PartialV1,
+    SchemaBoundDb2GtCamerasV1,
     Build70450Db2ProvidedKeysV1,
     Build70450Db2GtCamerasV1,
     Build70450NavigationV1,
@@ -331,12 +332,19 @@ impl PublicationProfile {
         }
         if matches!(
             self,
-            Self::Build70862Db2PartialV1 | Self::SchemaBoundDb2PartialV1
+            Self::Build70862Db2PartialV1
+                | Self::SchemaBoundDb2PartialV1
+                | Self::SchemaBoundDb2GtCamerasV1
         ) {
-            let build_admitted = if self == Self::SchemaBoundDb2PartialV1 {
-                forever_casc::is_schema_bound_build(plan.build)
-            } else {
+            let build_admitted = if self == Self::Build70862Db2PartialV1 {
                 plan.build == 70862
+            } else {
+                forever_casc::is_schema_bound_build(plan.build)
+            };
+            let components = if self == Self::SchemaBoundDb2GtCamerasV1 {
+                Component::Db2.bit() | Component::GameTables.bit() | Component::Cameras.bit()
+            } else {
+                Component::Db2.bit()
             };
             if !build_admitted {
                 return Err("product_plan_build");
@@ -344,7 +352,7 @@ impl PublicationProfile {
             if plan.schema_catalog != SchemaCatalog::WowDbDefs70862V1 {
                 return Err("product_plan_schema_catalog");
             }
-            if plan.components != Component::Db2.bit()
+            if plan.components != components
                 || !matches!(plan.collision_storage, CollisionStorage::Resident)
                 || plan.decryption != super::Decryption::Disabled
                 || plan.map_domain.is_some()
@@ -773,6 +781,7 @@ impl PublicationProfile {
             | Self::Build70450Db2PartialV1
             | Self::Build70862Db2PartialV1
             | Self::SchemaBoundDb2PartialV1
+            | Self::SchemaBoundDb2GtCamerasV1
             | Self::Build70450PartialCatalogTerrainV1
             | Self::Build70450CompatibleTerrainV1
             | Self::Build70450NavigationV1

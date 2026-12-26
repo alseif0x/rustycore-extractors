@@ -55,7 +55,7 @@ class ProductV59Contract(unittest.TestCase):
             self.contract["legacy_preservation"]["v58_acceptance_transferred_to_v59"]
         )
         cases = {row["case"]: row["expect"] for row in self.contract["acceptance_matrix"]}
-        self.assertIn("71619 has not been run", cases["other-builds"])
+        self.assertIn("with unchanged source", cases["real-build-71619"])
         self.assertTrue((ROOT / "docs/forever-product-v59.md").is_file())
 
 

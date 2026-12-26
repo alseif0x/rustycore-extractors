@@ -677,7 +677,9 @@ impl Run {
                 70450 => [db2, db2_terrain, db2_collision, db2_terrain | db2_collision]
                     .contains(&self.context.components),
                 70862 => self.context.components == db2,
-                build if crate::is_schema_bound_build(build) => self.context.components == db2,
+                build if crate::is_schema_bound_build(build) => {
+                    crate::admission::is_schema_bound_components(self.context.components)
+                }
                 _ => false,
             };
             if !admitted {

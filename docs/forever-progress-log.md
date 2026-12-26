@@ -6726,3 +6726,12 @@ than 70862 table by table against `wowdbdefs-70862-v1`. The real build-71542 run
 `v59-db2-71542-20261226T054958Z` passed inspect, extract (1,161 files /
 57,360,162 bytes), verify and verify-links. Build 71619 has not been run. See
 `docs/forever-product-v59.md`.
+
+### Build 71619 and product v60 — 2026-12-26
+
+After the client update, v59 passed on build 71619 with unchanged source: run
+`v59-db2-71619-20261226T063954Z`, 1,161 files / 57,442,886 bytes. v60 adds
+GameTables and cameras under the same schema rule: run
+`v60-db2-gt-cameras-71619-20261226T064151Z`, 1,191 files / 57,607,719 bytes; verify and
+verify-links pass. Terrain is the next component. See
+`docs/forever-product-v60.md`.

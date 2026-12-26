@@ -81,16 +81,23 @@ pub fn discover_with_contract(
 /// Product-v11 supplied-byte discovery only; the caller separately admits build70374.
 /// Standalone camera contracts, options and manifests retain their old admissions.
 pub fn discover_70374(bytes: &[u8]) -> Result<CameraPlan, &'static str> {
+    discover_catalog(forever_db2::catalog::WOWDBDEFS_70374_CATALOG_ID, bytes)
+}
+
+/// Product-v60 supplied-byte discovery against the pinned 70862 schema. The
+/// caller separately admits the later build that carries this schema.
+pub fn discover_70862(bytes: &[u8]) -> Result<CameraPlan, &'static str> {
+    discover_catalog(forever_db2::catalog::WOWDBDEFS_70862_CATALOG_ID, bytes)
+}
+
+fn discover_catalog(catalog_id: &str, bytes: &[u8]) -> Result<CameraPlan, &'static str> {
     if bytes.len() > MAX_SOURCE_BYTES {
         return Err("camera_policy_limit");
     }
     let metadata = Metadata::read(&mut Cursor::new(bytes)).map_err(|error| error.code())?;
-    let table = CharacterTable::from_catalog_id(
-        forever_db2::catalog::WOWDBDEFS_70374_CATALOG_ID,
-        "CinematicCamera",
-    )
-    .map_err(|_| "camera_source_schema")?
-    .ok_or("camera_source_schema")?;
+    let table = CharacterTable::from_catalog_id(catalog_id, "CinematicCamera")
+        .map_err(|_| "camera_source_schema")?
+        .ok_or("camera_source_schema")?;
     if metadata.header.layout_hash != SOURCE_LAYOUT {
         return Err("camera_source_schema");
     }

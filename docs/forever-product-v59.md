@@ -46,8 +46,25 @@ producer `8c5b867635769c68f486e8d2a57d96ba918b384ef556ecd9968c5b5b3cf86081`,
 inventory `4f9fb9627e2f6114d21769bfb9d89bf2de223ea76d1b679ed74fad3a4df3e419`.
 `.build.info` was unchanged.
 
+## Real run: build 71619, 2026-12-26
+
+The same source, without code changes, passed on the live build as soon as the
+client was updated. Run `v59-db2-71619-20261226T063954Z`: 1,161 files /
+57,442,886 bytes in 28 s.
+
+| Step | Exit | Report SHA-256 |
+| --- | ---: | --- |
+| `inspect` | 0 | `e59ffe46fbab2d08cebc10914b8b41d0b5cb0b3b5826377e494a04a21f38037a` |
+| `extract` | 0 | `5476834f81a3463d5d7fdb8f236b3958b1c76383413d6c82be1c2dd64489f22c` |
+| `verify` | 0 | `a1c36e8b6cd147c5559f3e505661d797b0ac2c6d71a183e6e8984c7aa389fa9d` |
+| `verify-links` | 0 | `e05a40fff3f0a605c82c52c2353560e9d884fb146be290dddc7911496dc79149` |
+
+Plan SHA-256 `c22d623eb6cd2ae44cb0554a2a8cc894c5a41606fd7e92d080566a2a87f5ec1b`, producer
+`8c5b867635769c68f486e8d2a57d96ba918b384ef556ecd9968c5b5b3cf86081`, inventory
+`c0d641d00995d0bc743f218938a5caf2be5ffb5d59a33fe3dcd96e793ebb6697`. `.build.info` was unchanged.
+
 ## Boundary
 
-Linux and DB2 only. Build 71619 has not been run. GameTables, cameras, terrain,
-collision and navigation have no revision for 70862 or later. There is no
-decryption, native comparison, RustyCore runtime or release acceptance.
+Linux and DB2 only; [v60](forever-product-v60.md) adds GameTables and cameras.
+Terrain, collision and navigation have no revision for 70862 or later. There is
+no decryption, native comparison, RustyCore runtime or release acceptance.

@@ -304,7 +304,7 @@ fn open_inner(
         root_layout: plan.root_layout,
         limits: Default::default(),
     };
-    let mut store = if plan.is_v59() {
+    let mut store = if plan.is_schema_bound() {
         #[cfg(target_os = "linux")]
         {
             if forever_casc::admit_db2_schema_bound(client).map_err(|e| Error::from(e.code()))?
@@ -312,7 +312,7 @@ fn open_inner(
             {
                 return Err("product_build_mismatch".into());
             }
-            // v59 disables decryption; supplied keys were rejected above.
+            // Schema-bound revisions disable decryption; supplied keys were rejected above.
             LocalStore::open_db2_schema_bound(client, options)
         }
         #[cfg(not(target_os = "linux"))]
@@ -469,7 +469,7 @@ pub fn admit(plan: &Plan) -> Result<(), Error> {
         || plan.is_v21()
         || plan.is_v24()
         || plan.is_v58()
-        || plan.is_v59()
+        || plan.is_schema_bound()
     {
         return Err("product_platform".into());
     }
@@ -847,6 +847,7 @@ fn extract_inner(
     };
     admit_partial_manifest_scope(plan, &mut run)?;
     if plan.is_v51()
+        || plan.is_schema_bound()
         || plan.is_v50()
         || plan.is_v25()
         || plan.is_v27()
@@ -1500,7 +1501,7 @@ fn partial_db2_declarations(
     if !partial_db2_table_admitted(plan, table_name) {
         return Err("product_partial_profile".into());
     }
-    let facts = if plan.is_v59() {
+    let facts = if plan.is_schema_bound() {
         forever_db2::availability::read_structure_schema_bound(
             &CompleteDb2Source(bytes),
             table_name,
@@ -1550,7 +1551,7 @@ fn publish_v26_db2_table(
 ) -> Result<(), Error> {
     if !plan.is_v26()
         && !plan.is_v58()
-        && !plan.is_v59()
+        && !plan.is_schema_bound()
         && !plan.is_v27()
         && !plan.is_v28()
         && !plan.is_v29()
@@ -1582,7 +1583,7 @@ fn publish_v26_db2_table(
     if bytes.is_empty() || bytes.len() as u64 > DB2_FILE_BYTES {
         return Err("product_file_limit".into());
     }
-    if plan.is_v59() {
+    if plan.is_schema_bound() {
         require_schema_bound(bytes, &entry.name)?;
     }
     let path = format!("dbc/{}/{}.db2", plan.locale.name(), entry.name);
@@ -1602,7 +1603,7 @@ fn admit_partial_manifest_scope(plan: &Plan, run: &mut Run) -> Result<(), Error>
     if !plan.is_v25()
         && !plan.is_v26()
         && !plan.is_v58()
-        && !plan.is_v59()
+        && !plan.is_schema_bound()
         && !plan.is_v27()
         && !plan.is_v28()
         && !plan.is_v29()
@@ -1678,7 +1679,7 @@ fn db2(
         if ((plan.is_v50() || plan.is_v51()) && partial_db2_table_admitted(plan, &entry.name))
             || plan.is_v26()
             || plan.is_v58()
-            || plan.is_v59()
+            || plan.is_schema_bound()
             || plan.is_v27()
             || plan.is_v28()
             || plan.is_v29()
@@ -1706,7 +1707,7 @@ fn db2(
         {
             #[cfg(target_os = "linux")]
             {
-                let available = if plan.is_v59() {
+                let available = if plan.is_schema_bound() {
                     store.read_file_data_id_available_schema_bound_with_limit(entry.id, cap)
                 } else if plan.is_v58() {
                     store.read_file_data_id_available_70862_with_limit(entry.id, cap)
@@ -1919,7 +1920,9 @@ fn camera_plan(
             sha256: integrity::digest(source),
         })?;
     }
-    let discovered = if product.is_v11() {
+    let discovered = if product.is_v60() {
+        cameras::discover_70862(source)?
+    } else if product.is_v11() {
         cameras::discover_70374(source)?
     } else if product.is_v9() {
         cameras::discover_with_contract(cameras::CameraContract::Build70338V1, source)?
@@ -1948,7 +1951,7 @@ fn db2_read_limit(plan: &Plan, total: u64) -> Result<u64, Error> {
     }
     if plan.is_v26()
         || plan.is_v58()
-        || plan.is_v59()
+        || plan.is_schema_bound()
         || plan.is_v27()
         || plan.is_v28()
         || plan.is_v29()
@@ -2311,6 +2314,9 @@ mod v58_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "driver/v59_tests.rs"]
 mod v59_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "driver/v60_tests.rs"]
+mod v60_tests;
 
 #[cfg(test)]
 mod platform_tests;
@@ -2488,7 +2494,7 @@ mod v19_reader_tests {
     }
 
     // Same bounded synthetic WDC5 shape used by the existing camera reader tests.
-    fn camera_source(ids: &[u32]) -> Vec<u8> {
+    pub(super) fn camera_source(ids: &[u32]) -> Vec<u8> {
         let mut out = vec![0; 384];
         out[..4].copy_from_slice(b"WDC5");
         put32(&mut out, 4, 5);
@@ -2526,7 +2532,7 @@ mod v19_reader_tests {
         out
     }
 
-    fn numeric_table(columns: usize) -> Vec<u8> {
+    pub(super) fn numeric_table(columns: usize) -> Vec<u8> {
         let header = (0..columns)
             .map(|index| format!("v{index}"))
             .collect::<Vec<_>>()
