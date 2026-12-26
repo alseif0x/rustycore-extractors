@@ -851,7 +851,7 @@ mod schema_bound_context_tests {
                     components,
                 };
                 let expected =
-                    cfg!(target_os = "linux") && build > 70862 && [1, 7].contains(&components);
+                    cfg!(target_os = "linux") && build > 70862 && [1, 7, 15].contains(&components);
                 assert_eq!(c.validate().is_ok(), expected, "{build} mask {components}");
                 if expected {
                     assert_eq!(Context::parse(&c.json()).unwrap(), c);
