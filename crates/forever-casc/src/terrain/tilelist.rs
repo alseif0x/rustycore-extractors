@@ -35,6 +35,13 @@ impl TileList {
         }
         Ok(Self::header(build))
     }
+    /// Codec for a build after 70862; the list carries that exact build.
+    pub fn new_schema_bound(build: u32) -> Result<Self, Error> {
+        if !crate::is_schema_bound_build(build) {
+            return Err(Error::Build);
+        }
+        Ok(Self::header(build))
+    }
     fn header(build: u32) -> Self {
         let mut bytes = [b'0'; BYTES];
         bytes[..4].copy_from_slice(b"MAPS");
@@ -61,6 +68,10 @@ pub fn verify_70374(bytes: &[u8], build: u32) -> Result<(), Error> {
 /// Explicit70450 list verification; no source or referenced-file authentication.
 pub fn verify_70450(bytes: &[u8], build: u32) -> Result<(), Error> {
     verify_header(bytes, &TileList::new_70450(build)?)
+}
+/// List verification for a build after 70862.
+pub fn verify_schema_bound(bytes: &[u8], build: u32) -> Result<(), Error> {
+    verify_header(bytes, &TileList::new_schema_bound(build)?)
 }
 fn verify_header(bytes: &[u8], header: &TileList) -> Result<(), Error> {
     if bytes.len() != BYTES

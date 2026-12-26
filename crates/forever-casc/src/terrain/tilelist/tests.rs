@@ -130,3 +130,26 @@ fn explicit_70450_tilelist_build_verify_round_trip_is_separate_from_70374() {
     assert_eq!(verify_70450(list.bytes(), 70374), Err(Error::Build));
     assert_eq!(verify_70374(list.bytes(), 70450), Err(Error::Build));
 }
+
+#[test]
+fn schema_bound_lists_accept_only_the_exact_later_build() {
+    for build in [0, 70_170, 70_450, 70_862] {
+        assert_eq!(TileList::new_schema_bound(build).err(), Some(Error::Build));
+    }
+    let mut list = TileList::new_schema_bound(71_619).unwrap();
+    list.set(3, 2).unwrap();
+    assert_eq!(list.bytes()[8..12], 71_619u32.to_le_bytes());
+    verify_schema_bound(list.bytes(), 71_619).unwrap();
+    assert!(verify_schema_bound(list.bytes(), 71_620).is_err());
+    assert!(verify_70450(list.bytes(), 70_450).is_err());
+}
+
+#[test]
+fn terrain_and_client_admission_agree_on_later_builds() {
+    for build in [0, 70_450, 70_861, 70_862, 70_863, 71_619, u32::MAX] {
+        assert_eq!(
+            forever_terrain::maps::is_schema_bound_build(build),
+            crate::is_schema_bound_build(build)
+        );
+    }
+}

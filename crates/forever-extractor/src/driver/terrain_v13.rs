@@ -168,6 +168,10 @@ impl Coverage {
                     && (i == 0 || self.maps[i - 1].materialized_ordinal < m.materialized_ordinal),
             )?;
             match m.wdt {
+                // Build 70374 never admits an encrypted WDT.
+                available::WdtDisposition::Encrypted => {
+                    return Err("product_terrain_coverage".into());
+                }
                 available::WdtDisposition::Loaded => {
                     let present = m.known_present_tiles.ok_or("product_terrain_coverage")?;
                     require(
@@ -216,6 +220,9 @@ impl Coverage {
         let mut unavailable = 0u64;
         for m in &self.maps {
             let (wdt, present) = match m.wdt {
+                available::WdtDisposition::Encrypted => {
+                    return Err("product_terrain_coverage".into());
+                }
                 available::WdtDisposition::Loaded => {
                     ("loaded", m.known_present_tiles.unwrap().to_string())
                 }

@@ -1272,7 +1272,7 @@ fn verify_selected_geometry(
             bytes.resize(length, 0);
             file.read_exact(&mut bytes).map_err(|_| BAD)?;
             if is_terrain {
-                terrain.inspect(artifact, &bytes)?;
+                terrain.inspect(artifact, &bytes, 70450)?;
             } else if is_liquid_table {
                 let name = if artifact.path.ends_with("/LiquidMaterial.db2") {
                     "LiquidMaterial"
@@ -1322,7 +1322,8 @@ fn verify_selected_geometry(
             } else if is_map {
                 map_authentication = Some(authenticate_v28_map(&bytes)?);
                 if plan.is_v51() {
-                    terrain_map = Some(crate::driver::terrain_v20::authenticate_map(&bytes)?);
+                    terrain_map =
+                        Some(crate::driver::terrain_v20::authenticate_map(&bytes, 70450)?);
                 }
             } else if is_gameobjects {
                 gameobject_authentication = Some(authenticate_v47_gameobjects(&bytes)?);

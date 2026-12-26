@@ -11,7 +11,7 @@ use crate::{
 use forever_casc::{
     local_store::LocalStore,
     package::{self, Artifact, Component, Context, Run},
-    terrain::{available_70450 as available, plan, run, tilelist},
+    terrain::{available_70450 as available, available_schema_bound, plan, run, tilelist},
 };
 use forever_db2::availability::{SectionCoverage, SectionState};
 use std::{collections::BTreeSet, fmt::Write};
@@ -53,6 +53,48 @@ pub fn package_limits_v51(budget: super::DiskBudget) -> package::Limits {
         .and_then(|bytes| bytes.checked_add(112))
         .expect("v51 package byte budget must fit u64");
     limits
+}
+
+/// Later builds keep every rule here and change only the pinned readers,
+/// codecs and coverage profile.
+fn profile(build: u32) -> &'static str {
+    if forever_casc::is_schema_bound_build(build) {
+        available_schema_bound::COMPATIBLE_FULL_MAP_PROFILE
+    } else {
+        available::COMPATIBLE_FULL_MAP_PROFILE
+    }
+}
+fn read_map(
+    build: u32,
+    source: &impl forever_db2::availability::Source,
+) -> Result<
+    forever_db2::availability::AvailableRecords<forever_db2::terrain_sources::MapFields>,
+    Error,
+> {
+    if forever_casc::is_schema_bound_build(build) {
+        forever_db2::availability::read_map_70862(source)
+    } else {
+        forever_db2::availability::read_map_70450(source)
+    }
+    .map_err(|_| Error::from("product_terrain_coverage_authentication"))
+}
+fn verify_list(bytes: &[u8], build: u32) -> Result<(), Error> {
+    if forever_casc::is_schema_bound_build(build) {
+        tilelist::verify_schema_bound(bytes, build)
+    } else {
+        tilelist::verify_70450(bytes, build)
+    }
+    .map_err(|_| Error::from("product_tilelist"))
+}
+fn verify_tile(bytes: &[u8], build: u32) -> Result<(), Error> {
+    let limit = forever_terrain::maps::MAX_MAP_BYTES;
+    if forever_casc::is_schema_bound_build(build) {
+        forever_terrain::maps::verify_schema_bound(bytes, build, limit)
+    } else {
+        forever_terrain::maps::verify_70450(bytes, build, limit)
+    }
+    .map(|_| ())
+    .map_err(|error| Error::from(error.code()))
 }
 
 fn require(ok: bool) -> Result<(), Error> {
@@ -152,9 +194,12 @@ impl Coverage {
             Component::Terrain.bit()
         };
         require(
-            self.context.build == 70450
+            (self.context.build == 70450
                 && (self.context.components == component_mask
-                    || (self.map_wdt_file_data_ids.is_some() && self.context.components == 25)),
+                    || (self.map_wdt_file_data_ids.is_some() && self.context.components == 25)))
+                || (forever_casc::is_schema_bound_build(self.context.build)
+                    && self.map_wdt_file_data_ids.is_some()
+                    && self.context.components == 15),
         )?;
         selection_text(self.selection)?;
         require(
@@ -217,11 +262,15 @@ impl Coverage {
                             && outcome.missing_root_adts == present - outcome.converted_tiles,
                     )?;
                 }
-                available::WdtDisposition::Unavailable => require(
-                    outcome.known_present_tiles.is_none()
-                        && outcome.converted_tiles == 0
-                        && outcome.missing_root_adts == 0,
-                )?,
+                available::WdtDisposition::Unavailable | available::WdtDisposition::Encrypted => {
+                    require(
+                        (outcome.wdt == available::WdtDisposition::Unavailable
+                            || forever_casc::is_schema_bound_build(self.context.build))
+                            && outcome.known_present_tiles.is_none()
+                            && outcome.converted_tiles == 0
+                            && outcome.missing_root_adts == 0,
+                    )?;
+                }
             }
         }
         if let Some(identities) = &self.map_wdt_file_data_ids {
@@ -254,7 +303,7 @@ impl Coverage {
         write!(
             output,
             "terrain-coverage\t{version}\nprofile\t{}\ncontext\t{}\nselection\t{}\npack\t{}\nmap-bytes\t{}\t{}\nmap-auth\t{}\t{}\nmap-rows\t{}\t{}\t{}\n",
-            available::COMPATIBLE_FULL_MAP_PROFILE,
+            profile(self.context.build),
             self.context.json(),
             selection_text(self.selection)?,
             self.pack,
@@ -293,6 +342,10 @@ impl Coverage {
                 available::WdtDisposition::Unavailable => {
                     unavailable += 1;
                     ("unavailable", "unknown".into())
+                }
+                available::WdtDisposition::Encrypted => {
+                    unavailable += 1;
+                    ("encrypted", "unknown".into())
                 }
             };
             known += outcome.known_present_tiles.unwrap_or(0) as u64;
@@ -346,8 +399,9 @@ impl Coverage {
         let mut lines = text.lines();
         let version = fields(&mut lines, "terrain-coverage", 2)?[1];
         require(version == "2" || version == "3")?;
-        require(fields(&mut lines, "profile", 2)?[1] == available::COMPATIBLE_FULL_MAP_PROFILE)?;
+        let declared_profile = fields(&mut lines, "profile", 2)?[1];
         let context = Context::parse(fields(&mut lines, "context", 2)?[1])?;
+        require(declared_profile == profile(context.build))?;
         let selected = fields(&mut lines, "selection", 2)?[1];
         let selection = if selected == "all-available-maps" {
             Selection::All
@@ -428,6 +482,7 @@ impl Coverage {
                     let wdt = match values[4 + shift] {
                         "loaded" => available::WdtDisposition::Loaded,
                         "unavailable" => available::WdtDisposition::Unavailable,
+                        "encrypted" => available::WdtDisposition::Encrypted,
                         _ => return Err("product_terrain_coverage".into()),
                     };
                     let known_present_tiles = if values[5 + shift] == "unknown" {
@@ -498,8 +553,8 @@ impl Bits {
         self.maps[index / 64] |= bit;
         Ok(())
     }
-    fn tile_list(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        tilelist::verify_70450(bytes, 70450).map_err(|_| Error::from("product_tilelist"))?;
+    fn tile_list(&mut self, bytes: &[u8], build: u32) -> Result<(), Error> {
+        verify_list(bytes, build)?;
         require(!self.list)?;
         self.list = true;
         for (index, &byte) in bytes[12..].iter().enumerate() {
@@ -526,6 +581,7 @@ fn map_bits(maps: &mut Vec<Bits>, id: u32) -> Result<&mut Bits, Error> {
 }
 
 struct Sink<'a> {
+    build: u32,
     run: &'a mut Run,
     maps: Vec<Bits>,
     outcomes: Vec<available::CompatibleMapOutcome>,
@@ -580,11 +636,12 @@ impl available::Sink for Sink<'_> {
             })
     }
     fn tile_list(&mut self, id: u32, list: &tilelist::TileList) -> Result<(), run::SinkError> {
+        let build = self.build;
         let map = map_bits(&mut self.maps, id).map_err(|error| {
             self.error = Some(error);
             run::SinkError
         })?;
-        map.tile_list(list.bytes())
+        map.tile_list(list.bytes(), build)
             .and_then(|()| require(map.maps == map.listed))
             .map_err(|error| {
                 self.error = Some(error);
@@ -642,11 +699,14 @@ fn producer_map_identities(
     store: &mut LocalStore,
     selection: Selection,
 ) -> Result<ProducerMapSelection, Error> {
-    let source = store
-        .read_file_data_id_available_70450_with_limit(run::MAP_ID, 16 * 1024 * 1024)
-        .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
-    let available = forever_db2::availability::read_map_70450(&source)
-        .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
+    let build = store.build().build;
+    let source = if forever_casc::is_schema_bound_build(build) {
+        store.read_file_data_id_available_schema_bound_with_limit(run::MAP_ID, 16 * 1024 * 1024)
+    } else {
+        store.read_file_data_id_available_70450_with_limit(run::MAP_ID, 16 * 1024 * 1024)
+    }
+    .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
+    let available = read_map(build, &source)?;
     let materialized = available
         .materialize()
         .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
@@ -755,19 +815,29 @@ pub fn extract(
             .is_some_and(|bytes| bytes <= SINK_BYTES),
     )?;
     let mut sink = Sink {
+        build: context.build,
         run,
         maps,
         outcomes,
         expected_map_identities: producer_maps.as_ref().map(|maps| maps.selected.clone()),
         error: None,
     };
-    let completed =
+    let completed = if product.is_v61() {
+        available_schema_bound::run_compatible_full_maps(
+            store,
+            selection,
+            product.pack,
+            limits,
+            &mut sink,
+        )
+    } else {
         available::run_compatible_full_maps(store, selection, product.pack, limits, &mut sink)
-            .map_err(|failure| {
-                sink.error
-                    .take()
-                    .unwrap_or_else(|| failure.error.code().into())
-            })?;
+    }
+    .map_err(|failure| {
+        sink.error
+            .take()
+            .unwrap_or_else(|| failure.error.code().into())
+    })?;
     let plan = completed.plan();
     let stats = completed.stats();
     require(
@@ -913,9 +983,8 @@ impl forever_db2::availability::Source for SealedMapSource<'_> {
     }
 }
 
-pub(crate) fn authenticate_map(bytes: &[u8]) -> Result<AuthenticatedMap, Error> {
-    let source = forever_db2::availability::read_map_70450(&SealedMapSource(bytes))
-        .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
+pub(crate) fn authenticate_map(bytes: &[u8], build: u32) -> Result<AuthenticatedMap, Error> {
+    let source = read_map(build, &SealedMapSource(bytes))?;
     require(source.sections().len() <= 16)
         .map_err(|_| Error::from("product_terrain_coverage_authentication"))?;
     let direct_rows = source.direct_records().len();
@@ -947,18 +1016,16 @@ pub(crate) fn authenticate_map(bytes: &[u8]) -> Result<AuthenticatedMap, Error> 
     })
 }
 
+#[derive(Default)]
 pub struct VerifyFacts {
     coverage: Option<Coverage>,
     maps: Vec<Bits>,
 }
 impl VerifyFacts {
     pub fn new() -> Self {
-        Self {
-            coverage: None,
-            maps: Vec::new(),
-        }
+        Self::default()
     }
-    pub fn inspect(&mut self, artifact: &Artifact, bytes: &[u8]) -> Result<(), Error> {
+    pub fn inspect(&mut self, artifact: &Artifact, bytes: &[u8], build: u32) -> Result<(), Error> {
         if artifact.path == COVERAGE_PATH || artifact.path == COVERAGE_PATH_V24 {
             require(self.coverage.is_none())?;
             let coverage = Coverage::parse(bytes)?;
@@ -968,11 +1035,10 @@ impl VerifyFacts {
             self.coverage = Some(coverage);
         } else if artifact.path.ends_with(".tilelist") {
             let id = parse_list(&artifact.path)?;
-            map_bits(&mut self.maps, id)?.tile_list(bytes)?;
+            map_bits(&mut self.maps, id)?.tile_list(bytes, build)?;
         } else {
             let (id, x, y) = parse_tile(&artifact.path)?;
-            forever_terrain::maps::verify_70450(bytes, 70450, forever_terrain::maps::MAX_MAP_BYTES)
-                .map_err(|error| Error::from(error.code()))?;
+            verify_tile(bytes, build)?;
             map_bits(&mut self.maps, id)?.tile(x, y)?;
         }
         Ok(())
@@ -1192,6 +1258,14 @@ pub fn admit_metadata_v24(product: &Plan, artifacts: &[Artifact]) -> Result<(), 
     admit_metadata_with_coverage_path(product, &terrain, COVERAGE_PATH_V24)
 }
 
+/// v61 terrain files; the caller admits every other component separately.
+pub fn admit_metadata_v61(product: &Plan, terrain: &[Artifact]) -> Result<(), Error> {
+    if !product.is_v61() {
+        return Err("product_terrain_profile".into());
+    }
+    admit_metadata_with_coverage_path(product, terrain, COVERAGE_PATH_V24)
+}
+
 fn admit_metadata_v51(product: &Plan, artifacts: &[Artifact]) -> Result<(), Error> {
     if !product.is_v51() {
         return Err("product_terrain_profile".into());
@@ -1348,6 +1422,22 @@ mod tests {
                 root: root_path,
                 client,
                 output,
+            }
+        }
+        /// A later `wowf` client; partial Map declarations have their own v59 tests.
+        fn new_v61(product: &str, build: u32, wdt_hole: Option<std::ops::Range<usize>>) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "rce-v61-terrain-synthetic-{}-{}",
+                std::process::id(),
+                NEXT_LAB.fetch_add(1, Ordering::Relaxed)
+            ));
+            let client = root.join("client");
+            fs::create_dir_all(&client).unwrap();
+            write_synthetic_client_for(&client, true, false, wdt_hole, product, build);
+            Self {
+                output: root.join("output"),
+                root,
+                client,
             }
         }
         fn run(&self) -> forever_casc::package::Summary {
@@ -1584,6 +1674,24 @@ mod tests {
         write_synthetic_client_inner(client, with_wdt, false);
     }
     fn write_synthetic_client_inner(client: &std::path::Path, with_wdt: bool, partial_map: bool) {
+        let wdt_hole = None;
+        write_synthetic_client_for(
+            client,
+            with_wdt,
+            partial_map,
+            wdt_hole,
+            "wow_classic_beta",
+            70450,
+        );
+    }
+    fn write_synthetic_client_for(
+        client: &std::path::Path,
+        with_wdt: bool,
+        partial_map: bool,
+        wdt_hole: Option<std::ops::Range<usize>>,
+        product: &str,
+        build: u32,
+    ) {
         let mut map = if partial_map {
             unknown_tact_map(map_db2())
         } else {
@@ -1604,7 +1712,7 @@ mod tests {
             (TYPE_ID, type_db2(), None),
         ];
         if with_wdt {
-            inputs.push((100, wdt(), None));
+            inputs.push((100, wdt(), wdt_hole));
         }
         inputs.push((201, adt(), None));
 
@@ -1682,7 +1790,7 @@ mod tests {
         }
 
         let config = format!(
-            "root = {}\nencoding = {} {}\nencoding-size = {} {}\nbuild-uid = wow_classic_beta\nbuild-name = synthetic-70450\n",
+            "root = {}\nencoding = {} {}\nencoding-size = {} {}\nbuild-uid = {product}\nbuild-name = synthetic-{build}\n",
             hex16(root_ckey),
             hex16(encoding_ckey),
             hex16(encoding_ekey),
@@ -1702,7 +1810,7 @@ mod tests {
         fs::write(
             client.join(".build.info"),
             format!(
-                "Product!STRING:0|Active!DEC:1|Version!STRING:0|Build Key!HEX:16|CDN Key!HEX:16|Tags!STRING:0\nwow_classic_beta|1|1.60.1.70450|{}|{}|enUS\n",
+                "Product!STRING:0|Active!DEC:1|Version!STRING:0|Build Key!HEX:16|CDN Key!HEX:16|Tags!STRING:0\n{product}|1|1.60.1.{build}|{}|{}|enUS\n",
                 hex16(config_ckey),
                 hex16([0x55; 16]),
             ),
@@ -2127,7 +2235,7 @@ mod tests {
     #[test]
     fn v24_coverage_authentication_binds_sealed_map_identity_and_materialized_count() {
         let bytes = map_db2();
-        let map = authenticate_map(&bytes).unwrap();
+        let map = authenticate_map(&bytes, 70450).unwrap();
         assert_eq!(map.rows, [(2, 100)]);
         assert_eq!(map.materialized_rows, 1);
 
@@ -2240,5 +2348,138 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// Publishes the small components directly and terrain through its producer.
+    fn package_v61(lab: &Lab, build: u32) -> (Plan, Context) {
+        let product = Plan::parse(
+            &include_str!("../../../../tests/contracts/fixtures/forever-product-v61/map2.tsv")
+                .replace("build\t71619", &format!("build\t{build}"))
+                .replace("locale\tesES", "locale\tenUS"),
+        )
+        .unwrap();
+        let mut store = LocalStore::open_db2_schema_bound(
+            &lab.client,
+            forever_casc::local_store::OpenOptions {
+                locale: Locale::EnUs,
+                index_layouts: [local_index::Layout::Contiguous; 16],
+                root_layout: root::Layout::Header50893V2,
+                limits: Default::default(),
+            },
+        )
+        .unwrap();
+        let context = Context {
+            build,
+            locale: product.locale,
+            source_sha256: [1; 32],
+            plan_sha256: integrity::digest(product.render().as_bytes()),
+            producer_sha256: [2; 32],
+            components: product.components,
+        };
+        let mut run = Run::create(&lab.output, context, &[], package_limits_v27()).unwrap();
+        super::super::admit_partial_manifest_scope(&product, &mut run).unwrap();
+        super::super::v61_tests::publish_small_components(&product, &mut store, &mut run);
+        extract(&product, &mut store, &mut run, context).unwrap();
+        run.finish_component(Component::Terrain).unwrap();
+        run.finish().unwrap();
+        (product, context)
+    }
+
+    #[test]
+    fn v61_extracts_and_authenticates_terrain_for_later_builds() {
+        for build in [70_863, 71_619] {
+            let lab = Lab::new_v61("wowf", build, None);
+            let (product, context) = package_v61(&lab, build);
+            let bytes = fs::read(lab.output.join(COVERAGE_PATH_V24)).unwrap();
+            let coverage = Coverage::parse(&bytes).unwrap();
+            assert_eq!(coverage.map_wdt_file_data_ids, Some(vec![(2, 100)]));
+            assert_eq!(coverage.maps[0].converted_tiles, 1);
+            let tile =
+                fs::read(lab.output.join(plan::map_relative_path(2, 3, 2).unwrap())).unwrap();
+            assert_eq!(tile[8..12], build.to_le_bytes());
+            assert!(verify_tile(&tile, build).is_ok());
+            assert!(verify_tile(&tile, build + 1).is_err());
+            crate::verify::verify(&product, &lab.output, Some(context)).unwrap();
+            crate::verify::verify_links(&product, &lab.output, Some(context)).unwrap();
+
+            // The profile line is bound to the build in the same document.
+            let text = String::from_utf8(bytes).unwrap();
+            let old = text.replace(profile(build), profile(70450));
+            assert_ne!(old, text);
+            assert!(Coverage::parse(old.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn v61_terrain_requires_the_later_build_runner() {
+        // The build-70450 runner refuses a later client.
+        let lab = Lab::new_v61("wowf", 71_619, None);
+        let mut store = LocalStore::open_db2_schema_bound(
+            &lab.client,
+            forever_casc::local_store::OpenOptions {
+                locale: Locale::EnUs,
+                index_layouts: [local_index::Layout::Contiguous; 16],
+                root_layout: root::Layout::Header50893V2,
+                limits: Default::default(),
+            },
+        )
+        .unwrap();
+        let failure = available::run_compatible_full_maps(
+            &mut store,
+            plan::Selection::MapIds(&[2]),
+            true,
+            available::FullMapLimits::default(),
+            &mut EmptySink,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error.code(), "terrain_70450_build");
+
+        // And the later-build runner refuses build 70450.
+        let lab = Lab::new(true);
+        let failure = available_schema_bound::run_compatible_full_maps(
+            &mut open_store(&lab.client),
+            plan::Selection::MapIds(&[2]),
+            true,
+            available::FullMapLimits::default(),
+            &mut EmptySink,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error.code(), "terrain_schema_bound_build");
+    }
+
+    #[test]
+    fn v61_records_an_encrypted_wdt_and_older_builds_still_reject_it() {
+        let lab = Lab::new_v61("wowf", 71_619, Some(20..100));
+        let (product, context) = package_v61(&lab, 71_619);
+        let bytes = fs::read(lab.output.join(COVERAGE_PATH_V24)).unwrap();
+        let coverage = Coverage::parse(&bytes).unwrap();
+        assert_eq!(coverage.maps[0].wdt, available::WdtDisposition::Encrypted);
+        assert_eq!(coverage.maps[0].known_present_tiles, None);
+        assert_eq!(coverage.maps[0].converted_tiles, 0);
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("\tencrypted\tunknown\t")
+        );
+        crate::verify::verify(&product, &lab.output, Some(context)).unwrap();
+
+        let mut older = partial_coverage();
+        older.maps[0].wdt = available::WdtDisposition::Encrypted;
+        older.maps[0].known_present_tiles = None;
+        assert!(older.render().is_err());
+
+        let lab = Lab::new_v61("wow_classic_beta", 70_450, Some(20..100));
+        let failure = available::run_compatible_full_maps(
+            &mut open_store(&lab.client),
+            plan::Selection::MapIds(&[2]),
+            true,
+            available::FullMapLimits::default(),
+            &mut EmptySink,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error.code(), "local_store_no_verified_encoding");
     }
 }

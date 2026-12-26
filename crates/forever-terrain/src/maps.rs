@@ -24,6 +24,14 @@ pub const VERSION: u32 = 10;
 /// remain mandatory and no conversion silently retags another build.
 pub const BUILD_70450_FORMAT_ASSUMPTION: &str =
     "build 70450 MAPS output assumes the build 70374 MAPS v10 wire layout";
+/// Builds after 70862 share one explicit assumption: their ADT input and MAPS
+/// v10 output use the build-70374 wire layout. The caller admits the client and
+/// its table schemas; the exact build tag is still written and checked.
+pub const SCHEMA_BOUND_FORMAT_ASSUMPTION: &str =
+    "builds after 70862 assume the build 70374 ADT and MAPS v10 wire layouts";
+pub const fn is_schema_bound_build(build: u32) -> bool {
+    build > 70862
+}
 pub const AREA_HEADER_BYTES: usize = 8;
 pub const AREA_FULL_BYTES: usize = AREA_HEADER_BYTES + CELL_COUNT * 2;
 pub const HOLE_BYTES: usize = CELL_COUNT * 8;
@@ -129,6 +137,18 @@ pub fn assemble_70450(
     max_bytes: usize,
 ) -> Result<Vec<u8>, Error> {
     assemble_impl(build, sections, max_bytes, Some(70450))
+}
+
+/// Assembly for a build after 70862 under `SCHEMA_BOUND_FORMAT_ASSUMPTION`.
+pub fn assemble_schema_bound(
+    build: u32,
+    sections: MapSections<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    if !is_schema_bound_build(build) {
+        return Err(Error::UnsupportedBuild);
+    }
+    assemble_impl(build, sections, max_bytes, Some(build))
 }
 
 fn assemble_impl(
@@ -347,6 +367,18 @@ pub fn verify_70450(
     max_bytes: usize,
 ) -> Result<MapView<'_>, Error> {
     verify_impl(bytes, expected_build, max_bytes, Some(70450))
+}
+
+/// Verifier for a build after 70862; the tag must equal `expected_build`.
+pub fn verify_schema_bound(
+    bytes: &[u8],
+    expected_build: u32,
+    max_bytes: usize,
+) -> Result<MapView<'_>, Error> {
+    if !is_schema_bound_build(expected_build) {
+        return Err(Error::UnsupportedBuild);
+    }
+    verify_impl(bytes, expected_build, max_bytes, Some(expected_build))
 }
 
 fn verify_impl(

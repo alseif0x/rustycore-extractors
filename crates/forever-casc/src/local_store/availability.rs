@@ -280,6 +280,22 @@ impl LocalStore {
         file_data_id: u32,
         max_decoded_bytes: u64,
     ) -> Result<AvailableSource, Error> {
+        self.read_file_data_id_available_schema_bound_with_external_budget(
+            file_data_id,
+            max_decoded_bytes,
+            0,
+            self.limits.max_memory_bytes,
+        )
+    }
+
+    /// Same gate with the terrain runner's external-budget accounting.
+    pub(crate) fn read_file_data_id_available_schema_bound_with_external_budget(
+        &mut self,
+        file_data_id: u32,
+        max_decoded_bytes: u64,
+        external_live_bytes: usize,
+        combined_cap: usize,
+    ) -> Result<AvailableSource, Error> {
         let build = self.build.build;
         if self.build.product != crate::PRODUCT_70862 || !crate::is_schema_bound_build(build) {
             return Err(Error::Build);
@@ -288,8 +304,8 @@ impl LocalStore {
             Target::SchemaBound(build),
             file_data_id,
             max_decoded_bytes,
-            0,
-            self.limits.max_memory_bytes,
+            external_live_bytes,
+            combined_cap,
         )
     }
 
@@ -545,7 +561,7 @@ impl LocalStore {
         Ok(decoded)
     }
 }
-fn only_encrypted(f: CandidateFailures) -> bool {
+pub(crate) fn only_encrypted(f: CandidateFailures) -> bool {
     f.encrypted > 0 && f.missing == 0 && f.incomplete == 0 && f.corrupt == 0 && f.unsupported == 0
 }
 fn identity(m: &std::fs::Metadata) -> (u64, u64, u32, u64, i64, i64, i64, i64) {

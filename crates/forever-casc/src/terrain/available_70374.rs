@@ -23,6 +23,8 @@ pub const FULL_MAP_PROFILE: &str = "linux70374-full-maps-available-map-v1";
 /// Separately opted-in traversal; only explicit LocalStore::MissingFile may be
 /// omitted. This profile makes no native acquisition or error-category claim.
 pub const COMPATIBLE_FULL_MAP_PROFILE: &str = "linux70374-compatible-full-maps-available-map-v1";
+pub const COMPATIBLE_FULL_MAP_PROFILE_SCHEMA_BOUND: &str =
+    "linux-schema70862-compatible-full-maps-available-map-v1";
 pub const PROFILE_70450: &str = "linux70450-selected-terrain-available-map-v1";
 pub const FULL_MAP_PROFILE_70450: &str = "linux70450-full-maps-available-map-v1";
 pub const COMPATIBLE_FULL_MAP_PROFILE_70450: &str =
@@ -32,66 +34,78 @@ pub const COMPATIBLE_FULL_MAP_PROFILE_70450: &str =
 pub(super) enum Target {
     Build70374,
     Build70450,
+    /// A build after 70862 whose tables carry the pinned 70862 schema.
+    SchemaBound(u32),
 }
 impl Target {
     const fn build(self) -> u32 {
         match self {
             Self::Build70374 => 70374,
             Self::Build70450 => 70450,
+            Self::SchemaBound(build) => build,
         }
     }
     const fn selected_profile(self) -> &'static str {
         match self {
             Self::Build70374 => PROFILE,
             Self::Build70450 => PROFILE_70450,
+            Self::SchemaBound(_) => "linux-schema70862-selected-terrain-available-map-v1",
         }
     }
     const fn full_profile(self) -> &'static str {
         match self {
             Self::Build70374 => FULL_MAP_PROFILE,
             Self::Build70450 => FULL_MAP_PROFILE_70450,
+            Self::SchemaBound(_) => "linux-schema70862-full-maps-available-map-v1",
         }
     }
     const fn compatible_profile(self) -> &'static str {
         match self {
             Self::Build70374 => COMPATIBLE_FULL_MAP_PROFILE,
             Self::Build70450 => COMPATIBLE_FULL_MAP_PROFILE_70450,
+            Self::SchemaBound(_) => COMPATIBLE_FULL_MAP_PROFILE_SCHEMA_BOUND,
         }
     }
     const fn catalog_id(self) -> &'static str {
         match self {
             Self::Build70374 => catalog::WOWDBDEFS_70374_CATALOG_ID,
             Self::Build70450 => catalog::WOWDBDEFS_70450_CATALOG_ID,
+            Self::SchemaBound(_) => catalog::WOWDBDEFS_70862_CATALOG_ID,
         }
     }
     const fn build_error(self) -> Error {
         match self {
             Self::Build70374 => Error::Build,
             Self::Build70450 => Error::Build70450,
+            Self::SchemaBound(_) => Error::BuildSchemaBound,
         }
     }
     const fn catalog_error(self) -> Error {
         match self {
             Self::Build70374 => Error::Catalog,
             Self::Build70450 => Error::Catalog70450,
+            Self::SchemaBound(_) => Error::CatalogSchemaBound,
         }
     }
     const fn absent_tile_error(self) -> Error {
         match self {
             Self::Build70374 => Error::AbsentTile,
             Self::Build70450 => Error::AbsentTile70450,
+            Self::SchemaBound(_) => Error::AbsentTileSchemaBound,
         }
     }
     const fn file_id_routing_error(self) -> Error {
         match self {
             Self::Build70374 => Error::FileIdRouting,
             Self::Build70450 => Error::FileIdRouting70450,
+            Self::SchemaBound(_) => Error::FileIdRoutingSchemaBound,
         }
     }
     const fn full_map_selection_error(self) -> Error {
         match self {
             Self::Build70374 => Error::FullMapSelection,
             Self::Build70450 => Error::FullMapSelection70450,
+            Self::SchemaBound(_) => Error::FullMapSelectionSchemaBound,
         }
     }
 }
@@ -101,6 +115,9 @@ pub enum WdtDisposition {
     Loaded,
     /// MAIN is unknown, not an empty or entirely absent MAIN.
     Unavailable,
+    /// MAIN is unknown because every local copy needs a key this store lacks.
+    /// Only the schema-bound target reports it; older targets stay fatal.
+    Encrypted,
 }
 
 /// Owned, constant-size per-map outcome; callbacks remain provisional until
@@ -201,6 +218,11 @@ pub enum Error {
     AbsentTile70450,
     FileIdRouting70450,
     FullMapSelection70450,
+    BuildSchemaBound,
+    CatalogSchemaBound,
+    AbsentTileSchemaBound,
+    FileIdRoutingSchemaBound,
+    FullMapSelectionSchemaBound,
     Coverage,
 }
 impl Error {
@@ -218,6 +240,11 @@ impl Error {
             Self::AbsentTile70450 => "terrain_70450_requested_tile_absent",
             Self::FileIdRouting70450 => "terrain_70450_file_id_routing_required",
             Self::FullMapSelection70450 => "terrain_70450_full_map_selection_required",
+            Self::BuildSchemaBound => "terrain_schema_bound_build",
+            Self::CatalogSchemaBound => "terrain_schema_bound_catalog",
+            Self::AbsentTileSchemaBound => "terrain_schema_bound_requested_tile_absent",
+            Self::FileIdRoutingSchemaBound => "terrain_schema_bound_file_id_routing_required",
+            Self::FullMapSelectionSchemaBound => "terrain_schema_bound_full_map_selection_required",
             Self::Coverage => "terrain_available_map_coverage_inconsistent",
         }
     }
@@ -597,7 +624,11 @@ impl<S: Sink> Runner<'_, S> {
                 add(self.retained, 256 * 1024)?,
             ) {
                 Ok(file) => file,
-                Err(error) if missing_file(error) => {
+                Err(error)
+                    if missing_file(error)
+                        || matches!(self.target, Target::SchemaBound(_))
+                            && encrypted_file(error) =>
+                {
                     self.store.verify_unchanged().map_err(store_error)?;
                     expansion.unavailable_next(map).map_err(plan_error)?;
                     let list = new_tilelist(self.target)?;
@@ -608,7 +639,11 @@ impl<S: Sink> Runner<'_, S> {
                             map_id: map.map_id,
                             plan_index: map.plan_index,
                             materialized_ordinal: map.materialized_ordinal,
-                            wdt: WdtDisposition::Unavailable,
+                            wdt: if missing_file(error) {
+                                WdtDisposition::Unavailable
+                            } else {
+                                WdtDisposition::Encrypted
+                            },
                             known_present_tiles: None,
                             converted_tiles: 0,
                             missing_root_adts: 0,
@@ -970,6 +1005,14 @@ impl<S: Sink> Runner<'_, S> {
                     self.retained,
                     self.limits.max_memory_bytes,
                 ),
+            Target::SchemaBound(_) => self
+                .store
+                .read_file_data_id_available_schema_bound_with_external_budget(
+                    run::MAP_ID,
+                    cap,
+                    self.retained,
+                    self.limits.max_memory_bytes,
+                ),
         }
         .map_err(Error::Available)?;
         validate_map_coverage(
@@ -993,6 +1036,7 @@ impl<S: Sink> Runner<'_, S> {
         let rows = match self.target {
             Target::Build70374 => db2::read_map_70374(&file),
             Target::Build70450 => db2::read_map_70450(&file),
+            Target::SchemaBound(_) => db2::read_map_70862(&file),
         }
         .map_err(db2_error)?;
         let (declared_rows, declared_copies) =
@@ -1035,6 +1079,7 @@ impl<S: Sink> Runner<'_, S> {
         let rows = match self.target {
             Target::Build70374 => source::read_liquid_materials(&file.bytes),
             Target::Build70450 => source::read_liquid_materials_70450(&file.bytes),
+            Target::SchemaBound(_) => source::read_liquid_materials_70862(&file.bytes),
         }
         .map_err(db2_error)?;
         let mut mat = self.table_facts(&file, &rows)?;
@@ -1047,6 +1092,7 @@ impl<S: Sink> Runner<'_, S> {
         let rows = match self.target {
             Target::Build70374 => source::read_liquid_objects(&file.bytes),
             Target::Build70450 => source::read_liquid_objects_70450(&file.bytes),
+            Target::SchemaBound(_) => source::read_liquid_objects_70862(&file.bytes),
         }
         .map_err(db2_error)?;
         let mut obj = self.table_facts(&file, &rows)?;
@@ -1061,6 +1107,7 @@ impl<S: Sink> Runner<'_, S> {
         let rows = match self.target {
             Target::Build70374 => source::read_liquid_types(&file.bytes),
             Target::Build70450 => source::read_liquid_types_70450(&file.bytes),
+            Target::SchemaBound(_) => source::read_liquid_types_70862(&file.bytes),
         }
         .map_err(db2_error)?;
         let mut ty = self.table_facts(&file, &rows)?;
@@ -1212,7 +1259,16 @@ impl<S: Sink> Runner<'_, S> {
 fn catalog_gate(target: Target) -> Result<(), Error> {
     match target {
         Target::Build70374 => catalog_gate_70374(),
-        Target::Build70450 => catalog_gate_70450(),
+        Target::Build70450 => {
+            catalog_gate_pinned(catalog::WOWDBDEFS_70450_CATALOG_ID, Error::Catalog70450)
+        }
+        Target::SchemaBound(build) if !crate::is_schema_bound_build(build) => {
+            Err(Error::BuildSchemaBound)
+        }
+        Target::SchemaBound(_) => catalog_gate_pinned(
+            catalog::WOWDBDEFS_70862_CATALOG_ID,
+            Error::CatalogSchemaBound,
+        ),
     }
 }
 
@@ -1220,6 +1276,7 @@ fn new_tilelist(target: Target) -> Result<tilelist::TileList, Error> {
     match target {
         Target::Build70374 => tilelist::TileList::new_70374(70374),
         Target::Build70450 => tilelist::TileList::new_70450(70450),
+        Target::SchemaBound(build) => tilelist::TileList::new_schema_bound(build),
     }
     .map_err(|_| target.build_error())
 }
@@ -1234,6 +1291,9 @@ fn convert_adt(
     match target {
         Target::Build70374 => conversion::convert_adt_70374(bytes, lookup, context, limits),
         Target::Build70450 => conversion::convert_adt_70450(bytes, lookup, context, limits),
+        Target::SchemaBound(_) => {
+            conversion::convert_adt_schema_bound(bytes, lookup, context, limits)
+        }
     }
 }
 
@@ -1266,7 +1326,8 @@ fn catalog_gate_70374() -> Result<(), Error> {
     Ok(())
 }
 
-fn catalog_gate_70450() -> Result<(), Error> {
+/// The Map and liquid identities are the same in both pinned catalogs.
+fn catalog_gate_pinned(catalog_id: &str, failure: Error) -> Result<(), Error> {
     for (name, id, hash, layout, fields) in [
         ("Map", run::MAP_ID, 0xBD84_CD62, 0xD43A_FAC3, 26),
         (
@@ -1279,9 +1340,9 @@ fn catalog_gate_70450() -> Result<(), Error> {
         ("LiquidObject", run::OBJECT_ID, 0xFC2A_0DFF, 0xCB0D_39E8, 5),
         ("LiquidType", run::TYPE_ID, 0x6613_BED3, 0xD1EC_EEC9, 21),
     ] {
-        let metadata = catalog::resolve_for(catalog::WOWDBDEFS_70450_CATALOG_ID, name)
-            .map_err(|_| Error::Catalog70450)?
-            .ok_or(Error::Catalog70450)?
+        let metadata = catalog::resolve_for(catalog_id, name)
+            .map_err(|_| failure)?
+            .ok_or(failure)?
             .metadata();
         if metadata.file_data_id != id
             || metadata.table_hash != Some(hash)
@@ -1292,7 +1353,7 @@ fn catalog_gate_70450() -> Result<(), Error> {
             || metadata.parent_index != -1
             || !metadata.shape_compatible()
         {
-            return Err(Error::Catalog70450);
+            return Err(failure);
         }
     }
     Ok(())
@@ -1318,6 +1379,14 @@ fn limit() -> Error {
 }
 fn store_error(e: local_store::Error) -> Error {
     Error::Run(run::Error::Store(e))
+}
+/// Every local candidate was refused only for a missing key.
+fn encrypted_file(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Run(run::Error::Store(local_store::Error::NoLocalEncoding(failures)))
+            if local_store::availability::only_encrypted(failures)
+    )
 }
 fn missing_file(error: Error) -> bool {
     matches!(
