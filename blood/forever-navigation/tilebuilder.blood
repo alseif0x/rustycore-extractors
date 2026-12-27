@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of the TrinityCore Project. See AUTHORS for Copyright information.
+// This program is free software; you can redistribute it and/or modify it under
+// the terms of the GNU General Public License as published by the Free Software
+// Foundation; either version 2 of the License, or (at your option) any later version.
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+// You should have received a copy of the GNU General Public License along with
+// this program. If not, see <http://www.gnu.org/licenses/>.
+// Modified/ported 2026-10-11: original supplied-geometry TileBuilder orchestration.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (tilebuilder.rs, tilebuilder/build.rs).
+/// Builds one map tile from 25 by 25 parts, with the server's measures.
+namespace navigation.tilebuilder
+
+pub const GRID_SIZE: f32 = 533.3333
+pub const SUBTILES: u16 = 25
+
+@derive(Copy, Eq)
+pub enum Error {
+    Coordinates
+    Inventory
+    Numeric
+    Slopes
+    Limit
+    Allocation
+    /// The number of the part, counted along x first.
+    Subtile(u16, navigation.recast.Error)
+    Merge(navigation.recast.Error)
+    Detour(navigation.detour.Error)
+    Params(navigation.mmap.Error)
+    PayloadDiagnostics
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Coordinates => "tilebuilder_coordinates"
+        .Inventory => "tilebuilder_invalid_tile_inventory"
+        .Numeric => "tilebuilder_unrepresentable_numeric"
+        .Slopes => "tilebuilder_invalid_slopes"
+        .Limit => "tilebuilder_policy_limit"
+        .Allocation => "tilebuilder_allocation_failed"
+        .Subtile(_, _) => "tilebuilder_subtile_failed"
+        .Merge(_) => "tilebuilder_merge_failed"
+        .Detour(_) => "tilebuilder_detour_failed"
+        .Params(_) => "tilebuilder_invalid_navmesh_params"
+        .PayloadDiagnostics => "tilebuilder_native_payload_diagnostics"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Coordinate { row: u8, column: u8 }
+
+pub fn Coordinate.is_valid(c: Coordinate) -> bool { c.row < 64 && c.column < 64 }
+
+@derive(Copy)
+pub struct Request { map_id: u32, tile: Coordinate, big_base_unit: bool = false, slopes: navigation.recast.Slopes = navigation.recast.Slopes {} }
+
+@derive(Copy)
+pub struct Bounds { min: [f32; 3], max: [f32; 3] }
+
+fn horizontal(t: Coordinate) -> Bounds fails { Error } {
+    if !t.is_valid() { fail .Coordinates }
+    let max = [(32 - t.column.to_i32()).to_f32() * GRID_SIZE, f32.MAX, (32 - t.row.to_i32()).to_f32() * GRID_SIZE]
+    // The height starts at the smallest normal number.
+    Bounds { min: [max[0] - GRID_SIZE, f32.from_bits(0x0080_0000), max[2] - GRID_SIZE], max }
+}
+
+/// The whole map's values: its corner tile and how many tiles it has.
+pub fn global_params(tiles: [Coordinate]) -> navigation.mmap.Params fails { Error } {
+    if tiles.is_empty() || tiles.len() > 4096 { fail .Inventory }
+    let seen = [0u64; 64]
+    let corner = Coordinate { row: 0, column: 0 }
+    for t in tiles {
+        if !t.is_valid() { fail .Coordinates }
+        let bit = 1u64 << t.column.to_u64()
+        if seen[t.row.to_u64()] & bit != 0 { fail .Inventory }
+        seen[t.row.to_u64()] |= bit
+        corner.row = std.num.max(corner.row, t.row)
+        corner.column = std.num.max(corner.column, t.column)
+    }
+    navigation.mmap.Params { origin: horizontal(corner)?.min, tile_width: GRID_SIZE, tile_height: GRID_SIZE, max_tiles: tiles.len().to_i32(), max_polys: i32.MIN }
+}
+
+pub fn bounds(tile: Coordinate, mesh: navigation.Mesh) -> Bounds fails { Error } {
+    let b = horizontal(tile)?
+    let first = true
+    for part in 0..2u64 {
+        let vertices = if part == 0 { mesh.liquid_vertices.view_of() } else { mesh.solid_vertices.view_of() }
+        for v in vertices {
+            if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() { fail .Numeric }
+            if first || !(b.min[1] < v[1]) { b.min[1] = v[1] }
+            if first || !(b.max[1] > v[1]) { b.max[1] = v[1] }
+            first = false
+        }
+    }
+    b
+}
+
+@derive(Copy)
+pub struct Config { request: Request, bounds: Bounds, base_unit: f32, cell_height: f32, tile_size: u16, border: u16, radius: u16, agent: navigation.recast.Agent }
+
+pub fn Config.new(r: Request, mesh: navigation.Mesh) -> Config fails { Error } {
+    if !r.tile.is_valid() { fail .Coordinates }
+    let s = r.slopes
+    if !s.maximum.is_finite() || !s.non_steep.is_finite() || s.non_steep < 0.0 || s.maximum > 90.0 || s.non_steep > s.maximum { fail .Slopes }
+    let base_unit: f32 = if r.big_base_unit { 0.5333333 } else { 0.2666666 }
+    let radius: u16 = if r.big_base_unit { 1 } else { 2 }
+    let height: u16 = if r.big_base_unit { 3 } else { 6 }
+    Config {
+        request: r
+        bounds: bounds(r.tile, mesh)?
+        base_unit
+        // Two maps that the server treats in their own way.
+        cell_height: if r.map_id == 48 { base_unit * 2.0 } else { base_unit }
+        tile_size: if r.big_base_unit { 40 } else { 80 }
+        border: radius + 3
+        radius: if r.map_id == 562 { 0 } else { radius }
+        agent: navigation.recast.Agent { height, climb: height }
+    }
+}
+
+fn Config.recipe(c: Config, l: Limits) -> navigation.recast.Recipe {
+    navigation.recast.Recipe {
+        radius: c.radius
+        regions: navigation.recast.RegionOptions { border_size: c.border, minimum_area: 3600, merge_area: 2500 }
+        contours: navigation.recast.ContourOptions { maximum_error: 1.8, maximum_edge_length: c.tile_size + 1 }
+        detail: navigation.recast.DetailOptions { sample_distance: c.base_unit * 16.0, maximum_error: c.base_unit }
+        nvp: 6
+        partial_triangulation: l.allow_partial_triangulation
+        lenient: navigation.recast.Leniency { center_fallback: l.allow_detail_center_fallback || l.allow_unset_detail_height, unset_height: l.allow_unset_detail_height }
+    }
+}
+
+pub fn Config.grid(c: Config, x: u16, y: u16) -> navigation.recast.Grid fails { Error } {
+    if x >= SUBTILES || y >= SUBTILES { fail .Coordinates }
+    let step = c.tile_size.to_f32() * c.base_unit
+    let pad = c.border.to_f32() * c.base_unit
+    let min = c.bounds.min
+    let max = c.bounds.max
+    min[0] = (c.bounds.min[0] + x.to_f32() * step) - pad
+    min[2] = (c.bounds.min[2] + y.to_f32() * step) - pad
+    max[0] = (c.bounds.min[0] + (x + 1).to_f32() * step) + pad
+    max[2] = (c.bounds.min[2] + (y + 1).to_f32() * step) + pad
+    let side = c.tile_size + c.border * 2
+    navigation.recast.Grid { width: side, height: side, min, max, cell_size: c.base_unit, cell_height: c.cell_height }
+}
+
+pub fn Config.detour_options(c: Config, p: navigation.mmap.Params) -> navigation.detour.Options fails { Error } {
+    p.check() catch { e => fail .Params(e) }
+    let tile = [0i32; 3]
+    for i in 0..2u64 {
+        let a = i * 2
+        let v = ((c.bounds.min[a] + c.bounds.max[a]) / 2.0 - p.origin[a]) / GRID_SIZE
+        if !v.is_finite() || !(v >= -2147483648.0 && v < 2147483648.0) { fail .Numeric }
+        tile[i] = v.to_i32()
+    }
+    navigation.detour.Options {
+        tile
+        user_id: 0
+        min: c.bounds.min
+        max: c.bounds.max
+        walkable_height: c.base_unit * c.agent.height.to_f32()
+        walkable_radius: c.base_unit * c.radius.to_f32()
+        walkable_climb: c.base_unit * c.agent.climb.to_f32()
+        build_bv_tree: true
+        forever_flags: true
+    }
+}
+
+/// The four switches came with later product versions. Each lets through what an
+/// earlier version refuses, and the statistics count it.
+@derive(Copy)
+pub struct Limits {
+    heap_bytes: u64 = 536_870_912
+    work: u64 = 16_000_000_000
+    allow_partial_triangulation: bool = false
+    allow_detail_center_fallback: bool = false
+    allow_unset_detail_height: bool = false
+    expand_detour_vertical_bounds: bool = false
+}
+
+@derive(Copy)
+pub struct Statistics { subtiles: u16 = 0, nonempty_subtiles: u16 = 0, losses: navigation.recast.Losses = navigation.recast.Losses {}, work: u64 = 0, heap_reservation: u64 = 0 }
+
+/// `data` is None when nothing in the tile can be walked on.
+pub struct Built { data: Option<navigation.detour.Data>, statistics: Statistics }
+
+pub fn build(mesh: navigation.Mesh, connections: [navigation.offmesh.Connection], r: Request, p: navigation.mmap.Params, l: Limits) -> Built needs { vmap.Libm } fails { Error } {
+    let most = Limits {}
+    if l.heap_bytes > most.heap_bytes || l.work > most.work { fail .Limit }
+    let c = Config.new(r, mesh)?
+    let options = c.detour_options(p)?
+    let recipe = c.recipe(l)
+    let count = SUBTILES.to_u64() * SUBTILES.to_u64()
+    let resident = count * navigation.recast.TILE_MESH
+    if resident > l.heap_bytes { fail .Limit }
+    let pieces: Vec<navigation.recast.TileMesh> = []
+    let stats = Statistics {}
+    for y in 0..SUBTILES {
+        for x in 0..SUBTILES {
+            let stage = navigation.recast.Limits {}
+            stage.heap_bytes = std.num.min(stage.heap_bytes, l.heap_bytes - resident)
+            stage.work = std.num.min(stage.work, l.work - stats.work)
+            stats.heap_reservation = std.num.max(stats.heap_reservation, resident + stage.heap_bytes)
+            let index = x + y * SUBTILES
+            let grid = c.grid(x, y)?
+            let space = navigation.recast.build(mesh, grid, r.slopes, c.agent, stage) catch { e => fail .Subtile(index, e) }
+            let piece = space.finish(recipe) catch { e => fail .Subtile(index, e) }
+            resident += piece.capacity_bytes()
+            stats.work += piece.processing_work
+            if resident > l.heap_bytes || stats.work > l.work { fail .Limit }
+            stats.subtiles += 1
+            if !piece.polygons.v.is_empty() { stats.nonempty_subtiles += 1 }
+            pieces.push(move piece)
+        }
+    }
+    let merge = navigation.recast.MergeLimits {}
+    merge.heap_bytes = std.num.min(merge.heap_bytes, l.heap_bytes)
+    merge.work = std.num.min(merge.work, l.work - stats.work)
+    stats.heap_reservation = std.num.max(stats.heap_reservation, merge.heap_bytes)
+    let merged = navigation.recast.merge_tiles(pieces, count, merge) catch { e => fail .Merge(e) }
+    pieces = []
+    stats.work = merged.processing_work
+    stats.losses = merged.losses
+    if merged.vertices.v.is_empty() || merged.polygons.v.is_empty() { return Built { data: .None, statistics: stats } }
+    if l.expand_detour_vertical_bounds {
+        for i in 0..merged.detail_vertices.v.len() {
+            let height = merged.detail_vertices.v[i][1]
+            if height < options.min[1] { options.min[1] = height }
+            if height > options.max[1] { options.max[1] = height }
+        }
+    }
+    let held = merged.capacity_bytes()
+    if held > l.heap_bytes || stats.work > l.work { fail .Limit }
+    let d = navigation.detour.Limits {}
+    d.heap_bytes = std.num.min(d.heap_bytes, l.heap_bytes - held)
+    d.work = std.num.min(d.work, l.work - stats.work)
+    stats.heap_reservation = std.num.max(stats.heap_reservation, held + d.heap_bytes)
+    let data = navigation.detour.build(merged, connections, options, d) catch { e => fail .Detour(e) }
+    stats.work += data.statistics.work
+    if data.statistics.detail_base_wraps != 0 || data.statistics.neighbor_marker_collisions != 0 { fail .PayloadDiagnostics }
+    Built { data: .Some(move data), statistics: stats }
+}

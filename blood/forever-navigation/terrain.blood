@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Authored 2026-10-11: independent indexed geometry composition from MAPS v10.
+// Behavioral reference: TrinityCore pin02245dcd245e7433e524577656177723d3e4992e
+// TerrainBuilder::{loadMap,getHeightCoord,getHeightTriangle,isHole,cleanVertices}.
+// Original C++ and its GPL-2.0-or-later notices remain in the external QA closure.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (terrain.rs, terrain/load.rs).
+/// The ground and liquid of a tile and the edges of its four neighbours.
+namespace navigation.terrain
+
+const GRID_SIZE: f32 = 533.3333
+const STEP: f32 = 4.1666665
+const INVALID: f32 = -2000.0
+const MAX_LIQUID: f32 = 5000.0
+pub const WATER_AREA: u8 = 9
+pub const MAGMA_SLIME_AREA: u8 = 8
+const V9: u64 = 16_641
+const V8: u64 = 16_384
+const FILES: u64 = 5
+
+/// Which squares of a file are used: all of them or one edge.
+@derive(Copy, Eq)
+pub enum Portion { Entire, Top, Right, Left, Bottom }
+
+fn Portion.start(p: Portion) -> u64 { match p { .Right => 127, .Bottom => 16256, _ => 0 } }
+fn Portion.count(p: Portion) -> u64 { if p == Portion.Entire { V8 } else { 128 } }
+fn Portion.step(p: Portion) -> u64 { if p is .Left | .Right { 128 } else { 1 } }
+
+/// One checked terrain file and where it lies.
+pub struct Region { bytes: Vec<u8>, map_id: u32, tile: navigation.tilebuilder.Coordinate, portion: Portion }
+
+/// The sections of a file that passed `terrain.maps.verify`.
+@derive(Copy)
+struct Sections { height: [u8], width: u64, liquid: Option<[u8]>, holes: Option<[u8]> }
+
+fn section(b: [u8], header: u64) -> Option<[u8]> {
+    let at = std.bytes.load_u32_le(b, header).to_u64()
+    let size = std.bytes.load_u32_le(b, header + 4).to_u64()
+    if at == 0 { .None } else { .Some(b[at..at + size]) }
+}
+
+fn sections(b: [u8], skip_liquids: bool) -> Sections {
+    let height = section(b, 20) ?? b[0..0]
+    let width: u64 = match std.bytes.load_u32_le(height, 4) & ~terrain.height.HAS_FLIGHT_BOUNDS { 0 => 4, 2 => 2, 4 => 1, _ => 0 }
+    Sections { height, width, liquid: if skip_liquids { .None } else { section(b, 28) }, holes: section(b, 36) }
+}
+
+/// A flat file without heights gives no ground at all.
+pub fn project(regions: [Region], skip_liquids: bool, l: navigation.Limits) -> navigation.Mesh fails { navigation.Error } {
+    l.check_first()?
+    if regions.is_empty() || regions.len() > FILES { fail .Limit }
+    let solid: u64 = 0
+    let solid_triangles: u64 = 0
+    let liquid: u64 = 0
+    let liquid_triangles: u64 = 0
+    for r in regions {
+        if !r.tile.is_valid() { fail .Coordinates }
+        if std.bytes.load_u32_le(r.bytes, 8) != std.bytes.load_u32_le(regions[0].bytes, 8) { fail .BuildMismatch }
+        let s = sections(r.bytes, skip_liquids)
+        if s.width != 0 {
+            solid += V9 + V8
+            solid_triangles += r.portion.count() * 4
+        }
+        if s.liquid.is_some() {
+            liquid += V9
+            liquid_triangles += r.portion.count() * 2
+        }
+    }
+    if solid + liquid > l.vertices || solid_triangles + liquid_triangles > l.triangles { fail .Limit }
+    let mesh = navigation.Mesh { room: (solid + solid_triangles + liquid + liquid_triangles) * 12 + liquid_triangles }
+    if mesh.room + (if liquid == 0 { 0 } else { V9 * 4 }) > l.heap_bytes { fail .Limit }
+    mesh.solid_vertices.reserve(solid)
+    mesh.solid_triangles.reserve(solid_triangles)
+    mesh.liquid_vertices.reserve(liquid)
+    mesh.liquid_triangles.reserve(liquid_triangles)
+    mesh.liquid_areas.reserve(liquid_triangles)
+    for r in regions { append(mut mesh, r, sections(r.bytes, skip_liquids))? }
+    mesh
+}
+
+fn push_vertex(mut out: Vec<[f32; 3]>, v: [f32; 3]) fails { navigation.Error } {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() { fail .NonFinite }
+    out.push(v)
+}
+
+fn append(mut mesh: navigation.Mesh, r: Region, s: Sections) fails { navigation.Error } {
+    let solid_base = mesh.solid_vertices.len().to_u32()
+    let liquid_base = mesh.liquid_vertices.len().to_u32()
+    let row_offset = (r.tile.row.to_f32() - 32.0) * GRID_SIZE
+    let column_offset = (r.tile.column.to_f32() - 32.0) * GRID_SIZE
+    if s.width != 0 {
+        for i in 0..V9 { push_vertex(mut mesh.solid_vertices, [-(column_offset + (i % 129).to_f32() * STEP), sample(s, i), -(row_offset + (i / 129).to_f32() * STEP)])? }
+        let half = STEP / 2.0
+        for i in 0..V8 { push_vertex(mut mesh.solid_vertices, [-((column_offset + (i % 128).to_f32() * STEP) + half), sample(s, V9 + i), -((row_offset + (i / 128).to_f32() * STEP) + half)])? }
+    }
+    // Averages go into the mesh; what the file says is still needed.
+    let original: Vec<f32> = []
+    if s.liquid is .Some(raw) {
+        original.reserve(V9)
+        for i in 0..V9 {
+            let h = liquid_height(raw, i / 129, i % 129)
+            push_vertex(mut mesh.liquid_vertices, [-(column_offset + (i % 129).to_f32() * STEP), h, -(row_offset + (i / 129).to_f32() * STEP)])?
+            original.push(h)
+        }
+    }
+    let first = r.portion.start()
+    let step = r.portion.step()
+    for k in 0..r.portion.count() {
+        let square = first + k * step
+        let flags = if s.liquid is .Some(raw) { liquid_flags(raw, square) } else { 0u8 }
+        let dark = flags & 16 != 0
+        let area = if flags & 3 != 0 { WATER_AREA } else { MAGMA_SLIME_AREA }
+        let corner = (square + square / 128).to_u32()
+        let center = (V9 + square).to_u32()
+        let ground = s.width != 0 && !dark && !is_hole(s.holes, square)
+        for half in 0..2u64 {
+            let wet: [u32; 3] = if half == 0 { [corner + 130, corner + 1, corner] } else { [corner + 129, corner + 130, corner] }
+            let a: [u32; 3] = if half == 0 { [center, corner + 1, corner] } else { [corner + 129, center, corner] }
+            let b: [u32; 3] = if half == 0 { [center, corner + 130, corner + 1] } else { [corner + 129, corner + 130, center] }
+            let use_liquid = s.liquid.is_some() && !dark && flags & 15 != 0
+            let use_ground = ground
+            if use_liquid { use_liquid = settle(mut mesh.liquid_vertices, original, wet, liquid_base)? }
+            if use_ground && use_liquid {
+                let (low, high) = range(mesh.liquid_vertices, wet, liquid_base, MAX_LIQUID, INVALID)
+                let (a_low, a_high) = range(mesh.solid_vertices, a, solid_base, MAX_LIQUID, INVALID)
+                let (ground_low, ground_high) = range(mesh.solid_vertices, b, solid_base, a_low, a_high)
+                use_ground = !(low > ground_high)
+                use_liquid = !(ground_low > high)
+            }
+            if use_liquid {
+                mesh.liquid_triangles.push([wet[0] + liquid_base, wet[1] + liquid_base, wet[2] + liquid_base])
+                mesh.liquid_areas.push(area)
+            }
+            if use_ground {
+                mesh.solid_triangles.push([a[0] + solid_base, a[1] + solid_base, a[2] + solid_base])
+                mesh.solid_triangles.push([b[0] + solid_base, b[1] + solid_base, b[2] + solid_base])
+            }
+        }
+    }
+}
+
+/// Gives corners without a height the average of the others. False when none has one.
+fn settle(mut vertices: Vec<[f32; 3]>, original: [f32], t: [u32; 3], base: u32) -> bool fails { navigation.Error } {
+    let sum: f32 = 0.0
+    let count: u32 = 0
+    for i in t {
+        let h = original[i.to_u64()]
+        if h != INVALID && h < MAX_LIQUID {
+            sum += h
+            count += 1
+        }
+    }
+    if count == 0 { return false }
+    if count == 3 { return true }
+    let average = sum / count.to_f32()
+    if !average.is_finite() { fail .NonFinite }
+    for i in t {
+        let at = (i + base).to_u64()
+        if vertices[at][1] == INVALID || vertices[at][1] > MAX_LIQUID { vertices[at][1] = average }
+    }
+    true
+}
+
+fn range(vertices: [[f32; 3]], t: [u32; 3], base: u32, from_low: f32, from_high: f32) -> (f32, f32) {
+    let low = from_low
+    let high = from_high
+    for i in t {
+        let h = vertices[(i + base).to_u64()][1]
+        if low > h { low = h }
+        if high < h { high = h }
+    }
+    (low, high)
+}
+
+/// The outer heights and then the inner ones, as the file has them.
+fn sample(s: Sections, i: u64) -> f32 {
+    let at = terrain.height.HEADER_BYTES + i * s.width
+    if s.width == 4 { return f32.from_bits(std.bytes.load_u32_le(s.height, at)) }
+    let min = f32.from_bits(std.bytes.load_u32_le(s.height, 8))
+    let max = f32.from_bits(std.bytes.load_u32_le(s.height, 12))
+    if s.width == 1 { return s.height[at].to_f32() * ((max - min) / 255.0) + min }
+    (s.height[at].to_u32() | (s.height[at + 1].to_u32() << 8)).to_f32() * ((max - min) / 65535.0) + min
+}
+
+fn liquid_height(raw: [u8], row: u64, column: u64) -> f32 {
+    if raw[4] & terrain.liquid_section.NO_HEIGHT != 0 { return f32.from_bits(std.bytes.load_u32_le(raw, 12)) }
+    let x = raw[8].to_u64()
+    let y = raw[9].to_u64()
+    let width = raw[10].to_u64()
+    if row < y || row >= y + raw[11].to_u64() || column < x || column >= x + width { return INVALID }
+    let start: u64 = if raw[4] & terrain.liquid_section.NO_TYPE != 0 { 16 } else { 784 }
+    f32.from_bits(std.bytes.load_u32_le(raw, start + ((row - y) * width + column - x) * 4))
+}
+
+fn liquid_flags(raw: [u8], square: u64) -> u8 {
+    if raw[4] & terrain.liquid_section.NO_TYPE != 0 { raw[5] } else { raw[528 + square / 1024 * 16 + square % 128 / 8] }
+}
+
+fn is_hole(holes: Option<[u8]>, square: u64) -> bool {
+    let .Some(h) = holes else { return false }
+    let row = square / 128
+    let column = square % 128
+    h[(row / 8 * 16 + column / 8) * 8 + row % 8] & (1u8 << (column % 8).to_u8()) != 0
+}
+
+// ---------------------------------------------------------------- reading the files
+
+@derive(Copy, Eq)
+pub enum LoadError { Selection, Limit, Allocation, Source(vmap.store.SourceError), Inventory(navigation.inventory.Error), Map(terrain.maps.Error), Geometry(navigation.Error) }
+
+pub fn source_code(e: vmap.store.SourceError) -> str {
+    match e {
+        .InputChanged => "navigation_terrain_input_changed"
+        .Limit => "navigation_terrain_source_limit"
+        .Io => "navigation_terrain_source_io"
+    }
+}
+
+pub fn LoadError.code(e: LoadError) -> str {
+    match e {
+        .Selection => "navigation_terrain_selection"
+        .Limit => "navigation_terrain_load_limit"
+        .Allocation => "navigation_terrain_load_allocation"
+        .Source(s) => source_code(s)
+        .Inventory(i) => i.code()
+        .Map(m) => m.code()
+        .Geometry(g) => g.code()
+    }
+}
+
+@derive(Copy)
+pub struct LoadLimits { file_bytes: u64 = terrain.maps.MAX_MAP_BYTES, read_bytes: u64 = 1_010_560, reads: u64 = 5120, source_heap_bytes: u64 = 2_097_152, mesh: navigation.Limits = navigation.Limits {} }
+
+pub fn LoadLimits.check(l: LoadLimits) fails { LoadError } {
+    let most = LoadLimits {}
+    if l.file_bytes > most.file_bytes || l.read_bytes > most.read_bytes || l.reads > most.reads || l.source_heap_bytes > most.source_heap_bytes { fail .Limit }
+    l.mesh.check_first() catch { e => fail .Geometry(e) }
+}
+
+@derive(Copy)
+pub struct LoadStatistics { reads: u64 = 0, read_bytes: u64 = 0, peak_source_capacity: u64 = 0, found_files: u64 = 0 }
+
+/// `origins`: from which map the tile and its neighbours came, in the order
+/// tile, next column, previous column, next row, previous row.
+pub struct Loaded { mesh: navigation.Mesh, origins: [Option<u32>; 5], statistics: LoadStatistics }
+
+struct Loader { limits: LoadLimits, memory: vmap.store.Memory, stats: LoadStatistics, regions: Vec<Region>, origins: [Option<u32>; 5] }
+
+fn digits(v: u32, width: u64) -> str {
+    let text = "$v"
+    if text.len() >= width { text } else { "${"0".repeat(width - text.len())}$text" }
+}
+
+fn gate(build: u32) -> terrain.maps.Gate { if build == 70450 { .Build70450 } else if terrain.maps.is_schema_bound_build(build) { .SchemaBound } else { .Legacy } }
+
+/// The file of the map itself or of its nearest ancestor that has one.
+fn Loader.find(mut s: Loader, mut source: vmap.store.RootedSource, plan: navigation.inventory.Plan, map: u32, tile: navigation.tilebuilder.Coordinate, portion: Portion, place: u64) needs { std.os.Libc } fails { LoadError } {
+    let ids = plan.ancestors(map) catch { e => fail .Inventory(e) }
+    for id in ids {
+        if s.stats.reads >= s.limits.reads { fail .Limit }
+        s.stats.reads += 1
+        if s.stats.read_bytes > s.limits.read_bytes { fail .Limit }
+        let out = vmap.store.ReadBuffer.new(std.num.min(s.limits.file_bytes, s.limits.read_bytes - s.stats.read_bytes), s.memory)
+        let name = "${digits(id, 4)}_${digits(tile.row.to_u32(), 2)}_${digits(tile.column.to_u32(), 2)}.map"
+        let found = try source.read(.Plain(std.bytes.of_str(name)), mut out)
+        s.stats.read_bytes += out.bytes.len()
+        s.memory = out.memory
+        match found {
+            .Err(e) => fail .Source(e)
+            .Ok(.Missing) => { if !out.bytes.is_empty() { fail .Source(.Io) } }
+            .Ok(.Present) => {
+                terrain.maps.verify(gate(plan.build), out.bytes, plan.build, s.limits.file_bytes) catch { e => fail .Map(e) }
+                s.stats.found_files += 1
+                s.origins[place] = .Some(id)
+                s.regions.push(Region { bytes: move out.bytes, map_id: id, tile, portion })
+                return
+            }
+        }
+    }
+}
+
+fn unchanged(mut source: vmap.store.RootedSource) needs { std.os.Libc } fails { LoadError } { source.verify_unchanged() catch { e => fail .Source(e) } }
+
+/// The neighbours matter only when the tile itself has something.
+pub fn neighborhood(mut source: vmap.store.RootedSource, plan: navigation.inventory.Plan, map: u32, tile: navigation.tilebuilder.Coordinate, skip_liquids: bool, l: LoadLimits) -> Loaded needs { std.os.Libc } fails { LoadError } {
+    l.check()?
+    let .Some(m) = plan.map(map) else { fail .Selection }
+    if !m.output || !m.contains(tile) { fail .Selection }
+    unchanged(mut source)?
+    let s = Loader { limits: l, memory: vmap.store.Memory { live: 0, peak: 0, limit: l.source_heap_bytes }, stats: LoadStatistics {}, regions: [], origins: [.None, .None, .None, .None, .None] }
+    s.find(mut source, plan, map, tile, .Entire, 0)?
+    let mesh = if s.regions.is_empty() { navigation.Mesh {} } else { project(s.regions, skip_liquids, l.mesh) catch { e => fail .Geometry(e) } }
+    unchanged(mut source)?
+    if mesh.has_triangles() {
+        mesh = navigation.Mesh {}
+        let row = tile.row
+        let column = tile.column
+        if column < 63 { s.find(mut source, plan, map, navigation.tilebuilder.Coordinate { row, column: column + 1 }, .Left, 1)? }
+        if column > 0 { s.find(mut source, plan, map, navigation.tilebuilder.Coordinate { row, column: column - 1 }, .Right, 2)? }
+        if row < 63 { s.find(mut source, plan, map, navigation.tilebuilder.Coordinate { row: row + 1, column }, .Top, 3)? }
+        if row > 0 { s.find(mut source, plan, map, navigation.tilebuilder.Coordinate { row: row - 1, column }, .Bottom, 4)? }
+        mesh = project(s.regions, skip_liquids, l.mesh) catch { e => fail .Geometry(e) }
+        unchanged(mut source)?
+    }
+    s.stats.peak_source_capacity = s.memory.peak
+    Loaded { mesh: move mesh, origins: s.origins, statistics: s.stats }
+}

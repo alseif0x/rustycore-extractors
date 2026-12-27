@@ -39,7 +39,9 @@ fn Steps.step(mut s: Steps) fails { SourceError } {
     s.used += 1
 }
 
-pub linear struct RootedSource { root: std.os.DirFd, path: str, identity: platform.files.Identity, entries: Vec<Entry>, entry_room: u64, limits: FsLimits, stats: FsStats, failed: bool }
+/// A source with a `watch` also proves around each read that the scan in `watch`
+/// is still true; `folder` is this source's number there.
+pub linear struct RootedSource { pub watch: Option<platform.watch.Watch>, pub folder: u64, root: std.os.DirFd, path: str, identity: platform.files.Identity, entries: Vec<Entry>, entry_room: u64, limits: FsLimits, stats: FsStats, failed: bool }
 
 /// Refuses `.` and `..` parts and any link on the way to the directory.
 pub fn RootedSource.open(root: str, limits: FsLimits) -> RootedSource needs { std.os.Libc } fails { SourceError } {
@@ -64,7 +66,7 @@ pub fn RootedSource.open(root: str, limits: FsLimits) -> RootedSource needs { st
         dir.close_quiet()
         fail .InputChanged
     }
-    RootedSource { root: move dir, path: move path, identity: named, entries: [], entry_room: 0, limits, stats: FsStats { resident_bytes: size, peak_bytes: size }, failed: false }
+    RootedSource { watch: .None, folder: 0, root: move dir, path: move path, identity: named, entries: [], entry_room: 0, limits, stats: FsStats { resident_bytes: size, peak_bytes: size }, failed: false }
 }
 
 fn same_root(dir: std.os.DirFd, path: str, named: platform.files.Identity) -> bool needs { std.os.Libc } {
@@ -141,6 +143,7 @@ fn request(a: Artifact) -> Request fails { SourceError } {
         .Tree(id) => Request { directory: .Some(digits(id.to_u64(), 4)), leaf: "${digits(id.to_u64(), 4)}.vmtree" }
         .Tile(id, x, y) => tile_request(id, x, y, "")?
         .Index(id, x, y) => tile_request(id, x, y, "idx")?
+        .Plain(name) => Request { directory: .None, leaf: std.bytes.to_str(name) catch { _ => fail .Io } }
     }
 }
 
@@ -287,6 +290,27 @@ fn RootedSource.verify_all(s: RootedSource, mut steps: Steps) needs { std.os.Lib
 
 /// `Missing` is only for a file that never existed; anything that changed since is `InputChanged`.
 pub fn RootedSource.read(mut s: RootedSource, a: Artifact, mut out: ReadBuffer) -> Presence needs { std.os.Libc } fails { SourceError } {
+    if s.watch.is_none() { return s.read_alone(a, mut out)? }
+    let r = request(a)?
+    let name: str = if r.directory is .Some(folder) {
+        if folder.len() != 4 || (r.leaf.find(".") ?? 0) != (if a is .Tree(_) { 4 } else { 10 }) { fail .Io }
+        "$folder/${r.leaf}"
+    } else { r.leaf.clone() }
+    s.check_watch(name)?
+    let result = try s.read_alone(a, mut out)
+    if result is .Err(.InputChanged) { fail .InputChanged }
+    s.check_watch(name)?
+    result?
+}
+
+fn RootedSource.check_watch(mut s: RootedSource, name: str) needs { std.os.Libc } fails { SourceError } {
+    let .Some(w) = s.watch.take() else { return }
+    let result = try w.check(s.root, s.folder, name)
+    s.watch = .Some(move w)
+    if result is .Err(e) { fail if e == platform.watch.Error.Limit { SourceError.Limit } else { SourceError.InputChanged } }
+}
+
+fn RootedSource.read_alone(mut s: RootedSource, a: Artifact, mut out: ReadBuffer) -> Presence needs { std.os.Libc } fails { SourceError } {
     if s.failed { fail .InputChanged }
     s.stats.read_calls += 1
     let steps = Steps { used: 0, cap: s.limits.max_verify_steps }

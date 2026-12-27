@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Builds the navigation of whole packages on disk.
+namespace navigation_parity
+
+fn Words.text(mut w: Words) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..w.n() { b.push_byte(w.b()) }
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+struct Disturbance { at: u64, file: u64, how: u32 }
+
+/// Removes, lengthens, rewrites or shortens a file; writes one that is missing.
+fn disturb(path: str, how: u32) needs { std.sys.Fs } {
+    let found = try std.sys.Fs.read(path)
+    let .Ok(b) = move found else {
+        let _ = try std.sys.Fs.write(path, b"new")
+        return
+    }
+    if how == 0 {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    if how == 1 { b.push(0) }
+    if how == 3 { b.truncate(std.num.max(b.len(), 1) - 1) }
+    // In place: a replaced file would also change its folder.
+    let _ = try overwrite(path, b)
+}
+
+fn overwrite(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, b)?
+}
+
+fn plan(mut o: Out, p: navigation.folders.Package) {
+    let t = p.plan.statistics
+    for v in [t.direct_rows, t.unique_source_maps, t.discovered_maps, t.inventory_tiles, t.output_maps, t.output_tiles] { o.n(v) }
+    for i in 0..p.plan.maps.len() {
+        let id = p.plan.maps[i].map_id
+        o.u(id)
+        o.u(p.plan.maps[i].root_map_id)
+        o.u(if p.plan.maps[i].output { 1 } else { 0 })
+        o.n(p.plan.maps[i].count)
+        for c in p.plan.maps[i].tiles() { o.u((c.row.to_u32() << 16) | (c.column.to_u32() << 8) | (if p.plan.maps[i].has_terrain(c) { 2 } else { 0 }) | (if p.plan.maps[i].has_collision(c) { 1 } else { 0 })) }
+        if p.plan.maps[i].params is .Some(v) {
+            o.p(v.origin)
+            o.u(v.tile_width.to_bits())
+            o.u(v.max_tiles.to_u32())
+            o.u(v.max_polys.to_u32())
+        }
+    }
+    for v in p.plan.parent_rows() {
+        o.u(v.map_id)
+        o.u(v.parent ?? u32.MAX)
+        for a in p.plan.ancestors(v.map_id) ?? [] { o.u(a) }
+    }
+    for l in p.lists {
+        o.u(l.map_id)
+        o.b.push_bytes(l.sha256)
+    }
+    let s = p.stats
+    for v in [s.entries, s.tile_lists, s.tile_list_bytes, s.descriptors, s.metadata_calls] { o.n(v) }
+}
+
+fn event(mut o: Out, e: navigation.run.Event) {
+    match e {
+        .Global(map, bytes) => {
+            o.s("global")
+            o.u(map)
+            o.blob(bytes)
+        }
+        .Tile(map, tile, outcome) => {
+            o.s("tile")
+            o.u(map)
+            o.u(tile.row.to_u32())
+            o.u(tile.column.to_u32())
+            match outcome.empty {
+                .None => {
+                    o.u(0)
+                    o.blob(outcome.bytes)
+                }
+                .Some(reason) => o.u(match reason { .NoVertices => 1, .NoReferencedVertices => 2, .NoPolygons => 3 })
+            }
+            let s = outcome.statistics
+            for v in s.terrain_origins { o.u(v ?? u32.MAX) }
+            for v in [s.terrain.reads, s.terrain.read_bytes, s.terrain.peak_source_capacity, s.terrain.found_files] { o.n(v) }
+            if s.collision is .Some(c) {
+                o.u(c.used_map_id)
+                for v in [c.records, c.references_added, c.new_models, if c.repeated { 1 } else { 0 }] { o.n(v) }
+            } else { o.u(u32.MAX) }
+            for v in s.geometry { o.n(v) }
+            o.n(s.connections)
+            let b = s.builder
+            o.u(b.subtiles.to_u32())
+            o.u(b.nonempty_subtiles.to_u32())
+            o.u(b.losses.discarded_faces)
+            for v in [b.losses.partial_triangulations, b.losses.center_fallbacks, b.losses.unset_height_samples, b.work, b.heap_reservation] { o.q(v) }
+            o.n(s.save.links)
+            o.n(s.save.snapped_endpoints)
+            o.q(s.save.work)
+            o.n(s.output_bytes)
+        }
+    }
+}
+
+fn package(mut o: Out, mut w: Words, base: str) needs { std.os.Libc, std.sys.Fs, vmap.Libm } fails { Stop } {
+    let root = "$base/${w.text()}"
+    let build = w.u()
+    let one = w.yes()
+    let map = w.u()
+    let skip = w.u()
+    let profile = w.u()
+    let kind = w.u()
+    let row = w.b()
+    let column = w.b()
+    let options = navigation.run.Options { selection: match kind { 0 => .All, 1 => .One(map), _ => .Tile(map, navigation.tilebuilder.Coordinate { row, column }) } }
+    options.big_base_unit = w.yes()
+    options.skip_liquids = w.yes()
+    let maximum = w.f()
+    options.slopes = navigation.recast.Slopes { maximum, non_steep: w.f() }
+    let limit = w.u()
+    let value = w.n()
+    let liquids: Vec<db2.sources.DirectRecord<db2.sources.LiquidTypeFields>> = []
+    for _ in 0..w.n() {
+        let id = w.u()
+        liquids.push(db2.sources.DirectRecord { id, fields: db2.sources.LiquidTypeFields { sound_bank: w.b() } })
+    }
+    let links: Vec<navigation.offmesh.Source> = []
+    for _ in 0..w.n() {
+        let id = w.u()
+        let r = w.u()
+        let c = w.u()
+        let from = w.p()
+        let to = w.p()
+        let radius = w.f()
+        let connection_flags = w.b()
+        let area = w.b()
+        links.push(navigation.offmesh.Source { map_id: id, row: r, column: c, from, to, radius, connection_flags, area, flags: w.h() })
+    }
+    let changes: Vec<Disturbance> = []
+    for _ in 0..w.n() {
+        let at = w.n()
+        let file = w.n()
+        changes.push(Disturbance { at, file, how: w.u() })
+    }
+    let files: Vec<str> = []
+    for _ in 0..w.n() { files.push(w.text()) }
+    let source = std.sys.Fs.read("$root/map.db2") catch { _ => fail Stop { code: "missing" } }
+    let types = navigation.models.LiquidTypes.new(liquids) catch { e => fail Stop { code: e.code() } }
+    for i in 0..types.ids.len() {
+        o.u(types.ids[i])
+        o.u(types.banks[i].to_u32())
+    }
+    let l = navigation.run.Limits {}
+    let c = if profile == 0 { navigation.run.Chosen.first() } else { navigation.run.Chosen.later(match profile { 1 => .V52, 2 => .V53, 3 => .V54, 4 => .V55, 5 => .V56, _ => .V57 }, 1, 4096) catch { e => fail Stop { code: e.code() } } }
+    if one { l = c.run }
+    match limit {
+        1 => { l.tiles = value }
+        2 => { l.output_bytes = value }
+        3 => { l.pipeline.builder.work = value * 1000 }
+        4 => { l.pipeline.save_work = value }
+        5 => { l.pipeline.heap_bytes = value * 4 }
+        6 => { l.pipeline.models.models = value }
+        7 => { l.pipeline.terrain.read_bytes = value }
+        8 => { l.pipeline.compact.vertices = value }
+        9 => { c.builder_work = value * 1000 }
+        10 => { c.save_work = value }
+        _ => {}
+    }
+    c.run = l
+    let p = open(mut o, root, source, build, one, map, skip)?
+    defer p.close()
+    if one { o.s(navigation.inventory.profile(build)) }
+    plan(mut o, p)
+    let started = if one { try navigation.run.start_chosen(mut p, links, options, c) } else { try navigation.run.start(mut p, links, options, l) }
+    match move started {
+        .Err(e) => {
+            o.s(e.code())
+            for _ in 0..5u64 { o.n(0) }
+        }
+        .Ok(t) => tour(mut o, mut p, move t, types, links, changes, files, root, one)
+    }
+    o.q(p.stats.metadata_calls)
+    match try p.verify_unchanged() { .Ok(_) => o.s("same"), .Err(e) => o.s(e.code()) }
+}
+
+fn open(mut o: Out, root: str, source: [u8], build: u32, one: bool, map: u32, skip: u32) -> navigation.folders.Package needs { std.os.Libc } fails { Stop } {
+    if !one {
+        let rows = db2.sources.read<db2.sources.NavigationMapFields>(source, .Pinned) catch { e => fail Stop { code: e.code() } }
+        let how = navigation.inventory.Options { map: if skip & 8 != 0 { .Some(map) } else { .None }, skip_continents: skip & 1 != 0, skip_junk: skip & 2 != 0, skip_battlegrounds: skip & 4 != 0 }
+        // Every id is known before the folders are read.
+        let whole = navigation.inventory.Plan.new(rows.direct, [], build, navigation.inventory.Options {}, navigation.inventory.Limits {}) catch { e => fail Stop { code: e.code() } }
+        if how.map is .Some(id) { let _ = whole.admits(id, how) catch { e => fail Stop { code: e.code() } } }
+        return navigation.folders.Package.open("$root/maps", "$root/vmaps", rows.direct, .Whole(move whole, how), build) catch { e => fail Stop { code: e.code() } }
+    }
+    let rows = db2.available.read<db2.sources.NavigationMapFields, db2.available.Whole>(db2.available.Whole { bytes: source }, .Build70450) catch { e => fail Stop { code: e.code() } }
+    let own = navigation.inventory.closure(rows.records.direct, rows.records.copies, map, navigation.inventory.Limits {}) catch { e => fail Stop { code: e.code() } }
+    navigation.folders.Package.open("$root/maps", "$root/vmaps", rows.records.direct, .One(move own, map), build) catch { e => fail Stop { code: e.code() } }
+}
+
+fn tour(mut o: Out, mut p: navigation.folders.Package, move t: navigation.run.Tour, types: navigation.models.LiquidTypes, links: [navigation.offmesh.Source], changes: [Disturbance], files: [str], root: str, one: bool) needs { std.os.Libc, std.sys.Fs, vmap.Libm } {
+    let seen: u64 = 0
+    let end: str = "done"
+    while true {
+        let next = try t.next(mut p, types, links)
+        match move next {
+            .Err(e) => {
+                end = e.code()
+                break
+            }
+            .Ok(.None) => break
+            .Ok(.Some(e)) => event(mut o, e)
+        }
+        for c in changes { if c.at == seen { disturb("$root/${files[c.file % files.len()]}", c.how) } }
+        seen += 1
+    }
+    if end == "done" {
+        if one {
+            o.q(t.builder_work)
+            o.q(t.save_work)
+        }
+        o.q(t.metadata_calls(p))
+    }
+    o.s(end)
+    for v in [t.progress.maps, t.progress.tiles, t.progress.written_tiles, t.progress.empty_tiles, t.progress.output_bytes] { o.n(v) }
+}

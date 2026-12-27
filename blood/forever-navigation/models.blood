@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Authored 2026-10-11: bounded supplied VMO/placement navigation geometry.
+// Behavioral facts: pinned TerrainBuilder::loadVMap/loadVMapModel,
+// transformVertices/copyIndices and PathGenerator's liquid callback.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (models.rs, models/liquid.rs).
+/// Adds the triangles of placed models to a tile.
+namespace navigation.models
+
+const GRID_SIZE: f32 = 533.3333
+const STEP: f32 = 4.1666665
+
+@derive(Copy, Eq)
+pub enum Error { Store(vmap.store.Error), Geometry(navigation.Error), Options }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Store(s) => s.code()
+        .Geometry(g) => g.code()
+        .Options => "navigation_loaded_model_options"
+    }
+}
+
+@derive(Copy)
+pub struct Limits { mesh: navigation.Limits = navigation.Limits {}, models: u64 = 4096, groups: u64 = 65_536 }
+
+/// For each liquid type its sound bank, which says what kind of liquid it is.
+pub struct LiquidTypes { ids: Vec<u32>, banks: Vec<u8> }
+
+/// The last row of an id wins.
+pub fn LiquidTypes.new(rows: [db2.sources.DirectRecord<db2.sources.LiquidTypeFields>]) -> LiquidTypes fails { navigation.Error } {
+    if rows.len() > 200_000 { fail .Limit }
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by_key { i => (rows[i].id, i) }
+    let out = LiquidTypes { ids: [], banks: [] }
+    let kept: Vec<u64> = []
+    for k in 0..order.len() { if k + 1 == order.len() || rows[order[k + 1]].id != rows[order[k]].id { kept.push(order[k]) } }
+    if kept.len() > 65_536 || rows.len() * 4 + kept.len() * 8 > 2_097_152 { fail .Limit }
+    for i in kept {
+        if rows[i].fields.sound_bank >= 31 { fail .LiquidTypes }
+        out.ids.push(rows[i].id)
+        out.banks.push(rows[i].fields.sound_bank)
+    }
+    out
+}
+
+/// One bit for the bank; banks above seven have none.
+pub fn LiquidTypes.flags(t: LiquidTypes, id: u32) -> u8 {
+    let low: u64 = 0
+    let high = t.ids.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.ids[middle] < id { low = middle + 1 } else { high = middle }
+    }
+    if low < t.ids.len() && t.ids[low] == id { (1u32 << t.banks[low].to_u32()).to_u8() } else { 0 }
+}
+
+struct Counts { solid: u64, solid_triangles: u64, liquid: u64, liquid_triangles: u64 }
+
+fn Counts.check(c: Counts, l: navigation.Limits) fails { Error } {
+    if c.solid + c.liquid > l.vertices || c.solid_triangles + c.liquid_triangles > l.triangles { fail .Geometry(.Limit) }
+}
+
+/// Adds every loaded model of `map`, in the order of the map's tree.
+pub fn append_loaded(mut mesh: navigation.Mesh, store: vmap.store.StaticStore, map: u32, types: LiquidTypes, l: Limits) fails { Error } {
+    if !store.options.load_path_only_models { fail .Options }
+    let models: Vec<vmap.store.LoadedModel> = []
+    let at: u64 = 0
+    // Nothing is known about the map until the first question.
+    while true {
+        let next = store.next_loaded(map, mut at) catch { e => fail .Store(e) }
+        let .Some(m) = next else { break }
+        models.push(m)
+    }
+    l.mesh.check() catch { e => fail .Geometry(e) }
+    if l.models > 4096 || l.groups > 65_536 { fail .Geometry(.Limit) }
+    let c = Counts { solid: mesh.solid_vertices.len(), solid_triangles: mesh.solid_triangles.len(), liquid: mesh.liquid_vertices.len(), liquid_triangles: mesh.liquid_triangles.len() }
+    c.check(l.mesh)?
+    let groups: u64 = 0
+    for i in 0..models.len() {
+        if i >= l.models { fail .Geometry(.Limit) }
+        let .Some(g) = store.geometry(models[i].model) else { fail .Geometry(.Limit) }
+        groups += g.groups.len()
+        if groups > l.groups { fail .Geometry(.Limit) }
+        for k in 0..g.groups.len() {
+            let .Some(group) = g.group(k) else { continue }
+            c.solid += group.vertices.len() / 12
+            c.solid_triangles += group.triangles.len() / 12
+            if group.liquid is .Some(q) {
+                if !q.tiles.is_empty() {
+                    c.liquid += q.heights.len() / 4
+                    for t in q.tiles { if t & 15 != 15 { c.liquid_triangles += 2 } }
+                }
+            }
+            c.check(l.mesh)?
+        }
+    }
+    let room = (c.solid + c.solid_triangles + c.liquid + c.liquid_triangles) * 12 + c.liquid_triangles
+    if mesh.room + room > l.mesh.heap_bytes { fail .Geometry(.Limit) }
+    mesh.room = room
+    mesh.solid_vertices.reserve(c.solid - mesh.solid_vertices.len())
+    mesh.solid_triangles.reserve(c.solid_triangles - mesh.solid_triangles.len())
+    for m in models {
+        let .Some(g) = store.geometry(m.model) else { fail .Geometry(.Limit) }
+        for k in 0..g.groups.len() {
+            let .Some(group) = g.group(k) else { continue }
+            append_group(mut mesh, group, g.flags & 1 != 0, m.instance, types) catch { e => fail .Geometry(e) }
+        }
+    }
+}
+
+fn place(p: [f32; 3], s: vmap.query.Instance) -> [f32; 3] fails { navigation.Error } {
+    let m = s.inverse.m
+    let x = ((p[0] * m[0][0]) + (p[1] * m[1][0])) + (p[2] * m[2][0])
+    let y = ((p[0] * m[0][1]) + (p[1] * m[1][1])) + (p[2] * m[2][1])
+    let z = ((p[0] * m[0][2]) + (p[1] * m[1][2])) + (p[2] * m[2][2])
+    let a = x * s.scale + (s.position[0] - 32.0 * GRID_SIZE)
+    let b = y * s.scale + (s.position[1] - 32.0 * GRID_SIZE)
+    let c = z * s.scale + s.position[2]
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() { fail .NonFinite }
+    [-b, c, -a]
+}
+
+fn append_group(mut mesh: navigation.Mesh, g: vmap.vmo.Group, reversed: bool, s: vmap.query.Instance, types: LiquidTypes) fails { navigation.Error } {
+    let base = mesh.solid_vertices.len().to_u32()
+    for i in 0..g.vertices.len() / 12 { mesh.solid_vertices.push(place(vmap.floats(vmap.three(g.vertices, i * 12)), s)?) }
+    for i in 0..g.triangles.len() / 12 {
+        let t = vmap.three(g.triangles, i * 12)
+        mesh.solid_triangles.push(if reversed { [t[2] + base, t[1] + base, t[0] + base] } else { [t[0] + base, t[1] + base, t[2] + base] })
+    }
+    let .Some(q) = g.liquid else { return }
+    if q.tiles.is_empty() { return }
+    let columns = q.dimensions[0].to_u64()
+    let rows = q.dimensions[1].to_u64()
+    let corner = vmap.floats(q.corner)
+    let flags = types.flags(q.type_id)
+    let area: u8 = if flags & 3 != 0 { 9 } else if flags & 12 != 0 { 8 } else { 0 }
+    let first = mesh.liquid_vertices.len()
+    for x in 0..columns + 1 {
+        for y in 0..rows + 1 {
+            let h = f32.from_bits(std.bytes.load_u32_le(q.heights, (y * (columns + 1) + x) * 4))
+            mesh.liquid_vertices.push(place([corner[0] + x.to_f32() * STEP, corner[1] + y.to_f32() * STEP, h], s)?)
+        }
+    }
+    let side = (rows + 1).to_u32()
+    for x in 0..columns {
+        for y in 0..rows {
+            if q.tiles[x + y * columns] & 15 == 15 { continue }
+            let i = (first + x * (rows + 1) + y).to_u32()
+            mesh.liquid_triangles.push([i + 1, i, i + side + 1])
+            mesh.liquid_triangles.push([i + side + 1, i, i + side])
+            mesh.liquid_areas.push(area)
+            mesh.liquid_areas.push(area)
+        }
+    }
+}

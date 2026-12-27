@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Added 2026-10-20: selected-navigation package admission implementation.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (package_v23/verify.rs, package_v56/verify.rs, package_v57/verify.rs).
+/// Verifies finished navigation packages and reads their files.
+namespace navigation.sealed
+
+/// Which coverage file the package must have.
+@derive(Copy, Eq)
+pub enum Kind { V23, V56, V57 }
+
+@derive(Copy)
+pub struct Expected { selected_map: u32, locale: casc.Locale, plan_sha256: [u8; 32], context: Option<casc.package.Context> = .None }
+
+@derive(Copy)
+pub struct ReadLimits { requested_tiles: u64 = 64, batch_bytes: u64 = 134_217_728, file_bytes: u64 = 67_108_884 }
+
+pub enum Facts { One(Coverage), All(Available) }
+
+pub struct Verified { summary: casc.package.Summary, facts: Facts, selected: u64 }
+
+/// None for a tile that is known to be empty.
+pub struct RequestedTile { tile: navigation.tilebuilder.Coordinate, bytes: Option<Vec<u8>> }
+
+pub struct Batch { verified: Verified, global: Vec<u8>, tiles: Vec<RequestedTile> }
+
+/// The tiles of the map that was asked for.
+pub fn Verified.tiles(v: Verified) -> [TileOutput] {
+    match v.facts {
+        .One(c) => c.tiles
+        .All(c) => c.maps[v.selected].tiles
+    }
+}
+
+/// The files to keep while the package is verified.
+struct Wanted { limits: ReadLimits, paths: Vec<str>, global: Option<Vec<u8>> = .None, tiles: Vec<Option<Vec<u8>>>, held: u64 = 0 }
+
+fn Wanted.new(map: u32, asked: [navigation.tilebuilder.Coordinate], l: ReadLimits) -> Wanted fails { Error } {
+    let most = ReadLimits {}
+    if l.requested_tiles > most.requested_tiles || l.batch_bytes > most.batch_bytes || l.file_bytes > most.file_bytes || asked.len() > l.requested_tiles { fail .ReadLimit }
+    let w = Wanted { limits: l, paths: [], tiles: [] }
+    for t in asked {
+        if !t.is_valid() { fail .ReadRequest }
+        let path = navigation.mmap.tile_path(map, t.row, t.column) catch { _ => fail .ReadRequest }
+        if w.index(path).is_some() { fail .ReadRequest }
+        w.paths.push(move path)
+        w.tiles.push(.None)
+    }
+    w
+}
+
+fn Wanted.index(w: Wanted, path: str) -> Option<u64> {
+    for i in 0..w.paths.len() { if w.paths[i] == path { return .Some(i) } }
+    .None
+}
+
+fn Wanted.check(w: Wanted, bytes: u64, held: u64) fails { Error } { if bytes > w.limits.file_bytes || held > w.limits.batch_bytes || bytes > w.limits.batch_bytes - held { fail .ReadLimit } }
+
+struct Reader { kind: Kind, map: u32, wanted: Option<Wanted>, files: Vec<casc.package.Artifact> = [], own: Option<casc.package.Artifact> = .None, facts: Option<Facts> = .None, failure: Option<Error> = .None }
+
+fn is_coverage(k: Kind, path: str) -> bool { match k { .V23 => path == PATH_V23, .V56 => path == PATH_V56, .V57 => path == PATH_V57 || path == PATH_V63 } }
+
+fn copy(a: casc.package.Artifact) -> casc.package.Artifact { casc.package.Artifact { component: a.component, path: a.path.clone(), bytes: a.bytes, sha256: a.sha256 } }
+
+impl casc.package.Inspector for Reader {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        let most: u64 = if s.kind is .V23 { 4098 } else { MAX_TILES + MAX_MAPS + 1 }
+        if files.is_empty() || files.len() > most { fail .Inventory }
+        let own: u64 = 0
+        for f in files {
+            if f.component != casc.package.Component.Navigation || !f.path.starts_with("mmaps/") { fail .Inventory }
+            if is_coverage(s.kind, f.path) { own += 1 }
+        }
+        if own != 1 { fail .Inventory }
+        if s.wanted is .Some(w) {
+            let global = navigation.mmap.global_path(s.map)
+            let held: u64 = 0
+            for f in files {
+                if f.path != global && w.index(f.path).is_none() { continue }
+                if (try w.check(f.bytes, held)) is .Err(e) {
+                    s.failure = .Some(e)
+                    fail .Schema
+                }
+                held += f.bytes
+            }
+        }
+        for f in files { s.files.push(copy(f)) }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        if (try s.read(a, bytes)) is .Err(e) {
+            s.failure = .Some(e)
+            fail .Schema
+        }
+    }
+}
+
+fn Reader.read(mut s: Reader, a: casc.package.Artifact, b: [u8]) fails { Error } {
+    let own = is_coverage(s.kind, a.path)
+    let global = a.path == navigation.mmap.global_path(s.map)
+    let index: Option<u64> = .None
+    let most: u64 = if own { if s.kind is .V23 { MAX_V23 } else { MAX_V56 } } else { navigation.mmap.Limits {}.file_bytes }
+    if s.wanted is .Some(w) {
+        index = w.index(a.path)
+        if global || index.is_some() { w.check(a.bytes, w.held)? }
+        if !own && a.bytes > w.limits.file_bytes { fail .ReadLimit }
+    }
+    if a.bytes > most { fail .InputLimit }
+    if own {
+        let facts: Facts = if s.kind is .V23 { .One(Coverage.parse(b)?) } else { .All(Available.parse(b, s.kind is .V56)?) }
+        if facts is .One(c) { if c.identity.selected_map != s.map { fail .Coverage } }
+        s.facts = .Some(move facts)
+        s.own = .Some(copy(a))
+        return
+    }
+    let l = navigation.mmap.Limits {}
+    let shared: Option<u32> = .None
+    if !(s.kind is .V23) { shared = any_file(a.path)? } else if global { shared = .Some(s.map) } else { chosen_tile(a.path, s.map)? }
+    if shared is .Some(map) {
+        let g = navigation.mmap.parse_global(b, map, l) catch { e => fail .File(e) }
+        if !g.sources.is_empty() { fail .Offmesh }
+    } else {
+        let _ = navigation.mmap.parse_tile(b, l) catch { e => fail .File(e) }
+        if s.kind is .V57 { check_vertical_bounds(b[navigation.mmap.TILE_HEADER_BYTES..])? }
+    }
+    if !global && index.is_none() { return }
+    let .Some(w) = s.wanted.take() else { return }
+    w.held += b.len()
+    if global { w.global = .Some(b.to_vec()) } else if index is .Some(i) { w.tiles[i] = .Some(b.to_vec()) }
+    s.wanted = .Some(move w)
+}
+
+/// Two digits, a line and two digits.
+fn coordinate(t: str) -> navigation.tilebuilder.Coordinate fails { Error } {
+    if t.len() != 5 || t.byte(2) != 95 { fail .OutputInventory }
+    for i in [0u64, 1, 3, 4] { if !casc.is_digit(t.byte(i)) { fail .OutputInventory } }
+    navigation.tilebuilder.Coordinate { row: (t.byte(0) - 48) * 10 + t.byte(1) - 48, column: (t.byte(3) - 48) * 10 + t.byte(4) - 48 }
+}
+
+fn chosen_tile(path: str, map: u32) fails { Error } {
+    let start = navigation.mmap.global_path(map)
+    // `mmaps/0000.mmap` without its end.
+    let at = start.len() - 5
+    if path.len() != at + 13 || path[0..at] != start[0..at] || path.byte(at) != 95 || !path.ends_with(".mmtile") { fail .OutputInventory }
+    // A plus sign can stand for the first digit until the names are compared.
+    let plus = path.byte(at + 1) == 43 || path.byte(at + 4) == 43
+    let name: Vec<u8> = []
+    for b in std.bytes.of_str(path[at + 1..at + 6]) { name.push(if b == 43 && (name.len() == 0 || name.len() == 3) { 48 } else { b }) }
+    let c = coordinate(std.bytes.to_str(name) ?? fail .OutputInventory)?
+    let _ = navigation.mmap.tile_path(map, c.row, c.column) catch { e => fail .File(e) }
+    if plus { fail .OutputInventory }
+}
+
+/// The map of a shared file, or None for a tile.
+fn any_file(path: str) -> Option<u32> fails { Error } {
+    if path.len() < 15 || !path.starts_with("mmaps/") { fail .OutputInventory }
+    let map: u32 = 0
+    for i in 6..10u64 {
+        if !casc.is_digit(path.byte(i)) { fail .OutputInventory }
+        map = map * 10 + (path.byte(i) - 48).to_u32()
+    }
+    if path[10..] == ".mmap" { return .Some(map) }
+    if path.len() != 23 || path.byte(10) != 95 || !path.ends_with(".mmtile") || !coordinate(path[11..16])?.is_valid() { fail .OutputInventory }
+    .None
+}
+
+/// Every height of a Detour tile lies within the bounds that it states.
+pub fn check_vertical_bounds(b: [u8]) fails { Error } {
+    let low = height(b, 76)
+    let high = height(b, 88)
+    if !low.is_finite() || !high.is_finite() || low > high { fail .VerticalBounds }
+    let vertices = count(b, 28)
+    let details = 100 + vertices * 12 + count(b, 24) * 32 + count(b, 32) * 16 + count(b, 36) * 12
+    for (start, n) in [(100u64, vertices), (details, count(b, 40))] {
+        for i in 0..n {
+            let h = height(b, start + i * 12 + 4)
+            if !h.is_finite() || h < low || h > high { fail .VerticalBounds }
+        }
+    }
+}
+fn count(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+fn height(b: [u8], at: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+/// The path from the root, without links.
+fn absolute(path: str) -> str needs { std.os.Libc } fails { Error } {
+    let whole = if path.starts_with("/") { path.clone() } else { "${casc.output.canonical(".") catch { _ => fail .Path }}/$path" }
+    if whole.len() > 4096 { fail .Path }
+    for p in whole.split("/") { if p == ".." { fail .Path } }
+    // The last one is the whole path without needless slashes and dots.
+    let short = "/"
+    for a in casc.output.ancestors(whole) {
+        let i = platform.files.look_path(a) catch { _ => fail .Path }
+        if !i.is_dir() { fail .Path }
+        short = a.clone()
+    }
+    casc.output.canonical(short) catch { _ => fail .Path }
+}
+
+pub fn verify(root: str, kind: Kind, e: Expected) -> Verified needs { std.os.Libc } fails { Error } {
+    let r = Reader { kind, map: e.selected_map, wanted: .None }
+    r.run(root, e)?
+}
+
+/// Verifies the package and keeps the shared file and some tiles of one map.
+pub fn read_batch(root: str, kind: Kind, e: Expected, asked: [navigation.tilebuilder.Coordinate], l: ReadLimits) -> Batch needs { std.os.Libc } fails { Error } {
+    let r = Reader { kind, map: e.selected_map, wanted: .Some(Wanted.new(e.selected_map, asked, l)?) }
+    let verified = r.run(root, e)?
+    let .Some(w) = r.wanted.take() else { fail .ReadUnavailable }
+    let Wanted { global: kept, tiles: found, .. } = move w
+    let .Some(global) = move kept else { fail .ReadUnavailable }
+    let (bytes, sha256) = match verified.facts {
+        .One(c) => (c.global_bytes, c.global_sha256)
+        .All(c) => if c.maps[verified.selected].global is .Some(g) { (g.bytes, g.sha256) } else { fail .ReadUnavailable }
+    }
+    if global.len() != bytes || casc.sha256(global) != sha256 { fail .InputChanged }
+    let tiles: Vec<RequestedTile> = []
+    let at: u64 = 0
+    for b in move found {
+        let tile = asked[at]
+        at += 1
+        let fact: Option<TileOutput> = .None
+        for t in verified.tiles() { if t.tile == tile { fact = .Some(t) } }
+        let .Some(f) = fact else { fail .ReadUnavailable }
+        if b is .Some(x) { if !f.written { fail .OutputInventory } else if x.len() != f.bytes || casc.sha256(x) != f.sha256 { fail .InputChanged } } else if f.written { fail .ReadUnavailable }
+        tiles.push(RequestedTile { tile, bytes: move b })
+    }
+    Batch { verified: move verified, global: move global, tiles: move tiles }
+}
+
+fn Reader.run(mut r: Reader, root: str, e: Expected) -> Verified needs { std.os.Libc } fails { Error } {
+    let path = absolute(root)?
+    let summary = casc.package.verify(path, e.context, casc.package.Limits {}, mut r) catch { x => fail (r.failure ?? .Package(x)) }
+    let .Some(facts) = r.facts.take() else { fail .Coverage }
+    let .Some(own) = r.own.take() else { fail .Coverage }
+    check_files(r.files, facts, own)?
+    let selected: u64 = 0
+    match facts {
+        .One(c) => {
+            if summary.context != c.context || summary.context.build != 70450 || c.identity.plan_sha256 != e.plan_sha256 || c.identity.locale != e.locale.name() || c.identity.selected_map != e.selected_map || summary.context.producer_sha256 != c.identity.producer_sha256 { fail .Identity }
+        }
+        .All(c) => {
+            while selected < c.maps.len() && !(c.maps[selected].id == e.selected_map && c.maps[selected].state is .Planned) { selected += 1 }
+            if selected == c.maps.len() { fail .Coverage }
+            if summary.context != c.context { fail .Identity }
+        }
+    }
+    if summary.context.locale != e.locale || summary.context.components != 32 || summary.context.plan_sha256 != e.plan_sha256 { fail .Identity }
+    Verified { summary, facts: move facts, selected }
+}
+
+/// The package holds what its coverage says, and nothing else.
+fn check_files(files: [casc.package.Artifact], facts: Facts, move own: casc.package.Artifact) fails { Error } {
+    let want: Vec<casc.package.Artifact> = []
+    match facts {
+        .One(c) => {
+            want.push(output(navigation.mmap.global_path(c.identity.selected_map), c.global_bytes, c.global_sha256))
+            push_tiles(mut want, c.identity.selected_map, c.tiles)?
+        }
+        .All(c) => {
+            own.path = c.revision.path()
+            for m in c.maps {
+                if m.global is .Some(g) { want.push(output(navigation.mmap.global_path(m.id), g.bytes, g.sha256)) }
+                push_tiles(mut want, m.id, m.tiles)?
+            }
+        }
+    }
+    want.push(move own)
+    want.sort_unstable_by { a, b => a.path.cmp(b.path) }
+    if files != want.view_of() { fail .OutputInventory }
+}
+
+fn output(path: str, bytes: u64, sha256: [u8; 32]) -> casc.package.Artifact { casc.package.Artifact { component: .Navigation, path: path.clone(), bytes, sha256 } }
+
+fn push_tiles(mut want: Vec<casc.package.Artifact>, map: u32, tiles: [TileOutput]) fails { Error } {
+    for t in tiles {
+        if !t.written { continue }
+        let path = navigation.mmap.tile_path(map, t.tile.row, t.tile.column) catch { e => fail .File(e) }
+        want.push(output(path, t.bytes, t.sha256))
+    }
+}

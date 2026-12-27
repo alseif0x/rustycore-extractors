@@ -2,6 +2,9 @@
 //! The Rust side of the comparison: the same cases, the same output.
 use forever_navigation::{detour, mmap, offmesh, recast::*};
 
+mod packages;
+mod sealed;
+
 pub struct Words { pub v: Vec<u32>, pub at: usize }
 impl Words {
     pub fn u(&mut self) -> u32 { self.at += 1; self.v[self.at - 1] }
@@ -142,12 +145,16 @@ fn global(o: &mut Out, map: u32, p: mmap::Params, s: &[offmesh::Source], l: mmap
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a[1] == "pack" { return packages::pack(a[2].parse().unwrap(), a[3].parse().unwrap(), a[4].as_ref(), a[5].as_ref()) }
+    if a[1] == "seal" { return sealed::pack(a[2].parse().unwrap(), a[3].parse().unwrap(), a[4].as_ref(), a[5].as_ref()) }
     let b = std::fs::read(&a[1]).unwrap();
     let v: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let (mut out, mut at) = (Vec::new(), 0);
     while at < v.len() {
         let n = v[at] as usize; let mut w = Words { v: v[at + 1..at + 1 + n].to_vec(), at: 0 }; at += 1 + n;
-        let mut o = Out::default(); recast_case(&mut w, &mut o); assert_eq!(w.at, n);
+        let mut o = Out::default(); 
+        if let Some(base) = a.get(3) { let run = if a.len() > 4 { sealed::run } else { packages::run }; if let Err(e) = run(&mut w, &mut o, base.as_ref()) { o.s(e) } } else { recast_case(&mut w, &mut o) }
+        assert_eq!(w.at, n);
         out.extend((o.0.len() as u32).to_le_bytes()); out.extend(o.0);
     }
     std::fs::write(&a[2], out).unwrap();

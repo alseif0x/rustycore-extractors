@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Authored 2026-10-11: bounded single-tile source-to-final navigation composition.
+// Modified 2026-10-19: add selected available-plan pipeline entry.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (pipeline.rs).
+/// One tile from its files to the bytes that the server loads.
+namespace navigation.pipeline
+
+@derive(Copy, Eq)
+pub enum Error {
+    Selection
+    Topology
+    StoreBusy
+    Options
+    MissingTerrain
+    Limit
+    Terrain(navigation.terrain.LoadError)
+    Store(vmap.store.Error)
+    Models(navigation.models.Error)
+    Geometry(navigation.Error)
+    Builder(navigation.tilebuilder.Error)
+    Save(navigation.detour.SaveError)
+    Output(navigation.mmap.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Selection => "navigation_pipeline_selection"
+        .Topology => "navigation_pipeline_parent_mismatch"
+        .StoreBusy => "navigation_pipeline_store_busy"
+        .Options => "navigation_pipeline_store_options"
+        .MissingTerrain => "navigation_pipeline_missing_terrain"
+        .Limit => "navigation_pipeline_limit"
+        .Terrain(x) => x.code()
+        .Store(x) => x.code()
+        .Models(x) => x.code()
+        .Geometry(x) => x.code()
+        .Builder(x) => x.code()
+        .Save(x) => x.code()
+        .Output(x) => x.code()
+    }
+}
+
+@derive(Copy)
+pub struct Request { tile: navigation.tilebuilder.Request, skip_liquids: bool = false }
+
+@derive(Copy)
+pub struct Limits {
+    heap_bytes: u64 = 536_870_912
+    terrain: navigation.terrain.LoadLimits = navigation.terrain.LoadLimits {}
+    models: navigation.models.Limits = navigation.models.Limits {}
+    compact: navigation.Limits = navigation.Limits {}
+    connections: navigation.offmesh.Limits = navigation.offmesh.Limits {}
+    builder: navigation.tilebuilder.Limits = navigation.tilebuilder.Limits {}
+    save_work: u64 = navigation.detour.MAX_SAVE_WORK
+    output: navigation.mmap.Limits = navigation.mmap.Limits {}
+}
+
+pub fn Limits.check(l: Limits) fails { Error } {
+    let most = Limits {}
+    l.terrain.check() catch { e => fail .Terrain(e) }
+    l.models.mesh.check() catch { e => fail .Geometry(e) }
+    l.compact.check() catch { e => fail .Geometry(e) }
+    l.output.check() catch { e => fail .Output(e) }
+    if l.heap_bytes > most.heap_bytes || l.models.models > most.models.models || l.models.groups > most.models.groups { fail .Limit }
+    if l.connections.input_records > most.connections.input_records || l.connections.output_records > most.connections.output_records || l.connections.heap_bytes > most.connections.heap_bytes { fail .Limit }
+    if l.builder.heap_bytes > most.builder.heap_bytes || l.builder.work > most.builder.work || l.save_work > most.save_work { fail .Limit }
+}
+
+@derive(Copy, Eq)
+pub enum EmptyReason { NoVertices, NoReferencedVertices, NoPolygons }
+
+/// `geometry` counts solid vertices and triangles, then liquid ones.
+@derive(Copy)
+pub struct Statistics {
+    terrain_origins: [Option<u32>; 5] = [.None, .None, .None, .None, .None]
+    terrain: navigation.terrain.LoadStatistics = navigation.terrain.LoadStatistics {}
+    collision: Option<vmap.store.LoadReport> = .None
+    geometry: [u64; 4] = [0; 4]
+    connections: u64 = 0
+    builder: navigation.tilebuilder.Statistics = navigation.tilebuilder.Statistics {}
+    save: navigation.detour.SaveStatistics = navigation.detour.SaveStatistics {}
+    output_bytes: u64 = 0
+}
+
+/// `empty` says why there are no bytes.
+pub struct Outcome { bytes: Vec<u8>, empty: Option<EmptyReason>, statistics: Statistics }
+
+fn nothing(reason: EmptyReason, statistics: Statistics) -> Outcome { Outcome { bytes: [], empty: .Some(reason), statistics } }
+
+fn unchanged(mut terrain_files: vmap.store.RootedSource, mut collision_files: vmap.store.RootedSource, mut store: vmap.store.StaticStore) needs { std.os.Libc } fails { Error } {
+    terrain_files.verify_unchanged() catch { e => fail .Terrain(.Source(e)) }
+    store.verify_source(mut collision_files) catch { e => fail .Store(e) }
+}
+
+/// The store must be empty and gets emptied again. A `watch` goes from the
+/// terrain files to the collision files between the two.
+pub fn run(plan: navigation.inventory.Plan, mut terrain_files: vmap.store.RootedSource, mut collision_files: vmap.store.RootedSource, mut store: vmap.store.StaticStore, types: navigation.models.LiquidTypes, connections: [navigation.offmesh.Source], request: Request, limits: Limits) -> Outcome needs { std.os.Libc, vmap.Libm } fails { Error } {
+    limits.check()?
+    let l = limits
+    let r = request.tile
+    let .Some(map) = plan.map(r.map_id) else { fail .Selection }
+    if !map.output || !map.contains(r.tile) { fail .Selection }
+    let .Some(params) = map.params else { fail .Selection }
+    let _ = navigation.tilebuilder.Config.new(r, navigation.Mesh {}) catch { e => fail .Builder(e) }
+    if !store.options.load_path_only_models { fail .Options }
+    for p in plan.parent_rows() {
+        let parent = store.effective_parent(p.map_id) catch { e => fail .Store(e) }
+        if parent != p.parent { fail .Topology }
+    }
+    let busy = store.stats()
+    if busy.tiles != 0 || busy.active_instances != 0 { fail .StoreBusy }
+    unchanged(mut terrain_files, mut collision_files, mut store)?
+    l.terrain.source_heap_bytes = std.num.min(l.terrain.source_heap_bytes, l.heap_bytes)
+    l.terrain.mesh.heap_bytes = std.num.min(l.terrain.mesh.heap_bytes, l.heap_bytes - l.terrain.source_heap_bytes)
+    l.models.mesh.heap_bytes = std.num.min(l.models.mesh.heap_bytes, l.heap_bytes)
+    l.compact.heap_bytes = std.num.min(l.compact.heap_bytes, l.heap_bytes)
+    let loaded = navigation.terrain.neighborhood(mut terrain_files, plan, r.map_id, r.tile, request.skip_liquids, l.terrain) catch { e => fail .Terrain(e) }
+    let stats = Statistics { terrain_origins: loaded.origins, terrain: loaded.statistics }
+    if map.has_terrain(r.tile) && loaded.origins[0].is_none() { fail .MissingTerrain }
+    let navigation.terrain.Loaded { mesh, .. } = move loaded
+    if terrain_files.watch.is_some() { collision_files.watch = terrain_files.watch.take() }
+    let x = r.tile.row.to_u16()
+    if map.has_collision(r.tile) {
+        stats.collision = .Some(store.load_tile(mut collision_files, r.map_id, x, r.tile.column) catch { e => fail .Store(e) })
+    } else {
+        stats.collision = store.load_optional_tile(mut collision_files, r.map_id, x, r.tile.column) catch { e => fail .Store(e) }
+    }
+    let added: Result<(), navigation.models.Error> = if stats.collision.is_some() { try navigation.models.append_loaded(mut mesh, store, r.map_id, types, l.models) } else { .Ok(()) }
+    let _ = store.unload_map(r.map_id) catch { e => fail .Store(e) }
+    if added is .Err(e) { fail .Models(e) }
+    unchanged(mut terrain_files, mut collision_files, mut store)?
+    if mesh.solid_vertices.is_empty() && mesh.liquid_vertices.is_empty() { return nothing(.NoVertices, stats) }
+    mesh.compact(l.compact) catch { e => fail .Geometry(e) }
+    stats.geometry = [mesh.solid_vertices.len(), mesh.solid_triangles.len(), mesh.liquid_vertices.len(), mesh.liquid_triangles.len()]
+    if mesh.solid_vertices.is_empty() && mesh.liquid_vertices.is_empty() {
+        unchanged(mut terrain_files, mut collision_files, mut store)?
+        return nothing(.NoReferencedVertices, stats)
+    }
+    if mesh.room > l.heap_bytes { fail .Limit }
+    l.connections.heap_bytes = std.num.min(l.connections.heap_bytes, l.heap_bytes - mesh.room)
+    let selected = navigation.offmesh.select(r.map_id, r.tile.row, r.tile.column, connections, l.connections) catch { e => fail .Geometry(e) }
+    stats.connections = selected.len()
+    let borrowed = mesh.room + selected.len() * navigation.offmesh.CONNECTION_BYTES
+    if borrowed > l.heap_bytes { fail .Limit }
+    l.builder.heap_bytes = std.num.min(l.builder.heap_bytes, l.heap_bytes - borrowed)
+    let built = navigation.tilebuilder.build(mesh, selected, r, params, l.builder) catch { e => fail .Builder(e) }
+    let navigation.tilebuilder.Built { data, statistics: built_stats } = move built
+    stats.builder = built_stats
+    let .Some(tile) = move data else {
+        unchanged(mut terrain_files, mut collision_files, mut store)?
+        return nothing(.NoPolygons, stats)
+    }
+    let saved = tile.prepare_for_save(params, l.save_work) catch { e => fail .Save(e) }
+    stats.save = saved.statistics
+    if saved.bytes.len() > l.heap_bytes { fail .Limit }
+    l.output.heap_bytes = std.num.min(l.output.heap_bytes, l.heap_bytes - saved.bytes.len())
+    let bytes = navigation.mmap.encode_tile(saved.bytes, !request.skip_liquids, l.output) catch { e => fail .Output(e) }
+    stats.output_bytes = bytes.len()
+    unchanged(mut terrain_files, mut collision_files, mut store)?
+    Outcome { bytes: move bytes, empty: .None, statistics: stats }
+}

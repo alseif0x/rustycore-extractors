@@ -15,7 +15,7 @@ a new comparison run.
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
-| `forever-navigation` | | pending |
+| `forever-navigation` | `forever-navigation` | ported; synthetic comparison identical |
 | `forever-extractor` | | pending |
 
 ```bash
@@ -23,6 +23,7 @@ cd blood && blood check && blood test && blood lint
 terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
+navigation-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR
 casc-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR   # the second outside any Git checkout
 casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 ```
@@ -30,6 +31,9 @@ casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 Known differences: the Rust crate counts every byte a collision run holds, and
 stops at a memory ceiling. The port bounds the counts and sizes instead. When a
 collision run fails, the events before the failure may differ; the code does not.
+
+Building a navigation tile counts memory and work like the Rust crate. The scan of
+the package folders limits only the number of files and of looks at them.
 
 A run with omitted files (builds 70425 and 70450) keeps in memory what the Rust
 crate keeps in private files on disk. The Rust crate also reads each of its maps

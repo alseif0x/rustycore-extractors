@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Authored 2026-10-11: bounded sequential navigation selection execution.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (inventory/fs/run.rs).
+/// Goes over the chosen maps of a package, tile by tile.
+namespace navigation.run
+
+@derive(Copy, Eq)
+pub enum Selection { All, One(u32), Tile(u32, navigation.tilebuilder.Coordinate) }
+
+@derive(Copy)
+pub struct Options { selection: Selection = .All, big_base_unit: bool = false, slopes: navigation.recast.Slopes = navigation.recast.Slopes {}, skip_liquids: bool = false }
+
+@derive(Copy)
+pub struct Limits { maps: u64 = 4096, tiles: u64 = 16_777_216, output_bytes: u64 = 1_099_511_627_776, global: navigation.mmap.Limits = navigation.mmap.Limits {}, pipeline: navigation.pipeline.Limits = navigation.pipeline.Limits {} }
+
+@derive(Copy, Eq)
+pub enum Error { Selection, Limit, Input(navigation.folders.Error), Output(navigation.mmap.Error) }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Selection => "navigation_run_selection"
+        .Limit => "navigation_run_limit"
+        .Input(x) => x.code()
+        .Output(x) => x.code()
+    }
+}
+
+pub fn Limits.check(l: Limits) fails { Error } {
+    let most = Limits {}
+    if l.maps > most.maps || l.tiles > most.tiles || l.output_bytes > most.output_bytes { fail .Limit }
+    l.global.check() catch { e => fail .Output(e) }
+    l.pipeline.check() catch { e => fail .Input(.Pipeline(e)) }
+}
+
+/// What each product version lets through when it builds one chosen map.
+@derive(Copy, Eq)
+pub enum Profile { V23, V52, V53, V54, V55, V56, V57 }
+
+/// Limits for one chosen map. The work is shared by all of its tiles.
+@derive(Copy)
+pub struct Chosen { profile: Profile, run: Limits, heap_bytes: u64 = 603_979_776, builder_work: u64, save_work: u64 }
+
+pub fn Chosen.first() -> Chosen {
+    let run = Limits { maps: 1, tiles: 4096 }
+    Chosen { profile: .V23, run, builder_work: 4096 * run.pipeline.builder.work, save_work: 4096 * run.pipeline.save_work }
+}
+
+pub fn Chosen.later(profile: Profile, maps: u64, tiles: u64) -> Chosen fails { Error } {
+    if maps > 4096 || tiles > 16_777_216 || tiles > maps * 4096 { fail .Limit }
+    let run = Limits { maps, tiles }
+    let many: u64 = if profile is .V52 | .V53 { 500_000 } else { 1_000_000 }
+    run.pipeline.models.mesh.vertices = many
+    run.pipeline.compact.vertices = many
+    if many == 1_000_000 {
+        run.pipeline.models.mesh.heap_bytes = 50_331_648
+        run.pipeline.compact.heap_bytes = 50_331_648
+    }
+    run.pipeline.builder.allow_partial_triangulation = !(profile is .V52)
+    run.pipeline.builder.allow_detail_center_fallback = profile is .V55 | .V56 | .V57
+    run.pipeline.builder.allow_unset_detail_height = profile is .V56 | .V57
+    run.pipeline.builder.expand_detour_vertical_bounds = profile is .V57
+    Chosen { profile, run, builder_work: tiles * run.pipeline.builder.work, save_work: tiles * run.pipeline.save_work }
+}
+
+pub fn Chosen.check(c: Chosen) fails { Error } {
+    let most = if c.profile is .V23 { Chosen.first() } else { Chosen.later(c.profile, c.run.maps, c.run.tiles)? }
+    c.run.check()?
+    if c.run.maps > most.run.maps || c.run.tiles > most.run.tiles || c.heap_bytes > most.heap_bytes || c.builder_work > most.builder_work || c.save_work > most.save_work { fail .Limit }
+}
+
+/// `Global` holds the shared file of a map and comes before its tiles.
+pub enum Event { Global(u32, Vec<u8>), Tile(u32, navigation.tilebuilder.Coordinate, navigation.pipeline.Outcome) }
+
+/// Counts what `next` has given out.
+@derive(Copy, Eq)
+pub struct Progress { maps: u64 = 0, tiles: u64 = 0, written_tiles: u64 = 0, empty_tiles: u64 = 0, output_bytes: u64 = 0 }
+
+@derive(Copy)
+struct Step { map_id: u32, tile: Option<navigation.tilebuilder.Coordinate> }
+
+pub struct Tour { options: Options, limits: Limits, shared: bool, steps: Vec<Step>, at: u64 = 0, progress: Progress = Progress {}, builder_left: u64, save_left: u64, builder_work: u64 = 0, save_work: u64 = 0, first_call: u64 }
+
+fn check_slopes(o: Options) fails { Error } {
+    let request = navigation.tilebuilder.Request { map_id: 0, tile: navigation.tilebuilder.Coordinate { row: 0, column: 0 }, big_base_unit: o.big_base_unit, slopes: o.slopes }
+    let _ = navigation.tilebuilder.Config.new(request, navigation.Mesh {}) catch { e => fail .Input(.Pipeline(.Builder(e))) }
+}
+
+fn steps(p: navigation.inventory.Plan, s: Selection, l: Limits, connections: u64) -> Vec<Step> fails { Error } {
+    let only: Option<u32> = match s { .All => .None, .One(id) | .Tile(id, _) => .Some(id) }
+    if only is .Some(id) {
+        let .Some(map) = p.map(id) else { fail .Selection }
+        if !map.output { fail .Selection }
+        if s is .Tile(_, t) { if !map.contains(t) { fail .Selection } }
+    }
+    let out: Vec<Step> = []
+    let maps: u64 = 0
+    for i in 0..p.maps.len() {
+        let id = p.maps[i].map_id
+        if !p.maps[i].output || (only.is_some() && only != .Some(id)) { continue }
+        maps += 1
+        out.push(Step { map_id: id, tile: .None })
+        if s is .Tile(_, t) { out.push(Step { map_id: id, tile: .Some(t) }) } else { for t in p.maps[i].tiles() { out.push(Step { map_id: id, tile: .Some(t) }) } }
+    }
+    if maps > l.maps || out.len() - maps > l.tiles || connections > l.global.records { fail .Limit }
+    out
+}
+
+/// A tour over every map of the plan, or those that `options` chooses.
+pub fn start(mut p: navigation.folders.Package, connections: [navigation.offmesh.Source], o: Options, l: Limits) -> Tour needs { std.os.Libc } fails { Error } {
+    l.check()?
+    check_slopes(o)?
+    let list = steps(p.plan, o.selection, l, connections.len())?
+    let first_call = p.stats.metadata_calls
+    p.verify_unchanged() catch { e => fail .Input(e) }
+    Tour { options: o, limits: l, shared: false, steps: move list, builder_left: 0, save_left: 0, first_call }
+}
+
+/// A tour over the only map that a package for one map has.
+pub fn start_chosen(mut p: navigation.folders.Package, connections: [navigation.offmesh.Source], o: Options, c: Chosen) -> Tour needs { std.os.Libc } fails { Error } {
+    c.check()?
+    if o.selection is .All { fail .Selection }
+    check_slopes(o)?
+    if p.plan.statistics.output_maps != 1 { fail .Selection }
+    let l = c.run
+    l.pipeline.heap_bytes = std.num.min(l.pipeline.heap_bytes, c.heap_bytes)
+    let list = steps(p.plan, o.selection, l, connections.len())?
+    if list.len() > 4097 { fail .Limit }
+    let first_call = p.stats.metadata_calls
+    p.verify_unchanged() catch { e => fail .Input(e) }
+    Tour { options: o, limits: l, shared: true, steps: move list, builder_left: c.builder_work, save_left: c.save_work, first_call }
+}
+
+/// None at the end, after everything was found unchanged once more.
+pub fn Tour.next(mut t: Tour, mut p: navigation.folders.Package, types: navigation.models.LiquidTypes, connections: [navigation.offmesh.Source]) -> Option<Event> needs { std.os.Libc, vmap.Libm } fails { Error } {
+    match try t.advance(mut p, types, connections) {
+        .Ok(event) => event
+        .Err(e) => {
+            // With one chosen map any failure is final.
+            if t.shared { p.give_up(if e is .Input(x) { x } else { navigation.folders.Error.Failed }) }
+            fail e
+        }
+    }
+}
+
+fn Tour.advance(mut t: Tour, mut p: navigation.folders.Package, types: navigation.models.LiquidTypes, connections: [navigation.offmesh.Source]) -> Option<Event> needs { std.os.Libc, vmap.Libm } fails { Error } {
+    if t.at == t.steps.len() {
+        p.verify_unchanged() catch { e => fail .Input(e) }
+        return .None
+    }
+    let step = t.steps[t.at]
+    t.at += 1
+    let .Some(tile) = step.tile else {
+        let .Some(map) = p.plan.map(step.map_id) else { fail .Selection }
+        let .Some(params) = map.params else { fail .Selection }
+        let bytes = navigation.mmap.encode_global(step.map_id, params, connections, t.limits.global) catch { e => fail .Output(e) }
+        t.count(bytes.len())?
+        t.progress.maps += 1
+        return .Some(.Global(step.map_id, move bytes))
+    }
+    let l = t.limits.pipeline
+    if t.shared {
+        l.builder.work = std.num.min(l.builder.work, t.builder_left)
+        l.save_work = std.num.min(l.save_work, t.save_left)
+    }
+    let request = navigation.pipeline.Request { tile: navigation.tilebuilder.Request { map_id: step.map_id, tile, big_base_unit: t.options.big_base_unit, slopes: t.options.slopes }, skip_liquids: t.options.skip_liquids }
+    let outcome = p.tile(types, connections, request, l) catch { e => fail .Input(e) }
+    t.builder_work += outcome.statistics.builder.work
+    t.save_work += outcome.statistics.save.work
+    if t.shared {
+        t.builder_left -= outcome.statistics.builder.work
+        t.save_left -= outcome.statistics.save.work
+    }
+    t.count(outcome.bytes.len())?
+    t.progress.tiles += 1
+    if outcome.empty.is_none() { t.progress.written_tiles += 1 } else { t.progress.empty_tiles += 1 }
+    .Some(.Tile(step.map_id, tile, move outcome))
+}
+
+fn Tour.count(mut t: Tour, bytes: u64) fails { Error } {
+    if t.progress.output_bytes + bytes > t.limits.output_bytes { fail .Limit }
+    t.progress.output_bytes += bytes
+}
+
+/// How often the tour looked at files of the package.
+pub fn Tour.metadata_calls(t: Tour, p: navigation.folders.Package) -> u64 { p.stats.metadata_calls - t.first_call }

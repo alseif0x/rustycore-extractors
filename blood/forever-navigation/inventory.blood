@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modified 2026-10-19: add selected partial-coverage 70450 navigation plans.
+// Modified 2026-10-19: gate Linux-only navigation helpers and imports.
+// Modified 2026-10-19: share bounded selected-closure preparation with rooted discovery.
+// This file is part of the TrinityCore Project. See AUTHORS for Copyright information.
+// This program is free software; you can redistribute it and/or modify it under
+// the terms of the GNU General Public License as published by the Free Software
+// Foundation; either version 2 of the License, or (at your option) any later version.
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+// You should have received a copy of the GNU General Public License along with
+// this program. If not, see <http://www.gnu.org/licenses/>.
+// Modified/ported 2026-10-11: bounded MapBuilder inventory/ancestor planning.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (inventory.rs).
+/// Which tiles each map has, where each map takes missing ones from, and the
+/// values that a map's tiles share.
+namespace navigation.inventory
+
+pub const PROFILE_70450: str = "navigation-selected-available-70450-linux-v1"
+pub const PROFILE_SCHEMA_BOUND: str = "navigation-selected-available-schema70862-linux-v1"
+const TILE_LIST_BYTES: u64 = 4108
+const CONTINENTS: [u32; 10] = [0, 1, 530, 571, 870, 1116, 1220, 1642, 1643, 2222]
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, UnknownMap, Parent, Cycle, Depth, Coordinates, Build, TileList, Selection, MissingInventory, MissingAncestorInventory, EmptyAncestor, Params, SelectedCopyOnly, UnavailableAncestor }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "navigation_inventory_policy_limit"
+        .Allocation => "navigation_inventory_allocation"
+        .UnknownMap => "navigation_inventory_unknown_map"
+        .Parent => "navigation_inventory_invalid_parent"
+        .Cycle => "navigation_inventory_parent_cycle"
+        .Depth => "navigation_inventory_parent_depth"
+        .Coordinates => "navigation_inventory_tile_coordinates"
+        .Build => "navigation_inventory_build"
+        .TileList => "navigation_inventory_tile_list"
+        .Selection => "navigation_inventory_selection"
+        .MissingInventory => "navigation_inventory_missing_ancestor_inventory"
+        .MissingAncestorInventory => "navigation_inventory_missing_active_ancestor_inventory"
+        .EmptyAncestor => "navigation_inventory_empty_ancestor_inventory"
+        .Params => "navigation_inventory_navmesh_params"
+        .SelectedCopyOnly => "navigation_inventory_selected_map_copy_only"
+        .UnavailableAncestor => "navigation_inventory_active_ancestor_unavailable"
+    }
+}
+
+/// A chosen `map` also brings its ancestors, and then nothing is skipped.
+@derive(Copy)
+pub struct Options { map: Option<u32> = .None, skip_continents: bool = false, skip_junk: bool = false, skip_battlegrounds: bool = false }
+
+@derive(Copy)
+pub struct Limits { rows: u64 = 200_000, maps: u64 = 4096, descriptors: u64 = 1_000_000, depth: u64 = 1024 }
+
+pub fn Limits.check(l: Limits) fails { Error } {
+    let most = Limits {}
+    if l.rows > most.rows || l.maps > most.maps || l.descriptors > most.descriptors || l.depth > most.depth { fail .Limit }
+}
+
+@derive(Copy)
+pub enum Input {
+    /// The bytes of the map's tile list.
+    Terrain(u32, [u8])
+    CollisionMap(u32)
+    CollisionTile(u32, navigation.tilebuilder.Coordinate)
+}
+fn Input.map_id(i: Input) -> u32 { match i { .Terrain(id, _) | .CollisionMap(id) | .CollisionTile(id, _) => id } }
+
+@derive(Copy, Eq)
+pub struct Statistics { direct_rows: u64 = 0, unique_source_maps: u64 = 0, discovered_maps: u64 = 0, inventory_tiles: u64 = 0, output_maps: u64 = 0, output_tiles: u64 = 0 }
+
+struct Node { id: u32, fields: db2.sources.NavigationMapFields, parent: Option<u64>, root: Option<u64>, depth: u64 }
+
+/// One bit for each column of each row.
+pub struct MapTiles { map_id: u32, root_map_id: u32, output: bool, terrain: [u64; 64], collision: [u64; 64], count: u64, params: Option<navigation.mmap.Params> }
+
+fn has(rows: [u64], t: navigation.tilebuilder.Coordinate) -> bool { t.is_valid() && rows[t.row.to_u64()] >> t.column.to_u64() & 1 != 0 }
+pub fn MapTiles.has_terrain(m: MapTiles, t: navigation.tilebuilder.Coordinate) -> bool { has(m.terrain, t) }
+pub fn MapTiles.has_collision(m: MapTiles, t: navigation.tilebuilder.Coordinate) -> bool { has(m.collision, t) }
+pub fn MapTiles.contains(m: MapTiles, t: navigation.tilebuilder.Coordinate) -> bool { m.has_terrain(t) || m.has_collision(t) }
+
+/// Row by row.
+pub fn MapTiles.tiles(m: MapTiles) -> Vec<navigation.tilebuilder.Coordinate> {
+    let out: Vec<navigation.tilebuilder.Coordinate> = []
+    for row in 0..64u8 {
+        for column in 0..64u8 {
+            let t = navigation.tilebuilder.Coordinate { row, column }
+            if m.contains(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+pub struct Plan { build: u32, nodes: Vec<Node>, maps: Vec<MapTiles>, statistics: Statistics }
+
+fn find_node(nodes: [Node], id: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = nodes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if nodes[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < nodes.len() && nodes[low].id == id { .Some(low) } else { .None }
+}
+
+fn find_map(maps: [MapTiles], id: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = maps.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if maps[middle].map_id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < maps.len() && maps[low].map_id == id { .Some(low) } else { .None }
+}
+
+/// The last row of each map, in order of id, linked to its parent.
+fn link(rows: [db2.sources.DirectRecord<db2.sources.NavigationMapFields>], depth: u64) -> Vec<Node> fails { Error } {
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by_key { i => (rows[i].id, i) }
+    let nodes: Vec<Node> = []
+    for k in 0..order.len() {
+        let row = order[k]
+        if k + 1 < order.len() && rows[order[k + 1]].id == rows[row].id { continue }
+        nodes.push(Node { id: rows[row].id, fields: rows[row].fields, parent: .None, root: .None, depth: 0 })
+    }
+    for i in 0..nodes.len() {
+        let parent = nodes[i].fields.effective_parent()
+        if parent == -1 { continue }
+        if parent < 0 { fail .Parent }
+        let .Some(at) = find_node(nodes, parent.to_u32()) else { fail .Parent }
+        nodes[i].parent = .Some(at)
+    }
+    let stack: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].root.is_some() { continue }
+        stack.clear()
+        let at = i
+        while nodes[at].root.is_none() {
+            for s in stack { if s == at { fail .Cycle } }
+            if stack.len() >= depth { fail .Depth }
+            stack.push(at)
+            if nodes[at].parent is .Some(up) { at = up } else { nodes[at].root = .Some(at) }
+        }
+        while !stack.is_empty() {
+            let n = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let .Some(up) = nodes[n].parent else { continue }
+            let deep = nodes[up].depth + 1
+            if deep >= depth { fail .Depth }
+            nodes[n].root = nodes[up].root
+            nodes[n].depth = deep
+        }
+    }
+    nodes
+}
+
+fn admitted(nodes: [Node], index: u64, selected: Option<u64>, o: Options) -> bool {
+    if selected is .Some(first) {
+        let at = first
+        while at != index {
+            let .Some(up) = nodes[at].parent else { return false }
+            at = up
+        }
+        return true
+    }
+    if o.skip_continents { for id in CONTINENTS { if nodes[index].id == id { return false } } }
+    let f = nodes[index].fields
+    if o.skip_junk && (f.flags & 2 != 0 || f.map_type == 3) { return false }
+    !(o.skip_battlegrounds && f.instance_type == 3)
+}
+
+fn chosen(nodes: [Node], o: Options) -> Option<u64> fails { Error } {
+    let .Some(id) = o.map else { return .None }
+    let .Some(at) = find_node(nodes, id) else { fail .UnknownMap }
+    .Some(at)
+}
+
+pub fn Plan.new(rows: [db2.sources.DirectRecord<db2.sources.NavigationMapFields>], inputs: [Input], build: u32, o: Options, l: Limits) -> Plan fails { Error } {
+    l.check()?
+    if build != 70170 && build != 70205 && build != 70450 && !terrain.maps.is_schema_bound_build(build) { fail .Build }
+    if rows.len() > l.rows || inputs.len() > l.descriptors { fail .Limit }
+    if o.map is .Some(id) { if id > 0x7FFF_FFFF { fail .Selection } }
+    let nodes = link(rows, l.depth)?
+    let stats = Statistics { direct_rows: rows.len(), unique_source_maps: nodes.len() }
+    let selected = chosen(nodes, o)?
+    let wanted = Vec.filled(nodes.len(), false)
+    for i in inputs {
+        let .Some(at) = find_node(nodes, i.map_id()) else { fail .UnknownMap }
+        if admitted(nodes, at, selected, o) { wanted[at] = true }
+    }
+    let maps: Vec<MapTiles> = []
+    for i in 0..nodes.len() {
+        if !wanted[i] { continue }
+        if maps.len() >= l.maps { fail .Limit }
+        maps.push(MapTiles { map_id: nodes[i].id, root_map_id: nodes[nodes[i].root ?? i].id, output: false, terrain: [0u64; 64], collision: [0u64; 64], count: 0, params: .None })
+    }
+    for i in inputs {
+        let .Some(at) = find_map(maps, i.map_id()) else { continue }
+        match i {
+            .CollisionMap(_) => {}
+            .CollisionTile(_, t) => {
+                if !t.is_valid() { fail .Coordinates }
+                maps[at].collision[t.row.to_u64()] |= 1u64 << t.column.to_u64()
+            }
+            .Terrain(_, bytes) => {
+                check_tile_list(bytes, build)?
+                for k in 0..4096u64 { if bytes[TILE_LIST_BYTES - 1 - k] == 49 { maps[at].terrain[k / 64] |= 1u64 << (k % 64) } }
+            }
+        }
+    }
+    if o.map is .Some(id) { if find_map(maps, id).is_none() { fail .MissingInventory } }
+    for i in 0..maps.len() { maps[i].count = maps[i].tiles().len() }
+    for i in 0..maps.len() {
+        stats.inventory_tiles += maps[i].count
+        maps[i].output = maps[i].count != 0 && (o.map.is_none() || o.map == .Some(maps[i].map_id))
+        if !maps[i].output { continue }
+        let .Some(root) = find_map(maps, maps[i].root_map_id) else { fail .MissingInventory }
+        if maps[root].count == 0 { fail .EmptyAncestor }
+        let shared = navigation.tilebuilder.global_params(maps[root].tiles()) catch { _ => fail .Params }
+        maps[i].params = .Some(shared)
+        stats.output_maps += 1
+        stats.output_tiles += maps[i].count
+    }
+    stats.discovered_maps = maps.len()
+    Plan { build, nodes: move nodes, maps: move maps, statistics: stats }
+}
+
+pub fn Plan.map(p: Plan, id: u32) -> Option<view MapTiles> {
+    let .Some(at) = find_map(p.maps, id) else { return .None }
+    .Some(p.maps[at])
+}
+
+/// Every map with its effective parent, as the collision store wants them.
+pub fn Plan.parent_rows(p: Plan) -> Vec<vmap.store.MapParent> {
+    let out: Vec<vmap.store.MapParent> = []
+    for n in p.nodes { out.push(vmap.store.MapParent { map_id: n.id, parent: if n.parent is .Some(up) { .Some(p.nodes[up].id) } else { .None }, cosmetic_parent: .None }) }
+    out
+}
+
+pub fn Plan.admits(p: Plan, id: u32, o: Options) -> bool fails { Error } {
+    let .Some(at) = find_node(p.nodes, id) else { fail .UnknownMap }
+    admitted(p.nodes, at, chosen(p.nodes, o)?, o)
+}
+
+/// The map itself and then its ancestors, nearest first.
+pub fn Plan.ancestors(p: Plan, id: u32) -> Vec<u32> fails { Error } {
+    let .Some(first) = find_node(p.nodes, id) else { fail .UnknownMap }
+    let out: Vec<u32> = [id]
+    let at = p.nodes[first].parent
+    while at is .Some(up) {
+        out.push(p.nodes[up].id)
+        at = p.nodes[up].parent
+    }
+    out
+}
+
+pub fn check_tile_list(b: [u8], build: u32) fails { Error } {
+    if b.len() != TILE_LIST_BYTES || b[..4] != b"MAPS" || std.bytes.load_u32_le(b, 4) != 10 || std.bytes.load_u32_le(b, 8) != build { fail .TileList }
+    for x in b[12..] { if x != 48 && x != 49 { fail .TileList } }
+}
+
+// ---------------------------------------------------------------- one map of a partly readable table
+
+/// The rows of one map and its ancestors, nearest first, and their ids in order.
+pub struct Closure { rows: Vec<db2.sources.DirectRecord<db2.sources.NavigationMapFields>>, ids: Vec<u32> }
+
+pub fn Closure.contains(c: Closure, id: u32) -> bool {
+    for x in c.ids { if x == id { return true } }
+    false
+}
+
+/// A copied row of the map does not count: what it copies may be unreadable.
+pub fn closure(rows: [db2.sources.DirectRecord<db2.sources.NavigationMapFields>], copies: [db2.RecordCopy], map: u32, l: Limits) -> Closure fails { Error } {
+    l.check()?
+    if map > 0x7FFF_FFFF { fail .Selection }
+    if rows.len() > l.rows || copies.len() > l.descriptors { fail .Limit }
+    // The last row of an id wins.
+    let last = Map.new<u32, u64>()
+    for i in 0..rows.len() { last.insert(rows[i].id, i) }
+    let .Some(first) = last.lookup(map) else {
+        for c in copies { if c.new_id == map { fail .SelectedCopyOnly } }
+        fail .UnknownMap
+    }
+    let out = Closure { rows: [], ids: [] }
+    let at: u64 = first
+    while true {
+        if out.contains(rows[at].id) { fail .Cycle }
+        if out.rows.len() >= l.depth { fail .Depth }
+        out.rows.push(db2.sources.DirectRecord { id: rows[at].id, fields: rows[at].fields })
+        out.ids.push(rows[at].id)
+        let parent = rows[at].fields.effective_parent()
+        if parent == -1 { break }
+        if parent < 0 { fail .Parent }
+        let .Some(up) = last.lookup(parent.to_u32()) else { fail .UnavailableAncestor }
+        at = up
+    }
+    out.ids.sort()
+    out
+}
+
+/// The plan of the chosen map alone. Each of its ancestors must have files too.
+pub fn Closure.plan(c: Closure, inputs: [Input], map: u32, build: u32, l: Limits) -> Plan fails { Error } {
+    if inputs.len() > l.descriptors { fail .Limit }
+    for id in c.ids {
+        let found = false
+        for i in inputs { if i.map_id() == id { found = true } }
+        if !found { fail if id == map { Error.MissingInventory } else { Error.MissingAncestorInventory } }
+    }
+    let own: Vec<Input> = []
+    for i in inputs { if c.contains(i.map_id()) { own.push(i.clone()) } }
+    Plan.new(c.rows, own, build, Options { map: .Some(map) }, l)?
+}
+
+pub fn profile(build: u32) -> str { if build == 70450 { PROFILE_70450 } else { PROFILE_SCHEMA_BOUND } }

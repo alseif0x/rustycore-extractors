@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-navigation` (inventory/fs/guard).
+/// Remembers all that a scan found in some folders, so that a later read can
+/// prove that nothing there was added, removed or replaced.
+namespace platform.watch
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Changed }
+
+struct Entry { root: u64, path: str, identity: platform.files.Identity }
+
+pub struct Folder { path: str, identity: platform.files.Identity }
+
+/// `calls` counts every look at a file; `used` those of the present operation.
+pub struct Watch { folders: Vec<Folder>, entries: Vec<Entry>, calls: u64 = 0, used: u64 = 0, most: u64, failed: bool = false }
+
+pub fn Watch.new(most: u64) -> Watch { Watch { folders: [], entries: [], most } }
+
+/// Admits one more look.
+pub fn Watch.step(mut w: Watch) fails { Error } {
+    w.used += 1
+    if w.used > w.most { fail .Limit }
+    w.calls += 1
+}
+
+pub fn Watch.remember(mut w: Watch, root: u64, path: str, identity: platform.files.Identity, most: u64) fails { Error } {
+    if w.entries.len() >= most || path.is_empty() || path.len() > 511 { fail .Limit }
+    w.entries.push(Entry { root, path: path.clone(), identity })
+}
+
+/// Must be called once after the last `remember`.
+pub fn Watch.sort(mut w: Watch) {
+    w.entries.sort_unstable_by { a, b => if a.root != b.root { a.root.cmp(b.root) } else { a.path.cmp(b.path) } }
+}
+
+fn Watch.find(w: Watch, root: u64, path: str) -> Option<platform.files.Identity> {
+    let low: u64 = 0
+    let high = w.entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if w.entries[middle].root < root || (w.entries[middle].root == root && w.entries[middle].path < path) { low = middle + 1 } else { high = middle }
+    }
+    if low < w.entries.len() && w.entries[low].root == root && w.entries[low].path == path { .Some(w.entries[low].identity) } else { .None }
+}
+
+/// `dir` is the open folder number `root`.
+pub fn Watch.check_folder(mut w: Watch, dir: std.os.DirFd, root: u64) needs { std.os.Libc } fails { Error } {
+    if w.failed { fail .Changed }
+    w.step()?
+    let held = platform.files.held_dir(dir) catch { _ => fail .Changed }
+    w.step()?
+    let named = platform.files.look_path(w.folders[root].path) catch { _ => fail .Changed }
+    if held != w.folders[root].identity || named != w.folders[root].identity { fail .Changed }
+}
+
+fn Watch.check_name(mut w: Watch, dir: std.os.DirFd, root: u64, path: str) needs { std.os.Libc } fails { Error } {
+    let known = w.find(root, path)
+    w.step()?
+    let now = platform.files.look(dir, path) catch { _ => fail .Changed }
+    if now != known { fail .Changed }
+}
+
+/// The file at `path`, or its absence, is as the scan found it.
+pub fn Watch.check(mut w: Watch, dir: std.os.DirFd, root: u64, path: str) needs { std.os.Libc } fails { Error } {
+    w.check_folder(dir, root)?
+    let at = path.find("/") ?? path.len()
+    if at < path.len() { w.check_name(dir, root, path[0..at])? }
+    w.check_name(dir, root, path)?
+    w.check_folder(dir, root)?
+}
+
+/// Both folders themselves, without what is in them.
+pub fn Watch.check_folders(mut w: Watch, first: std.os.DirFd, second: std.os.DirFd) needs { std.os.Libc } fails { Error } {
+    w.check_folder(first, 0)?
+    w.check_folder(second, 1)?
+}
+
+/// Everything that the scan found is still there. After a change it stays failed.
+pub fn Watch.check_all(mut w: Watch, first: std.os.DirFd, second: std.os.DirFd) needs { std.os.Libc } fails { Error } {
+    let result = try w.look_at_all(first, second)
+    if result is .Err(e) {
+        if e == Error.Changed { w.failed = true }
+        fail e
+    }
+}
+
+fn Watch.look_at_all(mut w: Watch, first: std.os.DirFd, second: std.os.DirFd) needs { std.os.Libc } fails { Error } {
+    w.check_folders(first, second)?
+    for i in 0..w.entries.len() {
+        w.step()?
+        let now = if w.entries[i].root == 0 { try platform.files.look(first, w.entries[i].path) } else { try platform.files.look(second, w.entries[i].path) }
+        if now != .Ok(.Some(w.entries[i].identity)) { fail .Changed }
+    }
+    w.check_folders(first, second)?
+}

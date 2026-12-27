@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Parses coverage files and verifies finished packages.
+namespace navigation_parity
+
+fn Words.blob(mut w: Words) -> Vec<u8> {
+    let n = w.n()
+    let out = w.v[w.at..w.at + n].to_vec()
+    w.at += (n + 3) / 4 * 4
+    out
+}
+
+fn tiles(mut o: Out, list: [navigation.sealed.TileOutput]) {
+    o.n(list.len())
+    for t in list {
+        o.u(t.tile.row.to_u32())
+        o.u(t.tile.column.to_u32())
+        o.u(if t.written { 1 } else { 0 })
+        o.q(t.bytes)
+        o.b.push_bytes(t.sha256)
+    }
+}
+
+fn stop(e: navigation.sealed.Error) -> Stop { Stop { code: e.code() } }
+
+fn sealed(mut o: Out, mut w: Words, base: str) needs { std.os.Libc } fails { Stop } {
+    let op = w.u()
+    if op == 0 {
+        let kind = w.u()
+        let b = w.blob()
+        if kind == 0 {
+            let c = navigation.sealed.Coverage.parse(b) catch { e => fail stop(e) }
+            o.blob((c.render() catch { e => fail stop(e) }).view_of())
+        } else {
+            let c = navigation.sealed.Available.parse(b, kind == 1) catch { e => fail stop(e) }
+            o.blob((c.render() catch { e => fail stop(e) }).view_of())
+        }
+        return
+    }
+    if op == 1 {
+        let closure: Vec<navigation.sealed.ClosureMap> = []
+        for _ in 0..w.n() {
+            let id = w.u()
+            let root = w.u()
+            let parent = w.u()
+            let cosmetic = w.u()
+            closure.push(navigation.sealed.ClosureMap { id, root, parent: if parent == u32.MAX { .None } else { .Some(parent) }, cosmetic_parent: if cosmetic == u32.MAX { .None } else { .Some(cosmetic) }, wdt_file_data_id: 1, output: false, is_parent: false, tiles: 0 })
+        }
+        for d in navigation.sealed.closure_depths(closure) catch { e => fail stop(e) } { o.u(d) }
+        return
+    }
+    let kind: navigation.sealed.Kind = match w.u() { 0 => .V23, 1 => .V56, _ => .V57 }
+    let name = w.text()
+    let e = navigation.sealed.Expected { selected_map: w.u(), locale: if w.yes() { .EsEs } else { .EnUs }, plan_sha256: [w.b(); 32] }
+    let given = w.yes()
+    let context = w.text()
+    if given { e.context = .Some(casc.package.Context.parse(std.bytes.of_str(context)) catch { x => fail Stop { code: x.code() } }) }
+    let read = w.yes()
+    let l = navigation.sealed.ReadLimits { requested_tiles: w.n(), batch_bytes: w.n(), file_bytes: w.n() }
+    let asked: Vec<navigation.tilebuilder.Coordinate> = []
+    for _ in 0..w.n() {
+        let row = w.b()
+        asked.push(navigation.tilebuilder.Coordinate { row, column: w.b() })
+    }
+    let root = "$base/$name"
+    if !read {
+        let v = navigation.sealed.verify(root, kind, e) catch { x => fail stop(x) }
+        o.s(v.summary.json())
+        tiles(mut o, v.tiles())
+        return
+    }
+    let b = navigation.sealed.read_batch(root, kind, e, asked, l) catch { x => fail stop(x) }
+    o.s(b.verified.summary.json())
+    tiles(mut o, b.verified.tiles())
+    o.blob(b.global)
+    for t in b.tiles {
+        o.u(t.tile.row.to_u32())
+        if t.bytes is .Some(x) { o.blob(x) } else { o.u(u32.MAX) }
+    }
+}

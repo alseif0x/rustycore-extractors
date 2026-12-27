@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modified 2026-10-20: move selected-navigation package schema into its owner crate.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (package_v23/schema.rs, package_v56/schema.rs, package_v57/schema.rs).
+/// The coverage file of a finished navigation package: where its input came
+/// from and what became of every tile.
+namespace navigation.sealed
+
+/// Of a package for one chosen map.
+pub const PATH_V23: str = "mmaps/selected-navigation-coverage-v1.tsv"
+/// Of a package for all available maps.
+pub const PATH_V56: str = "mmaps/available-navigation-v56.tsv"
+pub const PATH_V57: str = "mmaps/available-navigation-v57.tsv"
+pub const PATH_V63: str = "mmaps/available-navigation-v63.tsv"
+pub const MAX_V23: u64 = 1_048_576
+pub const MAX_V56: u64 = 134_217_728
+pub const MAX_MAPS: u64 = 4096
+pub const MAX_TILES: u64 = 16_777_216
+pub const MAX_MAP_BYTES: u64 = 16_777_216
+pub const MAX_MAP_RANGES: u64 = 65_536
+pub const MAX_MAP_ROWS: u64 = 100_000
+const MAX_OUTPUT_BYTES: u64 = 1_099_511_627_776
+const PROFILE: str = "linux70450-selected-navigation-v1"
+const IDENTITY_DOMAIN: str = "rustycore-v23-selected-navigation-identity-v2"
+const NONE: [u8; 32] = [0; 32]
+
+@derive(Copy, Eq)
+pub enum Error {
+    Coverage
+    CoverageLimit
+    Identity
+    Closure
+    Path
+    InputLimit
+    InputChanged
+    OutputInventory
+    Offmesh
+    VerticalBounds
+    ReadLimit
+    ReadRequest
+    ReadUnavailable
+    Package(casc.package.Error)
+    File(navigation.mmap.Error)
+    Run(navigation.run.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Coverage => "product_navigation_coverage"
+        .CoverageLimit => "product_navigation_coverage_limit"
+        .Identity => "product_navigation_identity"
+        .Closure => "product_navigation_closure"
+        .Path => "product_navigation_path"
+        .InputLimit => "product_navigation_input_limit"
+        .InputChanged => "product_input_changed"
+        .OutputInventory => "product_navigation_output_inventory"
+        .Offmesh => "product_navigation_offmesh"
+        .VerticalBounds => "product_navigation_vertical_bounds"
+        .ReadLimit => "product_navigation_read_limit"
+        .ReadRequest => "product_navigation_read_request"
+        .ReadUnavailable => "product_navigation_read_unavailable"
+        .Package(x) => x.code()
+        .File(x) => x.code()
+        .Run(x) => x.code()
+    }
+}
+
+/// A file or an empty tile. `sha256` is zero for an empty one.
+@derive(Copy, Eq)
+pub struct TileOutput { tile: navigation.tilebuilder.Coordinate, written: bool, bytes: u64, sha256: [u8; 32] }
+
+// Reading lines.
+
+/// The next line without its end, None after the last.
+fn line(t: str, mut at: u64) -> Option<str> {
+    if at >= t.len() { return .None }
+    let b = std.bytes.of_str(t)
+    let from = at
+    let end = std.bytes.find_byte(b, at, b.len(), 10)
+    at = end + 1
+    if end < b.len() && end > from && b[end - 1] == 13 { end -= 1 }
+    .Some(t[from..end].clone())
+}
+
+/// The words after the name of the next line.
+fn words(t: str, mut at: u64, name: str, count: u64) -> Vec<str> fails { Error } {
+    let .Some(l) = line(t, mut at) else { fail .Coverage }
+    let out: Vec<str> = []
+    for w in l.split("\t") { out.push(w.clone()) }
+    if out.len() != count + 1 || out[0] != name { fail .Coverage }
+    out.remove(0) catch { _ => fail .Coverage }
+    out
+}
+
+/// Like `words`, but none may be empty.
+fn filled(t: str, mut at: u64, name: str, count: u64) -> Vec<str> fails { Error } {
+    let out = words(t, mut at, name, count)?
+    for w in out { if w.is_empty() { fail .Coverage } }
+    out
+}
+
+fn expect(t: str, mut at: u64, name: str, value: str) fails { Error } { if filled(t, mut at, name, 1)?[0] != value { fail .Coverage } }
+
+/// The next line starts with this.
+fn follows(t: str, at: u64, start: str) -> bool { t.len() >= at + start.len() && std.bytes.of_str(t)[at..at + start.len()] == std.bytes.of_str(start) }
+
+/// A number in its only spelling.
+fn exact(t: str, most: u64) -> u64 fails { Error } {
+    if t.len() > 1 && t.byte(0) == 48 { fail .Coverage }
+    if t.starts_with("+") { fail .Coverage }
+    loose(t, most)?
+}
+fn exact64(t: str) -> u64 fails { Error } { exact(t, u64.MAX)? }
+fn exact32(t: str) -> u32 fails { Error } { exact(t, u32.MAX.to_u64())?.to_u32() }
+
+/// A number, also with a plus sign or leading zeros. The files with these are
+/// refused at the end, when they are compared with the one spelling.
+fn loose(t: str, most: u64) -> u64 fails { Error } {
+    let at: u64 = if t.len() > 1 && t.byte(0) == 43 { 1 } else { 0 }
+    if at == t.len() { fail .Coverage }
+    let v: u64 = 0
+    for i in at..t.len() {
+        if !casc.is_digit(t.byte(i)) { fail .Coverage }
+        let d = (t.byte(i) - 48).to_u64()
+        if v > (most - d) / 10 { fail .Coverage }
+        v = v * 10 + d
+    }
+    v
+}
+
+fn flag(t: str) -> bool fails { Error } { if t == "true" { true } else if t == "false" { false } else { fail .Coverage } }
+fn maybe(t: str) -> Option<u32> fails { Error } { if t == "none" { .None } else { .Some(exact32(t)?) } }
+fn lower_hex(b: u8) -> Option<u8> { if casc.is_digit(b) { .Some(b - 48) } else if b >= 'a' && b <= 'f' { .Some(b - 87) } else { .None } }
+
+fn exact_bytes(t: str) -> Vec<u8> fails { Error } {
+    if t.len() % 2 != 0 { fail .Coverage }
+    let out: Vec<u8> = Vec.with_capacity(t.len() / 2)
+    for i in 0..t.len() / 2 {
+        let .Some(a) = lower_hex(t.byte(i * 2)) else { fail .Coverage }
+        let .Some(b) = lower_hex(t.byte(i * 2 + 1)) else { fail .Coverage }
+        out.push((a << 4) | b)
+    }
+    out
+}
+fn exact_hash(t: str) -> [u8; 32] fails { Error } {
+    if t.len() != 64 { fail .Coverage }
+    let b = exact_bytes(t)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+/// 64 hexadecimal digits, of any case.
+pub fn hash(t: str) -> [u8; 32] fails { Error } {
+    if t.len() != 64 { fail .Coverage }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        let .Some(b) = casc.nibble(t.byte(i * 2 + 1)) else { fail .Coverage }
+        if t.byte(i * 2) == 43 {
+            out[i] = b
+            continue
+        }
+        let .Some(a) = casc.nibble(t.byte(i * 2)) else { fail .Coverage }
+        out[i] = (a << 4) | b
+    }
+    out
+}
+
+fn sum(a: u64, b: u64) -> u64 fails { Error } {
+    if b > u64.MAX - a { fail .Coverage }
+    a + b
+}
+
+fn context(t: str) -> casc.package.Context fails { Error } { casc.package.Context.parse(std.bytes.of_str(t)) catch { e => fail .Package(e) } }
+fn check_context(c: casc.package.Context) fails { Error } { c.validate() catch { e => fail .Package(e) } }
+
+fn before(a: navigation.tilebuilder.Coordinate, b: navigation.tilebuilder.Coordinate) -> bool { a.row < b.row || (a.row == b.row && a.column < b.column) }
+
+/// The state of the file fits what it says about being written.
+fn TileOutput.is_sound(t: TileOutput) -> bool { t.tile.is_valid() && (if t.written { t.bytes != 0 && t.sha256 != NONE } else { t.bytes == 0 && t.sha256 == NONE }) }
+
+// One chosen map.
+
+/// The Map table as far as it could be read.
+@derive(Copy, Eq)
+pub struct MapSnapshot {
+    file_data_id: u32
+    declared_bytes: u64
+    available_bytes: u64
+    full_ckey_verified: bool
+    encoded_key_authenticated: bool
+    range_count: u64
+    section_count: u64
+    declared_direct_rows: u64
+    declared_copy_pairs: u64
+    direct_rows: u64
+    copy_pairs: u64
+    terrain_materialized_rows: u64
+    vmap_materialized_rows: u64
+    decoded_sha256: [u8; 32]
+    snapshot_sha256: [u8; 32]
+}
+
+@derive(Copy, Eq)
+pub struct LiquidSnapshot { file_data_id: u32, bytes: u64, direct_rows: u64, copy_pairs: u64, sha256: [u8; 32] }
+
+/// A finished package that served as input.
+@derive(Copy, Eq)
+pub struct PackageIdentity { context: casc.package.Context, plan_sha256: [u8; 32], files: u64, bytes: u64, inventory_sha256: [u8; 32], coverage_sha256: [u8; 32] }
+
+/// The chosen map or one that it takes tiles from.
+@derive(Copy, Eq)
+pub struct ClosureMap { id: u32, root: u32, parent: Option<u32>, cosmetic_parent: Option<u32>, wdt_file_data_id: u32, output: bool, is_parent: bool, tiles: u64 }
+
+@derive(Copy, Eq)
+pub struct TerrainMap { id: u32, loaded: bool, known_present: u64, converted: u64, missing_root_adts: u64 }
+
+/// Everything that decides the output.
+@derive(Eq)
+pub struct SourceIdentity {
+    selected_map: u32
+    build: u32
+    locale: str
+    plan_sha256: [u8; 32]
+    producer_sha256: [u8; 32]
+    current_source_sha256: [u8; 32]
+    map: MapSnapshot
+    closure: Vec<ClosureMap>
+    liquid: LiquidSnapshot
+    terrain: PackageIdentity
+    terrain_maps: Vec<TerrainMap>
+    vmap: PackageIdentity
+}
+
+fn known_locale(t: str) -> bool { t == "enUS" || t == "esES" }
+fn option(v: Option<u32>) -> str { if v is .Some(n) { "$n" } else { "none" } }
+
+fn write_package(mut o: std.bytes.Bytes, name: str, p: PackageIdentity) {
+    o.push_str("$name-context\t${p.context.json()}\n$name-plan-sha256\t${casc.hex(p.plan_sha256)}\n")
+    o.push_str("$name-package\t${p.files}\t${p.bytes}\t${casc.hex(p.inventory_sha256)}\t${casc.hex(p.coverage_sha256)}\n")
+}
+
+fn read_package(t: str, mut at: u64, name: str) -> PackageIdentity fails { Error } {
+    let c = context(filled(t, mut at, "$name-context", 1)?[0])?
+    let plan = exact_hash(filled(t, mut at, "$name-plan-sha256", 1)?[0])?
+    let w = filled(t, mut at, "$name-package", 4)?
+    PackageIdentity { context: c, plan_sha256: plan, files: exact64(w[0])?, bytes: exact64(w[1])?, inventory_sha256: exact_hash(w[2])?, coverage_sha256: exact_hash(w[3])? }
+}
+
+pub fn SourceIdentity.render(s: SourceIdentity) -> std.bytes.Bytes fails { Error } {
+    if !known_locale(s.locale) { fail .Coverage }
+    let o = std.bytes.Bytes.new()
+    o.push_str("identity\t2\nprofile\t$IDENTITY_DOMAIN\nselected-map\t${s.selected_map}\nbuild\t${s.build}\nlocale\t${s.locale}\n")
+    o.push_str("plan-sha256\t${casc.hex(s.plan_sha256)}\nproducer-sha256\t${casc.hex(s.producer_sha256)}\ncurrent-source-sha256\t${casc.hex(s.current_source_sha256)}\n")
+    let m = s.map
+    o.push_str("map-snapshot\t${m.file_data_id}\t${m.declared_bytes}\t${m.available_bytes}\t${m.full_ckey_verified}\t${m.encoded_key_authenticated}\t${m.range_count}\t${m.section_count}")
+    o.push_str("\t${m.declared_direct_rows}\t${m.declared_copy_pairs}\t${m.direct_rows}\t${m.copy_pairs}\t${m.terrain_materialized_rows}\t${m.vmap_materialized_rows}\t${casc.hex(m.decoded_sha256)}\t${casc.hex(m.snapshot_sha256)}\n")
+    for c in s.closure { o.push_str("closure\t${c.id}\t${c.root}\t${option(c.parent)}\t${option(c.cosmetic_parent)}\t${c.wdt_file_data_id}\t${c.output}\t${c.is_parent}\t${c.tiles}\n") }
+    let l = s.liquid
+    o.push_str("liquid-type\t${l.file_data_id}\t${l.bytes}\t${l.direct_rows}\t${l.copy_pairs}\t${casc.hex(l.sha256)}\n")
+    write_package(mut o, "terrain", s.terrain)
+    for t in s.terrain_maps { o.push_str("terrain-map\t${t.id}\t${t.loaded}\t${t.known_present}\t${t.converted}\t${t.missing_root_adts}\n") }
+    write_package(mut o, "vmap", s.vmap)
+    if o.len() > MAX_V23 / 2 { fail .CoverageLimit }
+    o
+}
+
+pub fn SourceIdentity.parse(b: [u8]) -> SourceIdentity fails { Error } {
+    let t = std.bytes.to_str(b) ?? fail .Identity
+    let at: u64 = 0
+    expect(t, mut at, "identity", "2")?
+    expect(t, mut at, "profile", IDENTITY_DOMAIN)?
+    let selected_map = exact32(filled(t, mut at, "selected-map", 1)?[0])?
+    let build = exact32(filled(t, mut at, "build", 1)?[0])?
+    let locale: str = filled(t, mut at, "locale", 1)?[0].clone()
+    let plan_sha256 = exact_hash(filled(t, mut at, "plan-sha256", 1)?[0])?
+    let producer_sha256 = exact_hash(filled(t, mut at, "producer-sha256", 1)?[0])?
+    let current_source_sha256 = exact_hash(filled(t, mut at, "current-source-sha256", 1)?[0])?
+    let w = filled(t, mut at, "map-snapshot", 15)?
+    let map = MapSnapshot {
+        file_data_id: exact32(w[0])?, declared_bytes: exact64(w[1])?, available_bytes: exact64(w[2])?
+        full_ckey_verified: flag(w[3])?, encoded_key_authenticated: flag(w[4])?, range_count: exact64(w[5])?, section_count: exact64(w[6])?
+        declared_direct_rows: exact64(w[7])?, declared_copy_pairs: exact64(w[8])?, direct_rows: exact64(w[9])?, copy_pairs: exact64(w[10])?
+        terrain_materialized_rows: exact64(w[11])?, vmap_materialized_rows: exact64(w[12])?, decoded_sha256: exact_hash(w[13])?, snapshot_sha256: exact_hash(w[14])?
+    }
+    let closure: Vec<ClosureMap> = []
+    while follows(t, at, "closure\t") {
+        if closure.len() == MAX_MAPS { fail .Identity }
+        let c = filled(t, mut at, "closure", 8)?
+        closure.push(ClosureMap { id: exact32(c[0])?, root: exact32(c[1])?, parent: maybe(c[2])?, cosmetic_parent: maybe(c[3])?, wdt_file_data_id: exact32(c[4])?, output: flag(c[5])?, is_parent: flag(c[6])?, tiles: exact64(c[7])? })
+    }
+    let l = filled(t, mut at, "liquid-type", 5)?
+    let liquid = LiquidSnapshot { file_data_id: exact32(l[0])?, bytes: exact64(l[1])?, direct_rows: exact64(l[2])?, copy_pairs: exact64(l[3])?, sha256: exact_hash(l[4])? }
+    let terrain = read_package(t, mut at, "terrain")?
+    let terrain_maps: Vec<TerrainMap> = []
+    while follows(t, at, "terrain-map\t") {
+        if terrain_maps.len() == MAX_MAPS { fail .Identity }
+        let c = filled(t, mut at, "terrain-map", 5)?
+        terrain_maps.push(TerrainMap { id: exact32(c[0])?, loaded: flag(c[1])?, known_present: exact64(c[2])?, converted: exact64(c[3])?, missing_root_adts: exact64(c[4])? })
+    }
+    let vmap = read_package(t, mut at, "vmap")?
+    if at < t.len() || !known_locale(locale) || build != 70450 { fail .Identity }
+    for i in 1..closure.len() { if closure[i - 1].id >= closure[i].id { fail .Identity } }
+    for i in 1..terrain_maps.len() { if terrain_maps[i - 1].id >= terrain_maps[i].id { fail .Identity } }
+    let out = SourceIdentity { selected_map, build, locale: move locale, plan_sha256, producer_sha256, current_source_sha256, map, closure: move closure, liquid, terrain, terrain_maps: move terrain_maps, vmap }
+    if out.render()?.view_of() != b { fail .Identity }
+    out
+}
+
+/// How many steps each map is away from the root, in the order of `closure`.
+pub fn closure_depths(closure: [ClosureMap]) -> Vec<u32> fails { Error } {
+    let parents: Map<u32, Option<u32>> = Map.new()
+    for c in closure { parents.insert(c.id, if c.parent.is_some() { c.parent } else { c.cosmetic_parent }) }
+    if parents.len() != closure.len() || closure.is_empty() { fail .Closure }
+    let root = closure[0].root
+    let .Some(above) = parents.lookup(root) else { fail .Closure }
+    if above.is_some() { fail .Closure }
+    let out: Vec<u32> = []
+    for c in closure {
+        let now = c.id
+        let depth: u32 = 0
+        while now != root {
+            // A longer way goes around in a circle.
+            if depth.to_u64() > closure.len() { fail .Closure }
+            let .Some(up) = parents.lookup(now) else { fail .Closure }
+            let .Some(next) = up else { fail .Closure }
+            now = next
+            depth += 1
+        }
+        out.push(depth)
+    }
+    out
+}
+
+/// The coverage of a package for one chosen map.
+@derive(Eq)
+pub struct Coverage {
+    context: casc.package.Context
+    identity: SourceIdentity
+    global_bytes: u64
+    global_sha256: [u8; 32]
+    tiles: Vec<TileOutput>
+    maps: u64
+    written_tiles: u64
+    empty_tiles: u64
+    output_bytes: u64
+    builder_work: u64
+    save_work: u64
+    metadata_calls: u64
+}
+
+pub fn Coverage.render(c: Coverage) -> std.bytes.Bytes fails { Error } {
+    c.validate()?
+    let identity = c.identity.render()?
+    let digest = casc.sha256(identity.view_of())
+    if digest != c.context.source_sha256 { fail .Identity }
+    let o = std.bytes.Bytes.new()
+    o.push_str("navigation-coverage\t1\nprofile\t$PROFILE\ncontext\t${c.context.json()}\nidentity-sha256\t${casc.hex(digest)}\nidentity-hex\t${casc.hex(identity.view_of())}\n")
+    o.push_str("global\t${c.identity.selected_map}\t${c.global_bytes}\t${casc.hex(c.global_sha256)}\n")
+    for t in c.tiles { o.push_str("tile\t${t.tile.row}\t${t.tile.column}\t${if t.written { "written" } else { "empty" }}\t${t.bytes}\t${casc.hex(t.sha256)}\n") }
+    o.push_str("finish\t${c.maps}\t${c.tiles.len()}\t${c.written_tiles}\t${c.empty_tiles}\t${c.output_bytes}\t${c.builder_work}\t${c.save_work}\nmetadata-calls\t${c.metadata_calls}\n")
+    if o.len() > MAX_V23 { fail .CoverageLimit }
+    o
+}
+
+pub fn Coverage.validate(c: Coverage) fails { Error } {
+    check_context(c.context)?
+    let s = c.identity
+    let planned: Option<u64> = .None
+    let outputs: u64 = 0
+    for m in s.closure {
+        if !m.output { continue }
+        outputs += 1
+        if m.id == s.selected_map && planned.is_none() { planned = .Some(m.tiles) }
+    }
+    let .Some(count) = planned else { fail .Coverage }
+    let written: u64 = 0
+    let bytes = c.global_bytes
+    for t in c.tiles {
+        if t.written { written += 1 }
+        bytes = sum(bytes, t.bytes)?
+    }
+    if c.context.build != 70450 || c.context.components != 32 || c.context.plan_sha256 != s.plan_sha256 || c.context.producer_sha256 != s.producer_sha256 || c.context.locale.name() != s.locale || s.build != c.context.build { fail .Coverage }
+    if s.selected_map == u32.MAX || count > 4096 || c.tiles.len() != count || c.maps != 1 || c.written_tiles != written || c.empty_tiles != count - written || bytes != c.output_bytes { fail .Coverage }
+    s.map.check()?
+    if c.global_bytes == 0 || c.global_sha256 == NONE || outputs != 1 || s.closure.len() > MAX_MAPS || s.terrain_maps.len() != s.closure.len() { fail .Coverage }
+    if s.liquid.sha256 == NONE || s.liquid.file_data_id == 0 || s.liquid.bytes == 0 || s.liquid.direct_rows > MAX_MAP_ROWS || s.liquid.copy_pairs > MAX_MAP_ROWS { fail .Coverage }
+    for i in 0..c.tiles.len() { if !c.tiles[i].is_sound() || (i > 0 && !before(c.tiles[i - 1].tile, c.tiles[i].tile)) { fail .Coverage } }
+    check_closure(s.closure)?
+    let _ = closure_depths(s.closure)?
+    for i in 0..s.closure.len() {
+        let t = s.terrain_maps[i]
+        if t.id != s.closure[i].id || !t.loaded || t.known_present > 4096 || t.converted != t.known_present || t.missing_root_adts != 0 { fail .Coverage }
+    }
+    for (p, components) in [(s.terrain, 8u8), (s.vmap, 16)] {
+        check_context(p.context)?
+        if p.files == 0 || p.bytes == 0 || p.context.build != 70450 || p.context.locale.name() != s.locale || p.context.components != components || p.context.source_sha256 != s.current_source_sha256 || p.context.plan_sha256 != p.plan_sha256 || p.inventory_sha256 == NONE || p.coverage_sha256 == NONE { fail .Coverage }
+    }
+    for (name, id) in [("Map", s.map.file_data_id), ("LiquidType", s.liquid.file_data_id)] {
+        let .Some(table) = db2.catalog.table(.Build70450, name) else { fail .Identity }
+        if table.file_data_id != id { fail .Coverage }
+    }
+    let _ = s.render()?
+}
+
+fn MapSnapshot.check(m: MapSnapshot) fails { Error } {
+    if m.file_data_id == 0 || m.declared_bytes == 0 || m.declared_bytes > MAX_MAP_BYTES || m.available_bytes > m.declared_bytes { fail .Coverage }
+    if if m.full_ckey_verified { m.available_bytes != m.declared_bytes } else { !m.encoded_key_authenticated } { fail .Coverage }
+    if m.decoded_sha256 == NONE || m.snapshot_sha256 == NONE || m.range_count == 0 || m.range_count > MAX_MAP_RANGES || m.section_count == 0 || m.section_count > 16 { fail .Coverage }
+    if m.declared_direct_rows > MAX_MAP_ROWS || m.declared_copy_pairs > MAX_MAP_ROWS || m.direct_rows > m.declared_direct_rows || m.copy_pairs > m.declared_copy_pairs { fail .Coverage }
+    let most = m.direct_rows + m.copy_pairs
+    if m.terrain_materialized_rows > most || m.vmap_materialized_rows < m.direct_rows || m.vmap_materialized_rows > most { fail .Coverage }
+}
+
+/// In order, all under one root, and each map that has children says so.
+fn check_closure(closure: [ClosureMap]) fails { Error } {
+    let marked: Map<u32, bool> = Map.new()
+    for i in 0..closure.len() {
+        let m = closure[i]
+        if (i > 0 && closure[i - 1].id >= m.id) || m.root != closure[0].root || m.tiles > 4096 { fail .Coverage }
+        marked.insert(m.id, m.is_parent)
+    }
+    for m in closure {
+        let up = if m.parent.is_some() { m.parent } else { m.cosmetic_parent }
+        if up is .Some(id) { if !(marked.lookup(id) ?? false) { fail .Coverage } } else if m.id != m.root { fail .Coverage }
+    }
+}
+
+pub fn Coverage.parse(b: [u8]) -> Coverage fails { Error } {
+    if b.len() > MAX_V23 || !is_ascii(b) { fail .Coverage }
+    let t = std.bytes.to_str(b) ?? fail .Coverage
+    let at: u64 = 0
+    expect(t, mut at, "navigation-coverage", "1")?
+    expect(t, mut at, "profile", PROFILE)?
+    let c = context(filled(t, mut at, "context", 1)?[0])?
+    let digest = exact_hash(filled(t, mut at, "identity-sha256", 1)?[0])?
+    let raw = exact_bytes(filled(t, mut at, "identity-hex", 1)?[0])?
+    if casc.sha256(raw) != digest { fail .Identity }
+    let identity = SourceIdentity.parse(raw)?
+    let g = filled(t, mut at, "global", 3)?
+    let map = exact32(g[0])?
+    let global_bytes = exact64(g[1])?
+    let global_sha256 = exact_hash(g[2])?
+    if map != identity.selected_map { fail .Coverage }
+    let tiles: Vec<TileOutput> = []
+    let ends: Vec<u64> = []
+    let calls: Option<u64> = .None
+    while at < t.len() {
+        if follows(t, at, "tile\t") {
+            if !ends.is_empty() || tiles.len() == 4096 { fail .Coverage }
+            let w = words(t, mut at, "tile", 5)?
+            let tile = navigation.tilebuilder.Coordinate { row: exact(w[0], 255)?.to_u8(), column: exact(w[1], 255)?.to_u8() }
+            let written = if w[2] == "written" { true } else if w[2] == "empty" { false } else { fail .Coverage }
+            tiles.push(TileOutput { tile, written, bytes: exact64(w[3])?, sha256: exact_hash(w[4])? })
+        } else if follows(t, at, "finish\t") {
+            if !ends.is_empty() { fail .Coverage }
+            for w in words(t, mut at, "finish", 7)? { ends.push(exact64(w)?) }
+        } else if follows(t, at, "metadata-calls\t") {
+            if calls.is_some() { fail .Coverage }
+            calls = .Some(exact64(filled(t, mut at, "metadata-calls", 1)?[0])?)
+        } else { fail .Coverage }
+    }
+    if ends.is_empty() { fail .Coverage }
+    let .Some(metadata_calls) = calls else { fail .Coverage }
+    let out = Coverage { context: c, identity: move identity, global_bytes, global_sha256, tiles: move tiles, maps: ends[0], written_tiles: ends[2], empty_tiles: ends[3], output_bytes: ends[4], builder_work: ends[5], save_work: ends[6], metadata_calls }
+    out.validate()?
+    if out.render()?.view_of() != b { fail .Coverage }
+    out
+}
+
+fn is_ascii(b: [u8]) -> bool {
+    for x in b { if x > 127 { return false } }
+    true
+}
+
+// All available maps.
+
+/// Why a map has tiles or none.
+@derive(Copy, Eq)
+pub enum State { Planned, Empty, RootAbsent, WdtEncrypted }
+pub fn State.name(s: State) -> str { match s { .Planned => "planned", .Empty => "empty", .RootAbsent => "root-absent", .WdtEncrypted => "wdt-encrypted" } }
+
+@derive(Eq)
+pub struct MapCoverage {
+    id: u32
+    root: u32
+    state: State
+    /// The tiles that the plan asked for.
+    planned: Vec<navigation.tilebuilder.Coordinate> = []
+    /// The shared file; its coordinate means nothing.
+    global: Option<TileOutput> = .None
+    tiles: Vec<TileOutput> = []
+    partial_triangulations: u64 = 0
+    center_fallbacks: u64 = 0
+    unset_height_samples: u64 = 0
+}
+
+/// The versions of this file. 63 is 57 for later builds.
+@derive(Copy, Eq)
+pub enum Revision { V56, V57, V63 }
+
+pub fn Revision.version(r: Revision) -> u32 { match r { .V56 => 56, .V57 => 57, .V63 => 63 } }
+pub fn Revision.path(r: Revision) -> str { match r { .V56 => PATH_V56, .V57 => PATH_V57, .V63 => PATH_V63 } }
+/// What the package that served as input must hold.
+pub fn Revision.source_components(r: Revision) -> u8 { if r is .V63 { 31 } else { 25 } }
+fn Revision.domain(r: Revision) -> str { match r { .V56 => "rustycore-navigation-v56-sealed-v51", .V57 => "rustycore-navigation-v57-sealed-v51", .V63 => "rustycore-navigation-v63-sealed-v62" } }
+
+pub fn Revision.for_build(build: u32) -> Revision fails { Error } {
+    if build == 70450 { .V57 } else if casc.admission.is_schema_bound_build(build) { .V63 } else { fail .Coverage }
+}
+
+/// What a navigation package gives as its source: the package it was made from.
+pub fn Revision.identity(r: Revision, source: casc.package.Summary) -> [u8; 32] { casc.sha256(std.bytes.of_str("${r.domain()}\n${source.json()}\n")) }
+
+/// The coverage of a package for all available maps.
+@derive(Eq)
+pub struct Available { revision: Revision, context: casc.package.Context, source: casc.package.Summary, maps: Vec<MapCoverage>, builder: u64, save: u64 }
+
+pub fn Available.render(c: Available) -> std.bytes.Bytes fails { Error } {
+    c.validate()?
+    let o = std.bytes.Bytes.new()
+    o.push_str("navigation-coverage\t${c.revision.version()}\ncontext\t${c.context.json()}\nsource-context\t${c.source.context.json()}\nsource\t${c.source.files}\t${c.source.bytes}\t${casc.hex(c.source.inventory_sha256)}\n")
+    for m in c.maps {
+        o.push_str("map\t${m.id}\t${m.root}\t${m.state.name()}\t${m.planned.len()}\n")
+        if m.global is .Some(g) { o.push_str("global\t${g.bytes}\t${casc.hex(g.sha256)}\n") }
+        for t in m.tiles { o.push_str("tile\t${t.tile.row}\t${t.tile.column}\t${t.written}\t${t.bytes}\t${casc.hex(t.sha256)}\n") }
+        o.push_str("partials\t${m.partial_triangulations}\ncenter-fallbacks\t${m.center_fallbacks}\nunset-heights\t${m.unset_height_samples}\n")
+    }
+    o.push_str("work\t${c.builder}\t${c.save}\n")
+    if o.len() > MAX_V56 { fail .CoverageLimit }
+    o
+}
+
+pub fn Available.validate(c: Available) fails { Error } {
+    check_context(c.context)?
+    check_context(c.source.context)?
+    let tiles: u64 = 0
+    let bytes: u64 = 0
+    for m in c.maps {
+        tiles += m.planned.len()
+        if m.global is .Some(g) { bytes = sum(bytes, g.bytes) catch { _ => fail .CoverageLimit } }
+        for t in m.tiles { bytes = sum(bytes, t.bytes) catch { _ => fail .CoverageLimit } }
+    }
+    if bytes > MAX_OUTPUT_BYTES || c.maps.len() * 256 + tiles * 128 + 4096 > MAX_V56 { fail .CoverageLimit }
+    let old = c.revision is .V56
+    let limits = navigation.run.Chosen.later(if old { .V56 } else { .V57 }, c.maps.len(), tiles) catch { e => fail .Run(e) }
+    if old && c.context.build != 70450 { fail .Coverage }
+    if !old && Revision.for_build(c.context.build)? != c.revision { fail .Coverage }
+    if c.context.components != 32 || c.source.context.build != c.context.build || c.source.context.components != c.revision.source_components() || c.source.context.locale != c.context.locale || c.context.source_sha256 != c.revision.identity(c.source) { fail .Coverage }
+    if c.source.files == 0 || c.source.files > 262_144 || c.builder > limits.builder_work || c.save > limits.save_work { fail .Coverage }
+    for i in 0..c.maps.len() { if !c.maps[i].is_sound(c.revision) || (i > 0 && c.maps[i - 1].id >= c.maps[i].id) { fail .Coverage } }
+}
+
+fn MapCoverage.is_sound(m: MapCoverage, r: Revision) -> bool {
+    if m.id > 9999 || m.root > 9999 || m.planned.len() > 4096 || m.planned.len() != m.tiles.len() || (m.state is .WdtEncrypted && !(r is .V63)) { return false }
+    if m.state is .Planned {
+        let .Some(g) = m.global else { return false }
+        if m.planned.is_empty() || g.bytes == 0 || g.sha256 == NONE { return false }
+    } else if !m.planned.is_empty() || m.global.is_some() || m.partial_triangulations != 0 || m.center_fallbacks != 0 || m.unset_height_samples != 0 { return false }
+    for i in 0..m.tiles.len() { if m.planned[i] != m.tiles[i].tile || !m.tiles[i].is_sound() || (i > 0 && !before(m.planned[i - 1], m.planned[i])) { return false } }
+    true
+}
+
+/// Reads version 56, or 57 and 63.
+pub fn Available.parse(b: [u8], old: bool) -> Available fails { Error } {
+    if b.len() > MAX_V56 || !is_ascii(b) { fail .CoverageLimit }
+    let t = std.bytes.to_str(b) ?? fail .Coverage
+    let at: u64 = 0
+    let .Some(first) = line(t, mut at) else { fail .Coverage }
+    if old && first != "navigation-coverage\t56" { fail .Coverage }
+    let c = context(words(t, mut at, "context", 1)?[0])?
+    let revision = if old { Revision.V56 } else { Revision.for_build(c.build)? }
+    if first != "navigation-coverage\t${revision.version()}" { fail .Coverage }
+    let from = context(words(t, mut at, "source-context", 1)?[0])?
+    let w = words(t, mut at, "source", 3)?
+    let source = casc.package.Summary { context: from, files: loose(w[0], u64.MAX)?, bytes: loose(w[1], u64.MAX)?, inventory_sha256: hash(w[2])? }
+    let maps: Vec<MapCoverage> = []
+    let total: u64 = 0
+    while follows(t, at, "map\t") {
+        if maps.len() >= MAX_MAPS { fail .CoverageLimit }
+        maps.push(read_map(t, mut at, old, mut total)?)
+    }
+    let e = words(t, mut at, "work", 2)?
+    let out = Available { revision, context: c, source, maps: move maps, builder: loose(e[0], u64.MAX)?, save: loose(e[1], u64.MAX)? }
+    if at < t.len() || out.render()?.view_of() != b { fail .Coverage }
+    out
+}
+
+fn read_map(t: str, mut at: u64, old: bool, mut total: u64) -> MapCoverage fails { Error } {
+    let w = words(t, mut at, "map", 4)?
+    let id = loose(w[0], u32.MAX.to_u64())?.to_u32()
+    let root = loose(w[1], u32.MAX.to_u64())?.to_u32()
+    let state: State = if w[2] == "planned" { .Planned } else if w[2] == "empty" { .Empty } else if w[2] == "root-absent" { .RootAbsent } else if w[2] == "wdt-encrypted" && !old { .WdtEncrypted } else { fail .Coverage }
+    let count = loose(w[3], u64.MAX)?
+    if count > 4096 || total + count > MAX_TILES { fail .CoverageLimit }
+    total += count
+    let m = MapCoverage { id, root, state }
+    if state is .Planned {
+        let g = words(t, mut at, "global", 2)?
+        m.global = .Some(TileOutput { tile: navigation.tilebuilder.Coordinate { row: 0, column: 0 }, written: true, bytes: loose(g[0], u64.MAX)?, sha256: hash(g[1])? })
+    }
+    for _ in 0..count {
+        let f = words(t, mut at, "tile", 5)?
+        let tile = navigation.tilebuilder.Coordinate { row: loose(f[0], 255)?.to_u8(), column: loose(f[1], 255)?.to_u8() }
+        m.planned.push(tile)
+        m.tiles.push(TileOutput { tile, written: flag(f[2])?, bytes: loose(f[3], u64.MAX)?, sha256: hash(f[4])? })
+    }
+    m.partial_triangulations = loose(words(t, mut at, "partials", 1)?[0], u64.MAX)?
+    m.center_fallbacks = loose(words(t, mut at, "center-fallbacks", 1)?[0], u64.MAX)?
+    m.unset_height_samples = loose(words(t, mut at, "unset-heights", 1)?[0], u64.MAX)?
+    m
+}

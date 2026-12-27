@@ -387,7 +387,8 @@ pub fn main() needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoE
         let end = at + 4 + std.bytes.load_u32_le(d, at).to_u64() * 4
         let w = Words { v: d[at + 4..end] }
         let o = Out { b: std.bytes.Bytes.new() }
-        match provide { vmap.Libm } { try run(mut o, mut w) } {
+        let result = if args.len() > 3 { try sealed(mut o, mut w, args[2]) } else if args.len() > 2 { provide { vmap.Libm } { try package(mut o, mut w, args[2]) } } else { provide { vmap.Libm } { try run(mut o, mut w) } }
+        match result {
             .Ok(_) => {}
             .Err(e) => o.s(e.code)
         }

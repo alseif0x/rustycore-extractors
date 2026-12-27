@@ -64,7 +64,7 @@ fn offset(max: f32, min: f32, cell: f32) -> u16 fails { Error } {
 }
 
 /// Joins the parts of a tile and finds the neighbors across their borders.
-/// `room` is the space that Rust reserved for the list of parts.
+/// `room` is how many parts the Rust list had space for.
 pub fn merge_tiles(parts: [TileMesh], room: u64, l: MergeLimits) -> TileMesh fails { Error } {
     let most = MergeLimits {}
     if l.subtiles > most.subtiles || l.heap_bytes > most.heap_bytes || l.work > most.work { fail .Limit }

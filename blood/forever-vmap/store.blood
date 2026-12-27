@@ -110,13 +110,22 @@ pub fn Error.code(e: Error) -> str {
 // ---------------------------------------------------------------- source
 
 @derive(Copy)
-pub enum Artifact { Tree(u32), Tile(u32, u16, u8), Index(u32, u16, u8), Model([u8]) }
+pub enum Artifact {
+    Tree(u32)
+    Tile(u32, u16, u8)
+    Index(u32, u16, u8)
+    Model([u8])
+    /// Any other file directly in the folder, by its exact name.
+    Plain([u8])
+}
 
 @derive(Copy, Eq)
 pub enum Presence { Missing, Present }
 
 /// Where a source puts the bytes. Each growth is admitted before it happens.
-pub struct ReadBuffer { bytes: Vec<u8>, room: u64, limit: u64, memory: Memory }
+pub struct ReadBuffer { pub bytes: Vec<u8>, room: u64, limit: u64, memory: Memory }
+
+pub fn ReadBuffer.new(limit: u64, memory: Memory) -> ReadBuffer { ReadBuffer { bytes: [], room: 0, limit, memory } }
 
 pub fn ReadBuffer.append(mut r: ReadBuffer, b: [u8]) fails { SourceError } {
     let wanted = r.bytes.len() + b.len()

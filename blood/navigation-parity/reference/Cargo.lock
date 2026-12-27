@@ -62,5 +62,9 @@ dependencies = [
 name = "navigation-parity"
 version = "0.0.0"
 dependencies = [
+ "forever-casc",
+ "forever-db2",
  "forever-navigation",
+ "forever-terrain",
+ "forever-vmap",
 ]

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Modified 2026-10-19: grow bounded inventory vectors geometrically only when full.
+// Authored 2026-10-11: complete local canonical navigation package discovery.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (inventory/fs.rs, inventory/fs/available.rs).
+/// The `maps` and `vmaps` folders of a package as the input for its navigation.
+/// A first scan remembers every name there, and each later read proves that
+/// nothing changed since.
+namespace navigation.folders
+
+const MAX_TILE_LISTS: u64 = 4096
+/// Looks at files: in one operation, or in all of them for a chosen map.
+const MAX_LOOKS: u64 = 8_000_000
+const MAX_ENTRIES: u64 = 1_000_000
+const MAX_ROOT_BYTES: u64 = 4096
+const TILE_LIST_BYTES: u64 = 4108
+
+@derive(Copy, Eq)
+pub enum Error {
+    Limit
+    Allocation
+    Path
+    Filename
+    Kind
+    Io
+    InputChanged
+    Failed
+    Inventory(navigation.inventory.Error)
+    TerrainSource(vmap.store.SourceError)
+    CollisionSource(vmap.store.SourceError)
+    Store(vmap.store.Error)
+    Pipeline(navigation.pipeline.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "navigation_discovery_limit"
+        .Allocation => "navigation_discovery_allocation"
+        .Path => "navigation_discovery_root_path"
+        .Filename => "navigation_discovery_filename"
+        .Kind => "navigation_discovery_file_kind"
+        .Io => "navigation_discovery_io"
+        .InputChanged => "navigation_discovery_input_changed"
+        .Failed => "navigation_discovery_failed"
+        .Inventory(x) => x.code()
+        .TerrainSource(x) => navigation.terrain.source_code(x)
+        .CollisionSource(_) => "store_source"
+        .Store(x) => x.code()
+        .Pipeline(x) => x.code()
+    }
+}
+
+/// After one of these the package can no longer be trusted.
+fn Error.is_change(e: Error) -> bool {
+    match e {
+        .InputChanged | .TerrainSource(.InputChanged) | .CollisionSource(.InputChanged) => true
+        .Store(.Source(.InputChanged)) | .Store(.Poisoned) => true
+        .Pipeline(.Terrain(.Source(.InputChanged))) => true
+        .Pipeline(.Store(.Source(.InputChanged))) | .Pipeline(.Store(.Poisoned)) => true
+        .Pipeline(.Models(.Store(.Source(.InputChanged)))) | .Pipeline(.Models(.Store(.Poisoned))) => true
+        _ => false
+    }
+}
+
+fn watched(e: platform.watch.Error) -> Error { if e == platform.watch.Error.Limit { .Limit } else { .InputChanged } }
+
+@derive(Copy)
+pub struct TileList { map_id: u32, sha256: [u8; 32] }
+
+@derive(Copy, Eq)
+pub struct Statistics { entries: u64 = 0, tile_lists: u64 = 0, tile_list_bytes: u64 = 0, descriptors: u64 = 0, metadata_calls: u64 = 0 }
+
+/// Which maps count. All of a plan's, or one map with its ancestors.
+pub enum Choice {
+    Whole(navigation.inventory.Plan, navigation.inventory.Options)
+    One(navigation.inventory.Closure, u32)
+}
+
+fn Choice.admits(c: Choice, id: u32) -> bool fails { Error } {
+    match c {
+        .Whole(p, o) => p.admits(id, o) catch { e => fail .Inventory(e) }
+        .One(k, _) => k.contains(id)
+    }
+}
+
+pub linear struct Package {
+    plan: navigation.inventory.Plan
+    lists: Vec<TileList>
+    stats: Statistics
+    /// For a chosen map every failure is final; otherwise only a change is.
+    failure: Option<Error>
+    one: bool
+    paths: [str; 2]
+    maps: std.os.DirFd
+    vmaps: std.os.DirFd
+    watch: Option<platform.watch.Watch>
+}
+
+struct List { id: u32, bytes: Vec<u8> }
+
+struct Scan { watch: platform.watch.Watch, stats: Statistics, files: Vec<List>, folders: Vec<u32>, tiles: Vec<(u32, navigation.tilebuilder.Coordinate)>, lists: Vec<TileList> }
+
+/// The path without final slashes, checked with everything above it.
+fn check_root(mut w: platform.watch.Watch, given: str) -> str needs { std.os.Libc } fails { Error } {
+    if given.is_empty() || given.len() > MAX_ROOT_BYTES { fail .Path }
+    for part in given.split("/") { if part == "." || part == ".." { fail .Path } }
+    let size = given.len()
+    while size > 1 && given.byte(size - 1) == 47 { size -= 1 }
+    let path: str = given[0..size].clone()
+    // From the folder itself up to the root.
+    let end = size
+    while end > 0 {
+        w.step() catch { e => fail watched(e) }
+        let i = platform.files.look_path(path[0..end].clone()) catch { _ => fail .Io }
+        if !i.is_dir() { fail .Path }
+        if end == 1 && path.byte(0) == 47 { break }
+        while end > 0 && path.byte(end - 1) != 47 { end -= 1 }
+        while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+        if end == 1 && path.byte(0) != 47 { end = 1 }
+    }
+    path
+}
+
+fn open_root(mut w: platform.watch.Watch, path: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    w.step() catch { e => fail watched(e) }
+    let before = platform.files.look_path(path) catch { _ => fail .Io }
+    let dir = std.os.DirFd.open_dir_nofollow(path) catch { _ => fail .Kind }
+    let result = try same_root(mut w, dir, path, before)
+    if result is .Err(e) {
+        dir.close_quiet()
+        fail e
+    }
+    w.folders.push(platform.watch.Folder { path: path.clone(), identity: before })
+    dir
+}
+
+fn same_root(mut w: platform.watch.Watch, dir: std.os.DirFd, path: str, before: platform.files.Identity) needs { std.os.Libc } fails { Error } {
+    w.step() catch { e => fail watched(e) }
+    let held = platform.files.held_dir(dir) catch { _ => fail .InputChanged }
+    w.step() catch { e => fail watched(e) }
+    let after = platform.files.look_path(path) catch { _ => fail .InputChanged }
+    if held != before || after != before { fail .InputChanged }
+}
+
+fn names(dir: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { Error } {
+    let listed = std.os.list_dir_lossless("/proc/self/fd/${dir.borrow().raw_fd()}") catch { _ => fail .Io }
+    // Nothing in a package has such a name.
+    if !listed.invalid.is_empty() { fail .Filename }
+    let out: Vec<str> = []
+    for e in listed.entries { out.push(e.name.clone()) }
+    out
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    !s.is_empty()
+}
+
+fn number(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..s.len() { v = v * 10 + (s.byte(i) - 48).to_u32() }
+    v
+}
+
+fn map_id(s: str) -> u32 fails { Error } {
+    if s.len() != 4 || !all_digits(s) { fail .Filename }
+    number(s)
+}
+
+/// `0000_00_00.vmtile`
+fn tile(s: str, map: u32) -> navigation.tilebuilder.Coordinate fails { Error } {
+    if s.len() != 17 || s.byte(4) != 95 || s.byte(7) != 95 || s[10..17] != ".vmtile" || map_id(s[0..4])? != map || !all_digits(s[5..7]) || !all_digits(s[8..10]) { fail .Filename }
+    let t = navigation.tilebuilder.Coordinate { row: number(s[5..7]).to_u8(), column: number(s[8..10]).to_u8() }
+    if !t.is_valid() { fail .Filename }
+    t
+}
+
+/// What a name shows now, remembered for later.
+fn Scan.meet(mut s: Scan, dir: std.os.DirFd, leaf: str, root: u64, full: str) -> platform.files.Identity needs { std.os.Libc } fails { Error } {
+    s.watch.step() catch { e => fail watched(e) }
+    let found = platform.files.look(dir, leaf) catch { _ => fail .InputChanged }
+    let .Some(i) = found else { fail .InputChanged }
+    s.watch.remember(root, full, i, MAX_ENTRIES) catch { e => fail watched(e) }
+    s.stats.entries += 1
+    i
+}
+
+fn Scan.describe(mut s: Scan) fails { Error } {
+    if s.stats.descriptors >= MAX_ENTRIES { fail .Limit }
+    s.stats.descriptors += 1
+}
+
+fn Scan.maps(mut s: Scan, dir: std.os.DirFd, c: Choice, build: u32) needs { std.os.Libc } fails { Error } {
+    for name in names(dir)? {
+        let i = s.meet(dir, name, 0, name)?
+        if !name.ends_with(".tilelist") { continue }
+        let id = map_id(name[0..name.len() - 9])?
+        if !c.admits(id)? { continue }
+        if s.files.len() >= MAX_TILE_LISTS { fail .Limit }
+        let bytes = s.read_list(dir, name, i)?
+        navigation.inventory.check_tile_list(bytes, build) catch { e => fail .Inventory(e) }
+        s.lists.push(TileList { map_id: id, sha256: casc.sha256(bytes) })
+        s.files.push(List { id, bytes: move bytes })
+        s.describe()?
+        s.stats.tile_lists += 1
+    }
+}
+
+fn Scan.read_list(mut s: Scan, dir: std.os.DirFd, name: str, named: platform.files.Identity) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    if !named.is_file() { fail .Kind }
+    if named.size() > TILE_LIST_BYTES { fail .Inventory(.TileList) }
+    let f = platform.files.open(dir, name) catch { _ => fail .Io }
+    defer std.os.close(move f) catch { _ => {} }
+    s.watch.step() catch { e => fail watched(e) }
+    let before = platform.files.held(f) catch { _ => fail .InputChanged }
+    if before != named { fail .InputChanged }
+    // One byte more shows that the file grew.
+    let buffer = Vec.filled<u8>(named.size() + 1, 0)
+    let n = casc.store.fill(f, 0, mut buffer) catch { _ => fail .InputChanged }
+    if n != named.size() { fail .InputChanged }
+    buffer.truncate(n)
+    s.watch.step() catch { e => fail watched(e) }
+    let held = platform.files.held(f) catch { _ => fail .InputChanged }
+    s.watch.step() catch { e => fail watched(e) }
+    let after = platform.files.look(dir, name) catch { _ => fail .InputChanged }
+    if held != named || after != .Some(named) { fail .InputChanged }
+    s.stats.tile_list_bytes += n
+    buffer
+}
+
+fn Scan.vmaps(mut s: Scan, dir: std.os.DirFd, c: Choice) needs { std.os.Libc } fails { Error } {
+    for name in names(dir)? {
+        let i = s.meet(dir, name, 1, name)?
+        if !all_digits(name) { continue }
+        let id = map_id(name)?
+        if !c.admits(id)? { continue }
+        if !i.is_dir() { fail .Kind }
+        let inner = dir.open_dir_at_nofollow(name) catch { _ => fail .Kind }
+        defer inner.close_quiet()
+        s.watch.step() catch { e => fail watched(e) }
+        let held = platform.files.held_dir(inner) catch { _ => fail .InputChanged }
+        if held != i { fail .InputChanged }
+        s.describe()?
+        s.folders.push(id)
+        for leaf in names(inner)? {
+            let file = s.meet(inner, leaf, 1, "$name/$leaf")?
+            if !leaf.ends_with(".vmtile") { continue }
+            if !file.is_file() { fail .Kind }
+            s.tiles.push((id, tile(leaf, id)?))
+            s.describe()?
+        }
+        s.watch.step() catch { e => fail watched(e) }
+        let after = platform.files.held_dir(inner) catch { _ => fail .InputChanged }
+        if after != i { fail .InputChanged }
+    }
+}
+
+fn Scan.plan(s: Scan, rows: [db2.sources.DirectRecord<db2.sources.NavigationMapFields>], choice: Choice, build: u32) -> navigation.inventory.Plan fails { Error } {
+    let inputs: Vec<navigation.inventory.Input> = []
+    for i in 0..s.files.len() { inputs.push(.Terrain(s.files[i].id, s.files[i].bytes.view_of())) }
+    for id in s.folders { inputs.push(.CollisionMap(id)) }
+    for t in s.tiles { inputs.push(.CollisionTile(t.0, t.1)) }
+    match choice {
+        .Whole(_, o) => navigation.inventory.Plan.new(rows, inputs, build, o, navigation.inventory.Limits {}) catch { e => fail .Inventory(e) }
+        .One(c, id) => c.plan(inputs, id, build, navigation.inventory.Limits {}) catch { e => fail .Inventory(e) }
+    }
+}
+
+pub fn Package.open(maps: str, vmaps: str, rows: [db2.sources.DirectRecord<db2.sources.NavigationMapFields>], move choice: Choice, build: u32) -> Package needs { std.os.Libc } fails { Error } {
+    let w = platform.watch.Watch.new(MAX_LOOKS)
+    let maps_path = check_root(mut w, maps)?
+    let maps_dir = open_root(mut w, maps_path)?
+    errdefer maps_dir.close_quiet()
+    let vmaps_path = check_root(mut w, vmaps)?
+    let vmaps_dir = open_root(mut w, vmaps_path)?
+    errdefer vmaps_dir.close_quiet()
+    let s = Scan { watch: move w, stats: Statistics {}, files: [], folders: [], tiles: [], lists: [] }
+    s.maps(maps_dir, choice, build)?
+    s.vmaps(vmaps_dir, choice)?
+    s.watch.sort()
+    let one = choice is .One(_, _)
+    look_around(mut s.watch, maps_dir, vmaps_dir, one)?
+    s.files.sort_by_key { f => f.id }
+    s.lists.sort_by_key { l => l.map_id }
+    let plan = s.plan(rows, choice, build)?
+    look_around(mut s.watch, maps_dir, vmaps_dir, one)?
+    s.stats.metadata_calls = s.watch.calls
+    Package { plan: move plan, lists: s.lists.clone(), stats: s.stats, failure: .None, one, paths: [move maps_path, move vmaps_path], maps: move maps_dir, vmaps: move vmaps_dir, watch: .Some(move s.watch) }
+}
+
+/// A new operation. For a chosen map all operations share the number of looks.
+fn begin(mut w: platform.watch.Watch, one: bool) {
+    w.used = 0
+    if one { w.most = MAX_LOOKS - w.calls }
+}
+
+fn look_around(mut w: platform.watch.Watch, maps: std.os.DirFd, vmaps: std.os.DirFd, one: bool) needs { std.os.Libc } fails { Error } {
+    begin(mut w, one)
+    w.check_all(maps, vmaps) catch { e => fail watched(e) }
+}
+
+pub fn Package.close(move p: Package) needs { std.os.Libc } {
+    let Package { maps, vmaps, .. } = move p
+    maps.close_quiet()
+    vmaps.close_quiet()
+}
+
+/// Remembers the first failure that is final.
+fn Package.noted(mut p: Package, e: Error, any: bool) -> Error {
+    if p.failure.is_none() && (any || e.is_change()) { p.failure = .Some(if p.one { e } else { Error.InputChanged }) }
+    e
+}
+
+/// From now on every call gives `e` or the failure before it.
+pub fn Package.give_up(mut p: Package, e: Error) { let _ = p.noted(e, true) }
+
+pub fn Package.verify_unchanged(mut p: Package) needs { std.os.Libc } fails { Error } {
+    if p.failure is .Some(e) { fail e }
+    let .Some(w) = p.watch.take() else { fail .Failed }
+    let result = try look_around(mut w, p.maps, p.vmaps, p.one)
+    p.stats.metadata_calls = w.calls
+    p.watch = .Some(move w)
+    if result is .Err(e) { fail p.noted(e, p.one) }
+}
+
+/// One tile, read by new sources that know this package's scan.
+pub fn Package.tile(mut p: Package, types: navigation.models.LiquidTypes, connections: [navigation.offmesh.Source], request: navigation.pipeline.Request, l: navigation.pipeline.Limits) -> navigation.pipeline.Outcome needs { std.os.Libc, vmap.Libm } fails { Error } {
+    if p.failure is .Some(e) { fail e }
+    let .Some(w) = p.watch.take() else { fail .Failed }
+    begin(mut w, p.one)
+    let result: Result<navigation.pipeline.Outcome, Error> = try p.watched_tile(mut w, types, connections, request, l)
+    if p.one { begin(mut w, true) }
+    // The folders must still be the same, unless a change is already known.
+    let after: Result<(), platform.watch.Error> = if result is .Err(e) && e.is_change() { .Ok(()) } else { try w.check_folders(p.maps, p.vmaps) }
+    p.stats.metadata_calls = w.calls
+    p.watch = .Some(move w)
+    match move result {
+        .Err(e) => fail p.noted(e, false)
+        .Ok(outcome) => {
+            if after is .Err(e) { fail p.noted(watched(e), false) }
+            outcome
+        }
+    }
+}
+
+fn Package.watched_tile(mut p: Package, mut w: platform.watch.Watch, types: navigation.models.LiquidTypes, connections: [navigation.offmesh.Source], request: navigation.pipeline.Request, l: navigation.pipeline.Limits) -> navigation.pipeline.Outcome needs { std.os.Libc, vmap.Libm } fails { Error } {
+    w.check_folders(p.maps, p.vmaps) catch { e => fail watched(e) }
+    let terrain = vmap.store.RootedSource.open(p.paths[0], vmap.store.FsLimits {}) catch { e => fail .TerrainSource(e) }
+    defer terrain.close()
+    let collision = vmap.store.RootedSource.open(p.paths[1], vmap.store.FsLimits {}) catch { e => fail .CollisionSource(e) }
+    defer collision.close()
+    collision.folder = 1
+    let store = vmap.store.StaticStore.new(p.plan.parent_rows(), vmap.store.Options { load_path_only_models: true }, vmap.store.Limits {}) catch { e => fail .Store(e) }
+    // The scan travels with the files while the tile is built.
+    let empty = platform.watch.Watch.new(0)
+    terrain.watch = .Some(std.mem.replace(mut w, move empty))
+    let result = try navigation.pipeline.run(p.plan, mut terrain, mut collision, mut store, types, connections, request, l)
+    if collision.watch.take() is .Some(back) { w = move back } else if terrain.watch.take() is .Some(back) { w = move back }
+    match move result { .Ok(o) => o, .Err(e) => fail .Pipeline(e) }
+}
