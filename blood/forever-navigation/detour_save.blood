@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (recast tiles/detour/save).
+/// Fills in the links between polygons as Detour does when it loads a tile
+/// and saves it again.
+namespace navigation.detour
+
+const NULL: u32 = 0xFFFF_FFFF
+/// Every link names a polygon of the same, first tile.
+const BASE_HIGH: u32 = 0x0010_0000
+
+@derive(Copy, Eq)
+pub enum SaveError { Limit, Topology, Numeric, Params, Diagnostics }
+
+pub fn SaveError.code(e: SaveError) -> str {
+    match e {
+        .Limit => "detour_save_policy_limit"
+        .Topology => "detour_save_invalid_topology"
+        .Numeric => "detour_save_unrepresentable_numeric"
+        .Params => "detour_save_invalid_params"
+        .Diagnostics => "detour_save_builder_diagnostics"
+    }
+}
+
+pub const MAX_SAVE_WORK: u64 = 128_000_000
+
+@derive(Copy)
+pub struct SaveStatistics { links: u64 = 0, snapped_endpoints: u64 = 0, work: u64 = 0 }
+
+pub struct SavedData { bytes: Vec<u8>, statistics: SaveStatistics }
+
+/// The numbers of things and where each kind starts.
+@derive(Copy)
+struct Places { np: u64, nv: u64, nl: u64, ne: u64, nt: u64, nb: u64, no: u64, base: u64, polys: u64, links: u64, details: u64, extra: u64, tris: u64, bv: u64, off: u64 }
+
+struct State { bytes: Vec<u8>, l: Places, stats: SaveStatistics, limit: u64 }
+
+pub fn Data.prepare_for_save(move d: Data, params: navigation.mmap.Params, work: u64) -> SavedData fails { SaveError } {
+    params.check() catch { _ => fail .Params }
+    if work > MAX_SAVE_WORK { fail .Limit }
+    if d.statistics.detail_base_wraps != 0 || d.statistics.neighbor_marker_collisions != 0 { fail .Diagnostics }
+    let l = places(d.bytes)?
+    let Data { bytes, .. } = move d
+    let s = State { bytes: move bytes, l, stats: SaveStatistics {}, limit: work }
+    s.validate()?
+    s.initialize()?
+    s.offmesh(false)?
+    s.offmesh(true)?
+    let State { bytes: done, stats, .. } = move s
+    SavedData { bytes: move done, statistics: stats }
+}
+
+@inline
+fn word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+@inline
+fn half(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+@inline
+fn float(b: [u8], at: u64) -> f32 { f32.from_bits(word(b, at)) }
+@inline
+fn point(b: [u8], at: u64) -> [f32; 3] { [float(b, at), float(b, at + 4), float(b, at + 8)] }
+
+fn sound(v: f32) -> f32 fails { SaveError } {
+    if !v.is_finite() { fail .Numeric }
+    v
+}
+
+fn sound_point(p: [f32; 3]) -> [f32; 3] fails { SaveError } {
+    if !all_finite(p) { fail .Numeric }
+    p
+}
+
+fn places(b: [u8]) -> Places fails { SaveError } {
+    if b.len() < 100 || b.len() > 67_108_864 || word(b, 0) != MAGIC || word(b, 4) != VERSION { fail .Topology }
+    let n: [u64; 9] = [0; 9]
+    for i in 0..9u64 { n[i] = word(b, 24 + i * 4).to_u64() }
+    let np = n[0]
+    let nv = n[1]
+    let nl = n[2]
+    let nd = n[3]
+    if np == 0 || np > 65536 || nv == 0 || nv > 65536 || nl == 0 || nd != n[8] || n[8] + n[7] != np { fail .Topology }
+    // Numbers of 32 bits: the sums below cannot overflow.
+    let polys = 100 + nv * 12
+    let links = polys + np * 32
+    let details = links + nl * 16
+    let extra = details + nd * 12
+    let tris = extra + n[4] * 12
+    let bv = tris + n[5] * 4
+    let off = bv + n[6] * 16
+    if off + n[7] * 36 != b.len() { fail .Topology }
+    Places { np, nv, nl, ne: n[4], nt: n[5], nb: n[6], no: n[7], base: n[8], polys, links, details, extra, tris, bv, off }
+}
+
+@inline
+fn State.charge(mut s: State, n: u64) fails { SaveError } {
+    s.stats.work += n
+    if s.stats.work > s.limit { fail .Limit }
+}
+
+@inline
+fn State.poly(s: State, i: u64) -> u64 { s.l.polys + i * 32 }
+@inline
+fn State.corner(s: State, p: u64, i: u64) -> [f32; 3] { point(s.bytes, 100 + half(s.bytes, s.poly(p) + 4 + i * 2) * 12) }
+
+/// The corners of a detail triangle and its edge flags.
+fn State.detail_triangle(s: State, p: u64, t: u64) -> ([u8; 4], [[f32; 3]; 3]) {
+    let d = s.l.details + p * 12
+    let at = s.l.tris + (word(s.bytes, d + 4).to_u64() + t) * 4
+    let tri: [u8; 4] = [s.bytes[at], s.bytes[at + 1], s.bytes[at + 2], s.bytes[at + 3]]
+    let nv = s.bytes[s.poly(p) + 30].to_u64()
+    let v: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    for j in 0..3u64 {
+        let k = tri[j].to_u64()
+        v[j] = if k < nv { s.corner(p, k) } else { point(s.bytes, s.l.extra + 12 * (word(s.bytes, d).to_u64() + k - nv)) }
+    }
+    (tri, v)
+}
+
+fn State.validate(mut s: State) fails { SaveError } {
+    let l = s.l
+    s.charge(l.nv + l.ne + l.np + l.nb + l.no)?
+    for i in 0..l.nv { sound_point(point(s.bytes, 100 + i * 12))? }
+    for i in 0..l.ne { sound_point(point(s.bytes, l.extra + i * 12))? }
+    for a in 0..3u64 {
+        let lo = sound(float(s.bytes, 72 + 4 * a))?
+        let hi = sound(float(s.bytes, 84 + 4 * a))?
+        if lo > hi { fail .Topology }
+    }
+    if sound(float(s.bytes, 68))? < 0.0 || sound(float(s.bytes, 96))? <= 0.0 { fail .Numeric }
+    for p in 0..l.np {
+        let at = s.poly(p)
+        let nv = s.bytes[at + 30].to_u64()
+        let kind = s.bytes[at + 31] >> 6
+        if p < l.base { if nv < 3 || nv > 6 || kind != 0 { fail .Topology } } else if nv != 2 || kind != 1 { fail .Topology }
+        s.charge(nv)?
+        for j in 0..nv {
+            if half(s.bytes, at + 4 + j * 2) >= l.nv { fail .Topology }
+            let nei = half(s.bytes, at + 16 + j * 2)
+            if nei != 0 && nei & 0x8000 == 0 && nei > l.base { fail .Topology }
+        }
+        if p >= l.base { continue }
+        let d = l.details + p * 12
+        let tb = word(s.bytes, d + 4).to_u64()
+        let vc = s.bytes[d + 8].to_u64()
+        let tc = s.bytes[d + 9].to_u64()
+        if word(s.bytes, d).to_u64() + vc > l.ne || tb + tc > l.nt { fail .Topology }
+        s.charge(tc)?
+        for t in 0..tc { for k in 0..3u64 { if s.bytes[l.tris + (tb + t) * 4 + k].to_u64() >= nv + vc { fail .Topology } } }
+    }
+    for i in 0..l.nb {
+        let index = word(s.bytes, l.bv + i * 16 + 12).to_i32().to_i64()
+        if index >= l.base.to_i64() || -index > (l.nb - i).to_i64() { fail .Topology }
+    }
+    for i in 0..l.no {
+        let at = l.off + i * 36
+        sound_point(point(s.bytes, at))?
+        sound_point(point(s.bytes, at + 12))?
+        if sound(float(s.bytes, at + 24))? < 0.0 || half(s.bytes, at + 28) != l.base + i { fail .Topology }
+    }
+}
+
+/// Puts a link in front of those of a polygon; when all are used, nothing.
+fn State.link(mut s: State, p: u64, target: u64, edge: u8) fails { SaveError } {
+    s.charge(1)?
+    if s.stats.links == s.l.nl { return }
+    let poly = s.poly(p)
+    let at = s.l.links + s.stats.links * 16
+    let head = word(s.bytes, poly)
+    put_word(mut s.bytes, at, target.to_u32())
+    put_word(mut s.bytes, at + 4, BASE_HIGH)
+    put_word(mut s.bytes, at + 8, head)
+    put_word(mut s.bytes, at + 12, edge.to_u32() | 0xFF00)
+    put_word(mut s.bytes, poly, s.stats.links.to_u32())
+    s.stats.links += 1
+}
+
+fn State.initialize(mut s: State) fails { SaveError } {
+    let l = s.l
+    s.charge(l.nl + l.np)?
+    for i in 0..l.nl { put_word(mut s.bytes, l.links + i * 16 + 8, if i + 1 == l.nl { NULL } else { i.to_u32() + 1 }) }
+    for p in 0..l.np {
+        let at = s.poly(p)
+        put_word(mut s.bytes, at, NULL)
+        if p >= l.base { continue }
+        let n = s.bytes[at + 30].to_u64()
+        for k in 0..n {
+            let j = n - 1 - k
+            let nei = half(s.bytes, at + 16 + j * 2)
+            if nei != 0 && nei & 0x8000 == 0 { s.link(p, nei - 1, j.to_u8())? }
+        }
+    }
+}
+
+/// Joins the start or the end of each special link to the ground below it.
+fn State.offmesh(mut s: State, end: bool) fails { SaveError } {
+    let side: u64 = if end { 1 } else { 0 }
+    for i in 0..s.l.no {
+        s.charge(1)?
+        let at = s.l.off + i * 36
+        let p = s.l.base + i
+        if end && (s.bytes[at + 31] != 255 || word(s.bytes, s.poly(p)) == NULL) { continue }
+        let pos = point(s.bytes, at + side * 12)
+        let rad = float(s.bytes, at + 24)
+        let .Some(found) = s.nearest(pos, rad)? else { continue }
+        let (land, near) = found
+        let dx = near[0] - pos[0]
+        let dz = near[2] - pos[2]
+        if sound(dx * dx + dz * dz)? > sound(rad * rad)? { continue }
+        let vi = half(s.bytes, s.poly(p) + 4 + side * 2)
+        put_point(mut s.bytes, 100 + vi * 12, near)
+        s.stats.snapped_endpoints += 1
+        s.link(p, land, side.to_u8())?
+        if !end || s.bytes[at + 30] & 1 != 0 { s.link(land, p, 255)? }
+    }
+}
+
+fn bounded(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// The polygon nearest to a point within a box, and the point on it.
+fn State.nearest(mut s: State, pos: [f32; 3], rad: f32) -> Option<(u64, [f32; 3])> fails { SaveError } {
+    let climb = float(s.bytes, 68)
+    let lo = sound_point([pos[0] - rad, pos[1] - climb, pos[2] - rad])?
+    let hi = sound_point([pos[0] + rad, pos[1] + climb, pos[2] + rad])?
+    let candidates: Vec<u64> = []
+    if s.l.nb != 0 {
+        let qlo: [u64; 3] = [0; 3]
+        let qhi: [u64; 3] = [0; 3]
+        let fac = float(s.bytes, 96)
+        for a in 0..3u64 {
+            let min = float(s.bytes, 72 + 4 * a)
+            let max = float(s.bytes, 84 + 4 * a)
+            let lower = sound(fac * (bounded(lo[a], min, max) - min))?
+            let upper = sound(fac * (bounded(hi[a], min, max) - min) + 1.0)?
+            if !(lower >= 0.0 && lower < 65536.0) || !(upper >= 0.0 && upper < 65536.0) { fail .Numeric }
+            qlo[a] = lower.to_u64() & 0xFFFE
+            qhi[a] = upper.to_u64() | 1
+        }
+        let i: u64 = 0
+        while i < s.l.nb {
+            s.charge(1)?
+            let at = s.l.bv + i * 16
+            let index = word(s.bytes, at + 12).to_i32()
+            let hit = true
+            for a in 0..3u64 { if qlo[a] > half(s.bytes, at + 6 + 2 * a) || qhi[a] < half(s.bytes, at + 2 * a) { hit = false } }
+            if index >= 0 && hit && candidates.len() < 128 { candidates.push(index.to_u64()) }
+            i += if hit || index >= 0 { 1 } else { (-index).to_u64() }
+        }
+    } else {
+        for p in 0..s.l.base {
+            s.charge(1)?
+            let min = s.corner(p, 0)
+            let max = min
+            for j in 1..s.bytes[s.poly(p) + 30].to_u64() {
+                let v = s.corner(p, j)
+                for a in 0..3u64 {
+                    if v[a] < min[a] { min[a] = v[a] }
+                    if v[a] > max[a] { max[a] = v[a] }
+                }
+            }
+            let hit = true
+            for a in 0..3u64 { if lo[a] > max[a] || hi[a] < min[a] { hit = false } }
+            if hit && candidates.len() < 128 { candidates.push(p) }
+        }
+    }
+    let best = f32.MAX
+    let found: Option<(u64, [f32; 3])> = .None
+    for p in candidates {
+        s.charge(1)?
+        let (near, over) = s.closest(p, pos)?
+        let d = [pos[0] - near[0], pos[1] - near[1], pos[2] - near[2]]
+        let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        if over {
+            let y = d[1].abs() - climb
+            dist = if y > 0.0 { y * y } else { 0.0 }
+        }
+        sound(dist)?
+        if dist < best {
+            best = dist
+            found = .Some((p, near))
+        }
+    }
+    found
+}
+
+/// The nearest point of a polygon, and whether the point is above or below it.
+fn State.closest(mut s: State, p: u64, pos: [f32; 3]) -> ([f32; 3], bool) fails { SaveError } {
+    let nv = s.bytes[s.poly(p) + 30].to_u64()
+    let inside = false
+    for i in 0..nv {
+        s.charge(1)?
+        let a = s.corner(p, i)
+        let b = s.corner(p, if i == 0 { nv - 1 } else { i - 1 })
+        if (a[2] > pos[2]) != (b[2] > pos[2]) { if pos[0] < sound((b[0] - a[0]) * (pos[2] - a[2]) / (b[2] - a[2]) + a[0])? { inside = !inside } }
+    }
+    if !inside { return (s.edges(p, pos, true)?, false) }
+    for t in 0..s.bytes[s.l.details + p * 12 + 9].to_u64() {
+        s.charge(1)?
+        let (_, v) = s.detail_triangle(p, t)
+        if height(pos, v[0], v[1], v[2])? is .Some(h) { return ([pos[0], h, pos[2]], true) }
+    }
+    let q = s.edges(p, pos, false)?
+    ([pos[0], q[1], pos[2]], true)
+}
+
+/// The nearest point on the edges of the detail triangles.
+fn State.edges(mut s: State, p: u64, pos: [f32; 3], boundary: bool) -> [f32; 3] fails { SaveError } {
+    let best = f32.MAX
+    let result: Option<[f32; 3]> = .None
+    for t in 0..s.bytes[s.l.details + p * 12 + 9].to_u64() {
+        s.charge(1)?
+        let (tri, v) = s.detail_triangle(p, t)
+        if boundary && tri[3] & 0x15 == 0 { continue }
+        for k in 0..3u64 {
+            let j: u64 = if k == 0 { 2 } else { k - 1 }
+            if (tri[3] >> (j * 2).to_u8()) & 1 == 0 && (boundary || tri[j] < tri[k]) { continue }
+            let (d, f) = segment(pos, v[j], v[k])?
+            if d < best {
+                best = d
+                result = .Some(sound_point([v[j][0] + (v[k][0] - v[j][0]) * f, v[j][1] + (v[k][1] - v[j][1]) * f, v[j][2] + (v[k][2] - v[j][2]) * f])?)
+            }
+        }
+    }
+    let .Some(r) = result else { fail .Topology }
+    r
+}
+
+fn segment(pt: [f32; 3], p: [f32; 3], q: [f32; 3]) -> (f32, f32) fails { SaveError } {
+    let pqx = q[0] - p[0]
+    let pqz = q[2] - p[2]
+    let d = sound(pqx * pqx + pqz * pqz)?
+    let t = sound(pqx * (pt[0] - p[0]) + pqz * (pt[2] - p[2]))?
+    if d > 0.0 { t = t / d }
+    t = bounded(t, 0.0, 1.0)
+    let dx = p[0] + t * pqx - pt[0]
+    let dz = p[2] + t * pqz - pt[2]
+    (sound(dx * dx + dz * dz)?, t)
+}
+
+/// The height of a triangle at a point, if it is there.
+fn height(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f32> fails { SaveError } {
+    let v0 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let v1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let v2 = [p[0] - a[0], p[1] - a[1], p[2] - a[2]]
+    let denom = sound(v0[0] * v1[2] - v0[2] * v1[0])?
+    if denom.abs() < 0.000001 { return .None }
+    let u = sound(v1[2] * v2[0] - v1[0] * v2[2])?
+    let v = sound(v0[0] * v2[2] - v0[2] * v2[0])?
+    if denom < 0.0 {
+        denom = -denom
+        u = -u
+        v = -v
+    }
+    if u >= 0.0 && v >= 0.0 { if sound(u + v)? <= denom { return .Some(sound(a[1] + (v0[1] * u + v1[1] * v) / denom)?) } }
+    .None
+}

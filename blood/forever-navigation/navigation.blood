@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-navigation` (lib).
+/// Ground and liquid of one tile as triangles, ready to become a walkable mesh.
+namespace navigation
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, Coordinates, BuildMismatch, NonFinite, LiquidTypes, Transform }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "navigation_policy_limit"
+        .Allocation => "navigation_allocation_failed"
+        .Coordinates => "navigation_tile_coordinates"
+        .BuildMismatch => "navigation_build_mismatch"
+        .NonFinite => "navigation_nonfinite_geometry"
+        .LiquidTypes => "navigation_invalid_liquid_types"
+        .Transform => "navigation_invalid_instance_transform"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Limits { vertices: u64 = 250_000, triangles: u64 = 500_000, heap_bytes: u64 = 25_165_824 }
+
+/// Later versions accept exactly one higher number of vertices each.
+pub fn Limits.check(l: Limits) fails { Error } {
+    let most = if l.vertices == 500_000 { Limits { vertices: 500_000 } } else if l.vertices == 1_000_000 { Limits { vertices: 1_000_000, heap_bytes: 50_331_648 } } else { Limits {} }
+    if l.vertices > most.vertices || l.triangles > most.triangles || l.heap_bytes > most.heap_bytes { fail .Limit }
+}
+
+/// The limits of the first version, which terrain alone still has.
+pub fn Limits.check_first(l: Limits) fails { Error } {
+    let most = Limits {}
+    if l.vertices > most.vertices || l.triangles > most.triangles || l.heap_bytes > most.heap_bytes { fail .Limit }
+}
+
+/// `room` is the memory that the Rust code holds for these lists.
+pub struct Mesh {
+    pub solid_vertices: Vec<[f32; 3]> = []
+    pub solid_triangles: Vec<[u32; 3]> = []
+    pub liquid_vertices: Vec<[f32; 3]> = []
+    pub liquid_triangles: Vec<[u32; 3]> = []
+    pub liquid_areas: Vec<u8> = []
+    pub room: u64 = 0
+}
+
+pub fn Mesh.has_triangles(m: Mesh) -> bool { !m.solid_triangles.is_empty() || !m.liquid_triangles.is_empty() }
+
+/// Drops the vertices that no triangle uses.
+pub fn Mesh.compact(mut m: Mesh, l: Limits) fails { Error } {
+    l.check()?
+    let solid = m.solid_vertices.len()
+    let liquid = m.liquid_vertices.len()
+    if solid + liquid > l.vertices || m.solid_triangles.len() + m.liquid_triangles.len() > l.triangles { fail .Limit }
+    if m.room + std.num.max(solid, liquid) * 16 > l.heap_bytes { fail .Limit }
+    m.solid_vertices = used(m.solid_vertices, mut m.solid_triangles)
+    m.liquid_vertices = used(m.liquid_vertices, mut m.liquid_triangles)
+}
+
+fn used(vertices: [[f32; 3]], mut triangles: Vec<[u32; 3]>) -> Vec<[f32; 3]> {
+    let moved: Vec<u32> = []
+    for _ in 0..vertices.len() { moved.push(u32.MAX) }
+    let out: Vec<[f32; 3]> = []
+    for i in 0..triangles.len() {
+        for k in 0..3u64 {
+            let at = triangles[i][k].to_u64()
+            if moved[at] == u32.MAX {
+                moved[at] = out.len().to_u32()
+                out.push(vertices[at])
+            }
+            triangles[i][k] = moved[at]
+        }
+    }
+    out
+}

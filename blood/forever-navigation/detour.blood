@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (recast tiles/detour, bv, encode).
+/// Writes a tile in the form that Detour loads.
+namespace navigation.detour
+
+pub const VERSION: u32 = 7
+pub const MAGIC: u32 = 0x444E_4156
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, EmptyMesh, Numeric, Options, Area }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "detour_policy_limit"
+        .Allocation => "detour_allocation_failed"
+        .EmptyMesh => "detour_empty_mesh"
+        .Numeric => "detour_unrepresentable_numeric"
+        .Options => "detour_invalid_options"
+        .Area => "detour_forever_area_out_of_range"
+    }
+}
+
+/// `forever_flags` sets the flags of a polygon from its area.
+@derive(Copy)
+pub struct Options { tile: [i32; 3], user_id: u32, min: [f32; 3], max: [f32; 3], walkable_height: f32, walkable_radius: f32, walkable_climb: f32, build_bv_tree: bool, forever_flags: bool }
+
+@derive(Copy)
+pub struct Limits { connections: u64 = 65536, output_bytes: u64 = 67_108_864, heap_bytes: u64 = 134_217_728, work: u64 = 128_000_000 }
+
+@derive(Copy)
+pub struct Statistics { stored_connections: u64 = 0, culled_connections: u64 = 0, maximum_links: u64 = 0, extra_detail_vertices: u64 = 0, detail_base_wraps: u32 = 0, neighbor_marker_collisions: u32 = 0, work: u64 = 0 }
+
+pub struct Data { bytes: Vec<u8>, statistics: Statistics }
+
+struct Budget { limits: Limits, bytes: u64 = 0, work: u64 = 0 }
+
+@inline
+fn Budget.charge(mut b: Budget, n: u64) fails { Error } {
+    b.work += n
+    if b.work > b.limits.work { fail .Limit }
+}
+
+fn Budget.take(mut b: Budget, n: u64, size: u64) fails { Error } {
+    if b.bytes + n * size > b.limits.heap_bytes { fail .Limit }
+    b.charge(n)?
+    b.bytes += n * size
+}
+
+fn finite(v: f32) -> f32 fails { Error } {
+    if !v.is_finite() { fail .Numeric }
+    v
+}
+
+fn all_finite(v: [f32; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+@inline
+fn put_word(mut out: [u8], at: u64, n: u32) { std.bytes.store_u32_le_slice(mut out, at, n) }
+
+@inline
+fn put_half(mut out: [u8], at: u64, n: u16) {
+    out[at] = (n & 255).to_u8()
+    out[at + 1] = (n >> 8).to_u8()
+}
+
+fn put_point(mut out: [u8], at: u64, p: [f32; 3]) { for i in 0..3u64 { put_word(mut out, at + i * 4, p[i].to_bits()) } }
+
+pub fn forever_flags(given: u8, existing: u16) -> u16 fails { Error } {
+    let area = given & 63
+    if area == 0 { return existing }
+    if area <= 7 { return 1 }
+    if area > 11 { fail .Area }
+    1u16 << (11 - area).to_u16()
+}
+
+/// On which side of the tile a point is; 255 inside.
+fn classify(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> u8 {
+    let code: u8 = 0
+    if p[0] >= max[0] { code = code | 1 }
+    if p[2] >= max[2] { code = code | 2 }
+    if p[0] < min[0] { code = code | 4 }
+    if p[2] < min[2] { code = code | 8 }
+    match code {
+        1 => 0
+        3 => 1
+        2 => 2
+        6 => 3
+        4 => 4
+        12 => 5
+        8 => 6
+        9 => 7
+        _ => 255
+    }
+}
+
+struct Layout { bytes: u64, polygons: u64, details: u64, extra: u64, triangles: u64, tree: u64, offmesh: u64 }
+
+pub fn build(mesh: navigation.recast.TileMesh, connections: [navigation.offmesh.Connection], o: Options, l: Limits) -> Data fails { Error } {
+    let most = Limits {}
+    if l.connections > most.connections || l.output_bytes > most.output_bytes || l.heap_bytes > most.heap_bytes || l.work > most.work || connections.len() > l.connections { fail .Limit }
+    if mesh.vertices.v.is_empty() || mesh.polygons.v.is_empty() { fail .EmptyMesh }
+    if o.tile[2] < 0 || !all_finite(o.min) || !all_finite(o.max) || o.min[0] > o.max[0] || o.min[1] > o.max[1] || o.min[2] > o.max[2] { fail .Options }
+    for v in [o.walkable_height, o.walkable_radius, o.walkable_climb] { if !v.is_finite() || v < 0.0 { fail .Options } }
+    let h = mesh.header
+    let quantum = finite(1.0 / h.cell_size)?
+    let b = Budget { limits: l }
+    b.take(connections.len(), 2)?
+    let classes: Vec<[u8; 2]> = []
+    let s = Statistics {}
+    let links: u64 = 0
+    if !connections.is_empty() {
+        let low = f32.MAX
+        let high = -f32.MAX
+        for p in mesh.detail_vertices.v {
+            b.charge(1)?
+            if low >= p[1] { low = p[1] }
+            if high <= p[1] { high = p[1] }
+        }
+        let min = o.min
+        let max = o.max
+        min[1] = finite(low - o.walkable_climb)?
+        max[1] = finite(high + o.walkable_climb)?
+        for c in connections {
+            b.charge(1)?
+            if c.radius < 0.0 || !c.radius.is_finite() || !all_finite(c.endpoints[0]) || !all_finite(c.endpoints[1]) { fail .Options }
+            let from = classify(c.endpoints[0], min, max)
+            let to = classify(c.endpoints[1], min, max)
+            let y = c.endpoints[0][1]
+            if from == 255 && (y < min[1] || y > max[1]) { from = 0 }
+            classes.push([from, to])
+            if from == 255 {
+                links += 1
+                s.stored_connections += 1
+            }
+            if to == 255 { links += 1 }
+        }
+    }
+    s.culled_connections = connections.len() - s.stored_connections
+    let nv = mesh.vertices.v.len() + s.stored_connections * 2
+    let np = mesh.polygons.v.len() + s.stored_connections
+    if nv > 65536 || np > 65536 { fail .Limit }
+    let edges: u64 = 0
+    let portals: u64 = 0
+    for i in 0..mesh.polygons.v.len() {
+        let p = mesh.polygons.v[i]
+        b.charge(1)?
+        let n = p.len()
+        edges += n
+        s.extra_detail_vertices += mesh.submeshes.v[i].vertex_count.to_u64() - n
+        if o.forever_flags { forever_flags(p.area, p.flags)? }
+        for k in 0..n {
+            b.charge(1)?
+            let x = p.neighbors[k]
+            if x & 0x8000 != 0 && x & 15 != 15 { portals += 1 }
+            if x == 32767 { s.neighbor_marker_collisions += 1 }
+        }
+    }
+    s.maximum_links = edges + portals * 2 + links * 2
+    let base = mesh.polygons.v.len()
+    let polygons = 100 + nv * 12
+    let details = polygons + np * 32 + s.maximum_links * 16
+    let extra = details + base * 12
+    let triangles = extra + s.extra_detail_vertices * 12
+    let tree = triangles + mesh.detail_triangles.v.len() * 4
+    let offmesh = tree + (if o.build_bv_tree { base * 32 } else { 0 })
+    let at = Layout { bytes: offmesh + s.stored_connections * 36, polygons, details, extra, triangles, tree, offmesh }
+    if at.bytes > l.output_bytes { fail .Limit }
+    b.take(at.bytes, 1)?
+    let bytes: Vec<u8> = Vec.filled(at.bytes, 0)
+    b.charge(at.bytes)?
+    write_header(mut bytes, mesh, o, s, nv, np)?
+    write_mesh(mut bytes, at, mesh, o, mut s)?
+    write_connections(mut bytes, at, mesh, connections, classes)
+    if o.build_bv_tree { write_tree(mut b, mut bytes, at.tree, mesh, o.min, quantum)? }
+    s.work = b.work
+    Data { bytes: move bytes, statistics: s }
+}
+
+fn write_header(mut out: [u8], m: navigation.recast.TileMesh, o: Options, s: Statistics, nv: u64, np: u64) fails { Error } {
+    let q = finite(1.0 / m.header.cell_size)?
+    let base = m.polygons.v.len().to_u32()
+    let words: [u32; 25] = [0; 25]
+    words[0] = MAGIC
+    words[1] = VERSION
+    for i in 0..3u64 {
+        words[2 + i] = o.tile[i].to_u32()
+        words[18 + i] = o.min[i].to_bits()
+        words[21 + i] = o.max[i].to_bits()
+    }
+    words[5] = o.user_id
+    words[6] = np.to_u32()
+    words[7] = nv.to_u32()
+    words[8] = s.maximum_links.to_u32()
+    words[9] = base
+    words[10] = s.extra_detail_vertices.to_u32()
+    words[11] = m.detail_triangles.v.len().to_u32()
+    words[12] = if o.build_bv_tree { base * 2 } else { 0 }
+    words[13] = s.stored_connections.to_u32()
+    words[14] = base
+    words[15] = o.walkable_height.to_bits()
+    words[16] = o.walkable_radius.to_bits()
+    words[17] = o.walkable_climb.to_bits()
+    words[24] = q.to_bits()
+    for i in 0..25u64 { put_word(mut out, i * 4, words[i]) }
+}
+
+fn write_mesh(mut out: [u8], l: Layout, m: navigation.recast.TileMesh, o: Options, mut s: Statistics) fails { Error } {
+    let h = m.header
+    for i in 0..m.vertices.v.len() {
+        let v = m.vertices.v[i]
+        put_point(mut out, 100 + i * 12, [finite(o.min[0] + v[0].to_f32() * h.cell_size)?, finite(o.min[1] + v[1].to_f32() * h.cell_height)?, finite(o.min[2] + v[2].to_f32() * h.cell_size)?])
+    }
+    for i in 0..m.polygons.v.len() {
+        let p = m.polygons.v[i]
+        let at = l.polygons + i * 32
+        let n = p.len()
+        for j in 0..n {
+            put_half(mut out, at + 4 + j * 2, p.vertices[j])
+            let x = p.neighbors[j]
+            let side: u16 = if x & 0x8000 == 0 { x + 1 } else { match x & 15 {
+                0 => 0x8004
+                1 => 0x8002
+                2 => 0x8000
+                3 => 0x8006
+                _ => 0
+            } }
+            put_half(mut out, at + 16 + j * 2, side)
+        }
+        put_half(mut out, at + 28, if o.forever_flags { forever_flags(p.area, p.flags)? } else { p.flags })
+        out[at + 30] = n.to_u8()
+        out[at + 31] = p.area & 63
+    }
+    // The first vertex is a 16-bit number and starts again at zero.
+    let first: u64 = 0
+    for i in 0..m.polygons.v.len() {
+        let n = m.polygons.v[i].len()
+        let d = m.submeshes.v[i]
+        let extra = d.vertex_count.to_u64() - n
+        let at = l.details + i * 12
+        put_word(mut out, at, first.to_u32())
+        put_word(mut out, at + 4, d.triangle_base)
+        out[at + 8] = (extra & 255).to_u8()
+        out[at + 9] = (d.triangle_count & 255).to_u8()
+        for k in 0..extra { put_point(mut out, l.extra + (first + k) * 12, m.detail_vertices.v[d.vertex_base.to_u64() + n + k]) }
+        if first + extra > 65535 { s.detail_base_wraps += 1 }
+        first = (first + extra) & 65535
+    }
+    for i in 0..m.detail_triangles.v.len() {
+        let t = m.detail_triangles.v[i]
+        for k in 0..4u64 { out[l.triangles + i * 4 + k] = t[k] }
+    }
+}
+
+fn write_connections(mut out: [u8], l: Layout, m: navigation.recast.TileMesh, connections: [navigation.offmesh.Connection], classes: [[u8; 2]]) {
+    let stored: u64 = 0
+    for i in 0..connections.len() {
+        if classes[i][0] != 255 { continue }
+        let c = connections[i]
+        let vb = m.vertices.v.len() + stored * 2
+        let pb = m.polygons.v.len() + stored
+        put_point(mut out, 100 + vb * 12, c.endpoints[0])
+        put_point(mut out, 100 + (vb + 1) * 12, c.endpoints[1])
+        let p = l.polygons + pb * 32
+        put_half(mut out, p + 4, vb.to_u16())
+        put_half(mut out, p + 6, (vb + 1).to_u16())
+        put_half(mut out, p + 28, c.flags)
+        out[p + 30] = 2
+        out[p + 31] = (c.area & 63) | 64
+        let at = l.offmesh + stored * 36
+        put_point(mut out, at, c.endpoints[0])
+        put_point(mut out, at + 12, c.endpoints[1])
+        put_word(mut out, at + 24, c.radius.to_bits())
+        put_half(mut out, at + 28, pb.to_u16())
+        out[at + 30] = if c.direction != 0 { 1 } else { 0 }
+        out[at + 31] = classes[i][1]
+        stored += 1
+    }
+}
+
+/// A box around some polygons; `index` is one of them, or how many boxes to
+/// skip as a negative number.
+@derive(Copy)
+struct Item { min: [u16; 3] = [0; 3], max: [u16; 3] = [0; 3], index: i32 = 0 }
+
+const ITEM: u64 = 16
+
+fn quantize(value: f32, origin: f32, q: f32) -> u16 fails { Error } {
+    let n = (value - origin) * q
+    if !(n >= -2147483648.0 && n < 2147483648.0) { fail .Numeric }
+    std.num.clamp(n.to_i32(), 0, 65535).to_u16()
+}
+
+/// Orders a part of the list by one axis; equal ones keep their order.
+fn stable_sort(mut b: Budget, mut items: [Item], mut scratch: [Item], from: u64, to: u64, axis: u64) fails { Error } {
+    let n = to - from
+    if n < 2 { return }
+    let mid = from + n / 2
+    stable_sort(mut b, mut items, mut scratch, from, mid, axis)?
+    stable_sort(mut b, mut items, mut scratch, mid, to, axis)?
+    let left = from
+    let right = mid
+    for k in from..to {
+        b.charge(1)?
+        if left < mid && (right == to || items[left].min[axis] <= items[right].min[axis]) {
+            scratch[k] = items[left]
+            left += 1
+        } else {
+            scratch[k] = items[right]
+            right += 1
+        }
+    }
+    b.charge(n)?
+    for k in from..to { items[k] = scratch[k] }
+}
+
+fn subdivide(mut b: Budget, mut items: [Item], mut scratch: [Item], from: u64, to: u64, mut out: [u8], start: u64, mut next: u64) fails { Error } {
+    b.charge(1)?
+    let current = next
+    next += 1
+    let node = items[from]
+    if to - from > 1 {
+        for k in from + 1..to {
+            b.charge(1)?
+            let x = items[k]
+            for a in 0..3u64 {
+                node.min[a] = std.num.min(node.min[a], x.min[a])
+                node.max[a] = std.num.max(node.max[a], x.max[a])
+            }
+        }
+        let axis: u64 = 0
+        if node.max[1] - node.min[1] > node.max[0] - node.min[0] { axis = 1 }
+        if node.max[2] - node.min[2] > node.max[axis] - node.min[axis] { axis = 2 }
+        stable_sort(mut b, mut items, mut scratch, from, to, axis)?
+        let mid = from + (to - from) / 2
+        subdivide(mut b, mut items, mut scratch, from, mid, mut out, start, mut next)?
+        subdivide(mut b, mut items, mut scratch, mid, to, mut out, start, mut next)?
+        node.index = -(next - current).to_i32()
+    }
+    let at = start + current * 16
+    for a in 0..3u64 {
+        put_half(mut out, at + a * 2, node.min[a])
+        put_half(mut out, at + 6 + a * 2, node.max[a])
+    }
+    put_word(mut out, at + 12, node.index.to_u32())
+}
+
+fn write_tree(mut b: Budget, mut out: [u8], start: u64, m: navigation.recast.TileMesh, origin: [f32; 3], q: f32) fails { Error } {
+    let n = m.polygons.v.len()
+    b.take(n, ITEM)?
+    let items: Vec<Item> = []
+    for i in 0..n {
+        b.charge(1)?
+        let s = m.submeshes.v[i]
+        let from = s.vertex_base.to_u64()
+        let min = m.detail_vertices.v[from]
+        let max = min
+        for k in from + 1..from + s.vertex_count.to_u64() {
+            b.charge(1)?
+            let v = m.detail_vertices.v[k]
+            for a in 0..3u64 {
+                if min[a] >= v[a] { min[a] = v[a] }
+                if max[a] <= v[a] { max[a] = v[a] }
+            }
+        }
+        let x = Item { index: i.to_i32() }
+        for a in 0..3u64 {
+            x.min[a] = quantize(min[a], origin[a], q)?
+            x.max[a] = quantize(max[a], origin[a], q)?
+        }
+        items.push(x)
+    }
+    b.take(n, ITEM)?
+    let scratch: Vec<Item> = []
+    for _ in 0..n { scratch.push(Item {}) }
+    let next: u64 = 0
+    subdivide(mut b, mut items, mut scratch, 0, n, mut out, start, mut next)?
+}

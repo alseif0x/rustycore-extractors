@@ -1,0 +1,10 @@
+/// Walkable meshes made from terrain and collision, in the server's format.
+Package {
+    name: "forever-navigation"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Clock]
+    ffi: Ffi { symbols: [] }
+    test_caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Net, .Process]
+    deps: [Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-vmap", caps: [.Fs], allow_ffi: true }, Dep { name: "forever-db2", caps: [] }, Dep { name: "forever-terrain", caps: [] }, Dep { name: "forever-platform", caps: [.Fs], allow_ffi: true }]
+}

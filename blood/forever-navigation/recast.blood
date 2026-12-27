@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (recast, raster, filter).
+/// Voxels of a small part of a map: every triangle becomes spans of solid
+/// height in a grid of columns, and spans too low or too steep are marked.
+namespace navigation.recast
+
+const NONE: u32 = 0xFFFF_FFFF
+pub const NOT_CONNECTED: u8 = 63
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, Grid, Geometry, Span, Numeric, Clip, Layers, Radius, Regions, RegionContour, Contour, ContourHoles, Mesh, Triangulation, MeshVertexRemoval, DetailHeight, DetailTriangulation, DetailLimit, MergeContract }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "recast_policy_limit"
+        .Allocation => "recast_allocation_failed"
+        .Grid => "recast_invalid_grid"
+        .Geometry => "recast_invalid_geometry"
+        .Span => "recast_invalid_span"
+        .Numeric => "recast_unrepresentable_numeric"
+        .Clip => "recast_clip_capacity"
+        .Layers => "recast_unrepresentable_layers"
+        .Radius => "recast_invalid_radius"
+        .Regions => "recast_region_id_limit"
+        .RegionContour => "recast_region_contour_incomplete"
+        .Contour => "recast_contour_incomplete"
+        .ContourHoles => "recast_contour_holes_unresolved"
+        .Mesh => "recast_unrepresentable_polygon_mesh"
+        .Triangulation => "recast_triangulation_incomplete"
+        .MeshVertexRemoval => "recast_mesh_vertex_removal_incomplete"
+        .DetailHeight => "recast_detail_height_unavailable"
+        .DetailTriangulation => "recast_detail_triangulation_incomplete"
+        .DetailLimit => "recast_detail_native_capacity"
+        .MergeContract => "recast_merge_incompatible_meshes"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    cells: u64 = 1_048_576
+    spans: u64 = 2_000_000
+    vertices: u64 = 2_000_000
+    triangles: u64 = 1_000_000
+    heap_bytes: u64 = 134_217_728
+    work: u64 = 128_000_000
+}
+
+fn Limits.check(l: Limits) fails { Error } {
+    let d = Limits {}
+    if l.cells > d.cells || l.spans > d.spans || l.vertices > d.vertices || l.triangles > d.triangles || l.heap_bytes > d.heap_bytes || l.work > d.work { fail .Limit }
+}
+
+@derive(Copy)
+pub struct Grid { width: u16, height: u16, min: [f32; 3], max: [f32; 3], cell_size: f32, cell_height: f32 }
+
+@derive(Copy)
+pub struct Agent { height: u16, climb: u16 }
+
+/// Angles in degrees. Below `non_steep` the ground is fully walkable.
+@derive(Copy)
+pub struct Slopes { maximum: f32 = 55.0, non_steep: f32 = 55.0 }
+
+@derive(Copy)
+pub struct Span { min: u16, max: u16, area: u8 }
+
+@derive(Copy)
+pub struct SpanInput { x: u16, z: u16, span: Span }
+
+fn finite(v: f32) -> f32 fails { Error } {
+    if !v.is_finite() { fail .Numeric }
+    v
+}
+
+fn all_finite(v: [f32; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+fn integer(v: f32) -> i32 fails { Error } {
+    if !(v >= -2147483648.0 && v < 2147483648.0) { fail .Numeric }
+    v.to_i32()
+}
+
+/// What a run has done and holds so far. Both numbers follow the Rust code
+/// exactly, because either limit can end a run.
+struct Meter { work: u64, most_work: u64, bytes: u64, most_bytes: u64 }
+
+@inline
+fn Meter.charge(mut m: Meter, n: u64) fails { Error } {
+    m.work += n
+    if m.work > m.most_work { fail .Limit }
+}
+
+/// A list whose capacity is counted. `size` is that of one element in Rust.
+struct Buf<T> { v: Vec<T>, cap: u64 = 0, size: u64 }
+
+fn buf<T>(size: u64) -> Buf<T> { Buf<T> { v: [], size } }
+
+fn Buf.held<T>(b: Buf<T>) -> u64 { b.cap * b.size }
+
+fn Meter.reserve<T>(mut m: Meter, mut b: Buf<T>, extra: u64) fails { Error } {
+    let want = b.v.len() + extra
+    if want <= b.cap { return }
+    let cap = std.num.max(std.num.max(want, b.cap * 2), 8)
+    if m.bytes + cap * b.size > m.most_bytes { fail .Limit }
+    m.charge(b.v.len())?
+    m.bytes = m.bytes - b.cap * b.size + cap * b.size
+    b.cap = cap
+}
+
+@inline
+fn Meter.push<T>(mut m: Meter, mut b: Buf<T>, move x: T) fails { Error } {
+    m.charge(1)?
+    if b.v.len() == b.cap { m.reserve(mut b, 1)? }
+    b.v.push(move x)
+}
+
+fn Meter.filled<T: Copy>(mut m: Meter, n: u64, x: T, size: u64) -> Buf<T> fails { Error } {
+    let b: Buf<T> = buf<T>(size)
+    m.reserve(mut b, n)?
+    m.charge(n)?
+    for _ in 0..n { b.v.push(x.clone()) }
+    b
+}
+
+fn Meter.release<T>(mut m: Meter, b: Buf<T>) { m.bytes -= b.held() }
+
+fn Grid.check(g: Grid) fails { Error } {
+    if g.width == 0 || g.height == 0 || g.width > 1024 || g.height > 1024 || !all_finite(g.min) || !all_finite(g.max) { fail .Grid }
+    if g.min[0] > g.max[0] || g.min[1] > g.max[1] || g.min[2] > g.max[2] { fail .Grid }
+    if !g.cell_size.is_finite() || !g.cell_height.is_finite() || g.cell_size <= 0.0 || g.cell_height <= 0.0 { fail .Grid }
+    for n in [1.0 / g.cell_size, 1.0 / g.cell_height, g.max[0] - g.min[0], g.max[1] - g.min[1], g.max[2] - g.min[2], g.min[0] + g.width.to_f32() * g.cell_size, g.min[2] + g.height.to_f32() * g.cell_size] { finite(n)? }
+}
+
+fn Grid.cells(g: Grid) -> u64 { g.width.to_u64() * g.height.to_u64() }
+
+/// The column beside this one: 0 is -x, 1 is +z, 2 is +x, 3 is -z.
+@inline
+fn neighbor(g: Grid, cell: u64, d: u64) -> Option<u64> {
+    let w = g.width.to_u64()
+    let x = cell % w
+    match d {
+        0 => if x > 0 { .Some(cell - 1) } else { .None }
+        1 => if cell / w + 1 < g.height.to_u64() { .Some(cell + w) } else { .None }
+        2 => if x + 1 < w { .Some(cell + 1) } else { .None }
+        _ => if cell >= w { .Some(cell - w) } else { .None }
+    }
+}
+
+/// The lowest upward normal of each of the two kinds of ground.
+fn Slopes.thresholds(s: Slopes) -> (f32, f32) needs { vmap.Libm } fails { Error } {
+    if !s.maximum.is_finite() || !s.non_steep.is_finite() || s.non_steep < 0.0 || s.maximum > 90.0 || s.non_steep > s.maximum { fail .Geometry }
+    let pi = f32.from_bits(vmap.PI_BITS)
+    (vmap.Libm.cosf(s.maximum / 180.0 * pi), vmap.Libm.cosf(s.non_steep / 180.0 * pi))
+}
+
+@derive(Copy)
+struct Node { span: Span, next: u32 }
+
+/// Each column is a list of spans, lowest first, inside `nodes`.
+pub struct Heightfield { grid: Grid, heads: Vec<u32>, nodes: Vec<Node>, node_cap: u64, free: u32, live: u64, limits: Limits, work: u64 }
+
+const NODE: u64 = 12
+
+pub fn Heightfield.new(grid: Grid, limits: Limits) -> Heightfield fails { Error } {
+    limits.check()?
+    grid.check()?
+    let n = grid.cells()
+    if n > limits.cells || n * 4 > limits.heap_bytes { fail .Limit }
+    let heads: Vec<u32> = []
+    for _ in 0..n { heads.push(NONE) }
+    Heightfield { grid, heads: move heads, nodes: [], node_cap: 0, free: NONE, live: 0, limits, work: 0 }
+}
+
+pub fn Heightfield.capacity_bytes(h: Heightfield) -> u64 { h.heads.len() * 4 + h.node_cap * NODE }
+
+pub fn Heightfield.spans(h: Heightfield, x: u16, z: u16) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if x >= h.grid.width || z >= h.grid.height { return out }
+    let at = h.heads[x.to_u64() + z.to_u64() * h.grid.width.to_u64()]
+    while at != NONE {
+        let n = h.nodes[at.to_u64()]
+        out.push(n.span)
+        at = n.next
+    }
+    out
+}
+
+@inline
+fn Heightfield.charge(mut h: Heightfield, n: u64) fails { Error } {
+    h.work += n
+    if h.work > h.limits.work { fail .Limit }
+}
+
+pub fn Heightfield.add_spans(mut h: Heightfield, spans: [SpanInput], threshold: u16) fails { Error } {
+    if spans.len() > h.limits.spans { fail .Limit }
+    h.charge(spans.len())?
+    for s in spans { if s.x >= h.grid.width || s.z >= h.grid.height || s.span.min >= s.span.max || s.span.area > 63 { fail .Span } }
+    for s in spans { h.insert(s.x.to_u64() + s.z.to_u64() * h.grid.width.to_u64(), s.span, threshold)? }
+}
+
+fn Heightfield.allocate(mut h: Heightfield, span: Span) -> u32 fails { Error } {
+    let id = h.free
+    if id != NONE {
+        h.free = h.nodes[id.to_u64()].next
+        h.nodes[id.to_u64()] = Node { span, next: NONE }
+    } else {
+        if h.nodes.len() >= h.limits.spans { fail .Limit }
+        if h.nodes.len() == h.node_cap {
+            // The old list and the new one exist together for a moment.
+            let cap = std.num.min(std.num.max(h.node_cap, 32) * 2, h.limits.spans)
+            if h.capacity_bytes() + cap * NODE > h.limits.heap_bytes { fail .Limit }
+            h.node_cap = cap
+        }
+        id = h.nodes.len().to_u32()
+        h.nodes.push(Node { span, next: NONE })
+    }
+    h.live += 1
+    id
+}
+
+fn difference(a: u16, b: u16) -> u16 { if a > b { a - b } else { b - a } }
+
+/// Adds a span to a column and joins it with every span it touches.
+fn Heightfield.insert(mut h: Heightfield, cell: u64, given: Span, threshold: u16) fails { Error } {
+    h.charge(1)?
+    let span = given
+    let id = h.allocate(span)?
+    let prev = NONE
+    let current = h.heads[cell]
+    while current != NONE {
+        h.charge(1)?
+        let n = h.nodes[current.to_u64()]
+        if n.span.min > span.max { break }
+        if n.span.max < span.min {
+            prev = current
+            current = n.next
+            continue
+        }
+        if difference(span.max, n.span.max) <= threshold { span.area = std.num.max(span.area, n.span.area) }
+        span.min = std.num.min(span.min, n.span.min)
+        span.max = std.num.max(span.max, n.span.max)
+        h.nodes[current.to_u64()].next = h.free
+        h.free = current
+        h.live -= 1
+        if prev == NONE { h.heads[cell] = n.next } else { h.nodes[prev.to_u64()].next = n.next }
+        current = n.next
+    }
+    h.nodes[id.to_u64()] = Node { span, next: current }
+    if prev == NONE { h.heads[cell] = id } else { h.nodes[prev.to_u64()].next = id }
+}
+
+/// The kind of ground of one triangle: 0 too steep, 10 steep, 11 walkable.
+pub fn solid_area(p: [[f32; 3]; 3], slopes: Slopes) -> u8 needs { vmap.Libm } fails { Error } {
+    if !all_finite(p[0]) || !all_finite(p[1]) || !all_finite(p[2]) { fail .Geometry }
+    area_of(p, slopes.thresholds()?)
+}
+
+fn area_of(p: [[f32; 3]; 3], threshold: (f32, f32)) -> u8 {
+    let a = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]]
+    let b = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]
+    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let scale = 1.0 / (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    let y = n[1] * scale
+    // A flat-out bad triangle gives no number, and stays 10.
+    let result: u8 = 10
+    if y <= threshold.0 { result = 0 }
+    if y > threshold.1 { result = 11 }
+    result
+}
+
+fn Heightfield.check_geometry(mut h: Heightfield, vertices: [[f32; 3]], triangles: [[u32; 3]]) fails { Error } {
+    if vertices.len() > h.limits.vertices || triangles.len() > h.limits.triangles { fail .Limit }
+    h.charge(vertices.len() + triangles.len() * 4)?
+    for v in vertices { if !all_finite(v) { fail .Geometry } }
+    for t in triangles { for i in 0..3u64 { if t[i].to_u64() >= vertices.len() { fail .Geometry } } }
+}
+
+fn corners(vertices: [[f32; 3]], t: [u32; 3]) -> [[f32; 3]; 3] { [vertices[t[0].to_u64()], vertices[t[1].to_u64()], vertices[t[2].to_u64()]] }
+
+pub fn Heightfield.rasterize(mut h: Heightfield, vertices: [[f32; 3]], triangles: [[u32; 3]], areas: [u8], threshold: u16) fails { Error } {
+    h.check_geometry(vertices, triangles)?
+    if areas.len() != triangles.len() { fail .Geometry }
+    for a in areas { if a > 63 { fail .Geometry } }
+    for i in 0..triangles.len() { h.triangle(corners(vertices, triangles[i]), areas[i], threshold)? }
+}
+
+pub fn Heightfield.rasterize_solid(mut h: Heightfield, vertices: [[f32; 3]], triangles: [[u32; 3]], slopes: Slopes, threshold: u16) needs { vmap.Libm } fails { Error } {
+    let limits = slopes.thresholds()?
+    h.check_geometry(vertices, triangles)?
+    for t in triangles {
+        let p = corners(vertices, t)
+        h.triangle(p, area_of(p, limits), threshold)?
+    }
+}
+
+fn Heightfield.triangle(mut h: Heightfield, p: [[f32; 3]; 3], area: u8, threshold: u16) fails { Error } {
+    h.charge(1)?
+    let g = h.grid
+    let low = p[0]
+    let high = p[0]
+    for k in 1..3u64 {
+        for i in 0..3u64 {
+            if p[k][i] < low[i] { low[i] = p[k][i] }
+            if p[k][i] > high[i] { high[i] = p[k][i] }
+        }
+    }
+    for i in 0..3u64 { if g.min[i] > high[i] || g.max[i] < low[i] { return } }
+    let inv = 1.0 / g.cell_size
+    let invh = 1.0 / g.cell_height
+    let vertical = g.max[1] - g.min[1]
+    let last_z = g.height.to_i32() - 1
+    let last_x = g.width.to_i32() - 1
+    let z0 = std.num.clamp(integer((low[2] - g.min[2]) * inv)?, 0, last_z)
+    let z1 = std.num.clamp(integer((high[2] - g.min[2]) * inv)?, 0, last_z)
+    let tail = Poly { points: [p[0], p[1], p[2], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]], len: 3 }
+    let z = z0
+    while z <= z1 {
+        h.charge(1 + tail.len)?
+        let plane = g.min[2] + z.to_f32() * g.cell_size + g.cell_size
+        let (first, rest) = tail.divide(finite(plane)?, 2)?
+        let row = first
+        tail = rest
+        z += 1
+        if row.len < 3 { continue }
+        let min = row.points[0][0]
+        let max = min
+        for i in 1..row.len {
+            let v = row.points[i][0]
+            if min > v { min = v }
+            if max < v { max = v }
+        }
+        let x0 = std.num.clamp(integer((min - g.min[0]) * inv)?, 0, last_x)
+        let x1 = std.num.clamp(integer((max - g.min[0]) * inv)?, 0, last_x)
+        let x = x0
+        while x <= x1 {
+            h.charge(1 + row.len)?
+            let side = g.min[0] + x.to_f32() * g.cell_size + g.cell_size
+            let (cell, after) = row.divide(finite(side)?, 0)?
+            row = after
+            let column = x.to_u64() + (z - 1).to_u64() * g.width.to_u64()
+            x += 1
+            if cell.len < 3 { continue }
+            let lo = cell.points[0][1]
+            let hi = lo
+            for i in 1..cell.len {
+                let v = cell.points[i][1]
+                lo = if lo < v { lo } else { v }
+                hi = if hi > v { hi } else { v }
+            }
+            lo = finite(lo - g.min[1])?
+            hi = finite(hi - g.min[1])?
+            if hi < 0.0 || lo > vertical { continue }
+            if lo < 0.0 { lo = 0.0 }
+            if hi > vertical { hi = vertical }
+            let lower = std.num.clamp(integer((lo * invh).floor())?, 0, 65535)
+            if lower == 65535 { fail .Numeric }
+            let upper = std.num.clamp(integer((hi * invh).ceil())?, lower + 1, 65535)
+            h.insert(column, Span { min: lower.to_u16(), max: upper.to_u16(), area }, threshold)?
+        }
+    }
+}
+
+/// A triangle cut by planes; it never has more than seven corners.
+@derive(Copy)
+struct Poly { points: [[f32; 3]; 7], len: u64 }
+
+fn Poly.push(mut p: Poly, v: [f32; 3]) fails { Error } {
+    if p.len == 7 { fail .Clip }
+    if !all_finite(v) { fail .Numeric }
+    p.points[p.len] = v
+    p.len += 1
+}
+
+/// The part below the plane and the part above it.
+fn Poly.divide(p: Poly, plane: f32, axis: u64) -> (Poly, Poly) fails { Error } {
+    let inside = Poly { points: [[0.0; 3]; 7], len: 0 }
+    let outside = Poly { points: [[0.0; 3]; 7], len: 0 }
+    let d: [f32; 7] = [0.0; 7]
+    for i in 0..p.len { d[i] = finite(plane - p.points[i][axis])? }
+    for i in 0..p.len {
+        let j = if i == 0 { p.len - 1 } else { i - 1 }
+        let a = d[j]
+        let b = d[i]
+        let u = p.points[j]
+        let v = p.points[i]
+        if (a >= 0.0) != (b >= 0.0) {
+            let s = finite(a / finite(a - b)?)?
+            let cut = [u[0] + (v[0] - u[0]) * s, u[1] + (v[1] - u[1]) * s, u[2] + (v[2] - u[2]) * s]
+            inside.push(cut)?
+            outside.push(cut)?
+            if b > 0.0 { inside.push(v)? } else if b < 0.0 { outside.push(v)? }
+        } else {
+            if b >= 0.0 {
+                inside.push(v)?
+                if b != 0.0 { continue }
+            }
+            outside.push(v)?
+        }
+    }
+    (inside, outside)
+}
+
+/// A low obstacle on walkable ground can be walked on too.
+pub fn Heightfield.filter_low_obstacles(mut h: Heightfield, climb: u16) fails { Error } {
+    for cell in 0..h.heads.len() {
+        h.charge(1)?
+        let at = h.heads[cell]
+        let below = false
+        let walked = false
+        let upper: u16 = 0
+        let area: u8 = 0
+        while at != NONE {
+            h.charge(1)?
+            let n = h.nodes[at.to_u64()]
+            let walkable = n.span.area != 0
+            if below && !walkable && walked && difference(n.span.max, upper) <= climb { h.nodes[at.to_u64()].span.area = area }
+            below = true
+            walked = walkable
+            upper = n.span.max
+            area = h.nodes[at.to_u64()].span.area
+            at = n.next
+        }
+    }
+}
+
+/// Where the next span begins, or the top of the world.
+@inline
+fn Heightfield.roof(h: Heightfield, next: u32) -> i32 { if next == NONE { 65535 } else { h.nodes[next.to_u64()].span.min.to_i32() } }
+
+/// Nothing can stand where the ceiling is too low.
+pub fn Heightfield.filter_clearance(mut h: Heightfield, height: u16) fails { Error } {
+    for cell in 0..h.heads.len() {
+        h.charge(1)?
+        let at = h.heads[cell]
+        while at != NONE {
+            h.charge(1)?
+            let n = h.nodes[at.to_u64()]
+            if h.roof(n.next) - n.span.max.to_i32() <= height.to_i32() { h.nodes[at.to_u64()].span.area = 0 }
+            at = n.next
+        }
+    }
+}
+
+/// Nothing can stand beside a drop, or on ground that is too uneven.
+pub fn Heightfield.filter_ledges(mut h: Heightfield, agent: Agent) fails { Error } {
+    let height = agent.height.to_i32()
+    let climb = agent.climb.to_i32()
+    for cell in 0..h.heads.len() {
+        h.charge(1)?
+        let at = h.heads[cell]
+        while at != NONE {
+            h.charge(1)?
+            let here = at.to_u64()
+            let n = h.nodes[here]
+            at = n.next
+            if n.span.area == 0 { continue }
+            let bot = n.span.max.to_i32()
+            let top = h.roof(n.next)
+            let drop: i32 = 65535
+            let amin = bot
+            let amax = bot
+            for d in 0..4u64 {
+                h.charge(1)?
+                let .Some(beside) = neighbor(h.grid, cell, d) else {
+                    drop = std.num.min(drop, -climb - bot)
+                    continue
+                }
+                let next = h.heads[beside]
+                if std.num.min(top, h.roof(next)) - std.num.max(bot, -climb) > height { drop = std.num.min(drop, -climb - bot) }
+                while next != NONE {
+                    h.charge(1)?
+                    let o = h.nodes[next.to_u64()]
+                    next = o.next
+                    let floor = o.span.max.to_i32()
+                    if std.num.min(top, h.roof(next)) - std.num.max(bot, floor) > height {
+                        drop = std.num.min(drop, floor - bot)
+                        if (floor - bot).abs() <= climb {
+                            amin = std.num.min(amin, floor)
+                            amax = std.num.max(amax, floor)
+                        }
+                    }
+                }
+            }
+            if drop < -climb || amax - amin > climb { h.nodes[here].span.area = 0 }
+        }
+    }
+}
+
+/// All the steps from triangles to the open space above the ground.
+pub fn build(mesh: navigation.Mesh, grid: Grid, slopes: Slopes, agent: Agent, limits: Limits) -> Compact needs { vmap.Libm } fails { Error } {
+    let h = Heightfield.new(grid, limits)?
+    h.rasterize_solid(mesh.solid_vertices, mesh.solid_triangles, slopes, agent.climb)?
+    h.filter_low_obstacles(agent.climb)?
+    h.filter_ledges(agent)?
+    h.filter_clearance(agent.height)?
+    h.rasterize(mesh.liquid_vertices, mesh.liquid_triangles, mesh.liquid_areas, agent.climb)?
+    h.compact(agent)?
+}

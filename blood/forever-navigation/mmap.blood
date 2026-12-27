@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of the TrinityCore Project. See AUTHORS for Copyright information.
+// This program is free software; you can redistribute it and/or modify it under
+// the terms of the GNU General Public License as published by the Free Software
+// Foundation; either version 2 of the License, or (at your option) any later version.
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+// You should have received a copy of the GNU General Public License along with
+// this program. If not, see <http://www.gnu.org/licenses/>.
+// Modified/ported 2026-10-11: explicit Forever MMap 16 codecs and strict framing.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (mmap).
+/// The files that the server loads: one per map and one per tile.
+namespace navigation.mmap
+
+pub const MAGIC: u32 = 0x4D4D_4150
+pub const VERSION: u32 = 16
+pub const GLOBAL_HEADER_BYTES: u64 = 40
+pub const TILE_HEADER_BYTES: u64 = 20
+pub const OFFMESH_BYTES: u64 = 44
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, Size, Magic, Version, DetourVersion, Params, Map, Coordinates, Padding, Payload }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "mmap_policy_limit"
+        .Allocation => "mmap_allocation_failed"
+        .Size => "mmap_file_size"
+        .Magic => "mmap_magic"
+        .Version => "mmap_version"
+        .DetourVersion => "mmap_detour_version"
+        .Params => "mmap_invalid_params"
+        .Map => "mmap_offmesh_map_mismatch"
+        .Coordinates => "mmap_tile_coordinates"
+        .Padding => "mmap_noncanonical_header"
+        .Payload => "mmap_detour_framing"
+    }
+}
+
+@derive(Copy)
+pub struct Limits { records: u64 = 65536, file_bytes: u64 = 67_108_884, heap_bytes: u64 = 67_108_884 }
+
+pub fn Limits.check(l: Limits) fails { Error } {
+    let most = Limits {}
+    if l.records > most.records || l.file_bytes > most.file_bytes || l.heap_bytes > most.heap_bytes { fail .Limit }
+}
+
+fn Limits.admit(l: Limits, size: u64) fails { Error } {
+    l.check()?
+    if size > l.file_bytes { fail .Limit }
+}
+
+@derive(Copy)
+pub struct Params { origin: [f32; 3], tile_width: f32, tile_height: f32, max_tiles: i32, max_polys: i32 }
+
+pub fn Params.check(p: Params) fails { Error } {
+    for v in p.origin { if !v.is_finite() { fail .Params } }
+    for v in [p.tile_width, p.tile_height] { if !v.is_finite() || !(v > 0.0) { fail .Params } }
+    if p.max_tiles < 1 || p.max_tiles > 2_097_152 || (p.max_polys <= 0 && p.max_polys != i32.MIN) { fail .Params }
+}
+
+@inline
+fn word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+fn float(b: [u8], at: u64) -> f32 { f32.from_bits(word(b, at)) }
+
+pub fn encode_global(map_id: u32, p: Params, sources: [navigation.offmesh.Source], l: Limits) -> Vec<u8> fails { Error } {
+    l.check()?
+    p.check()?
+    if sources.len() > l.records { fail .Limit }
+    let count: u64 = 0
+    for s in sources { if s.map_id == map_id { count += 1 } }
+    let size = GLOBAL_HEADER_BYTES + count * OFFMESH_BYTES
+    l.admit(size)?
+    if size > l.heap_bytes { fail .Limit }
+    let out: Vec<u8> = []
+    for n in [MAGIC, VERSION, p.origin[0].to_bits(), p.origin[1].to_bits(), p.origin[2].to_bits(), p.tile_width.to_bits(), p.tile_height.to_bits(), p.max_tiles.to_u32(), p.max_polys.to_u32(), count.to_u32()] { push_word(mut out, n) }
+    for s in sources {
+        if s.map_id != map_id { continue }
+        for n in [s.map_id, s.row, s.column, s.from[0].to_bits(), s.from[1].to_bits(), s.from[2].to_bits(), s.to[0].to_bits(), s.to[1].to_bits(), s.to[2].to_bits(), s.radius.to_bits()] { push_word(mut out, n) }
+        out.push(s.connection_flags)
+        out.push(s.area)
+        out.push((s.flags & 255).to_u8())
+        out.push((s.flags >> 8).to_u8())
+    }
+    out
+}
+
+fn push_word(mut out: Vec<u8>, n: u32) { for k in 0..4u32 { out.push(((n >> (k * 8)) & 255).to_u8()) } }
+
+/// What a map file says about its tiles and links.
+pub struct Global { params: Params, sources: Vec<navigation.offmesh.Source> }
+
+pub fn parse_global(b: [u8], map_id: u32, l: Limits) -> Global fails { Error } {
+    l.admit(b.len())?
+    if b.len() < GLOBAL_HEADER_BYTES { fail .Size }
+    if word(b, 0) != MAGIC { fail .Magic }
+    if word(b, 4) != VERSION { fail .Version }
+    let count = word(b, 36).to_u64()
+    if count > l.records { fail .Limit }
+    if b.len() != GLOBAL_HEADER_BYTES + count * OFFMESH_BYTES { fail .Size }
+    let params = Params { origin: [float(b, 8), float(b, 12), float(b, 16)], tile_width: float(b, 20), tile_height: float(b, 24), max_tiles: word(b, 28).to_i32(), max_polys: word(b, 32).to_i32() }
+    params.check()?
+    let sources: Vec<navigation.offmesh.Source> = []
+    for i in 0..count {
+        let at = GLOBAL_HEADER_BYTES + i * OFFMESH_BYTES
+        if word(b, at) != map_id { fail .Map }
+        sources.push(navigation.offmesh.Source { map_id, row: word(b, at + 4), column: word(b, at + 8), from: [float(b, at + 12), float(b, at + 16), float(b, at + 20)], to: [float(b, at + 24), float(b, at + 28), float(b, at + 32)], radius: float(b, at + 36), connection_flags: b[at + 40], area: b[at + 41], flags: b[at + 42].to_u16() | (b[at + 43].to_u16() << 8) })
+    }
+    Global { params, sources: move sources }
+}
+
+/// The parts of a Detour tile fill it exactly.
+fn payload_frame(b: [u8]) fails { Error } {
+    if b.len() < 100 { fail .Payload }
+    if word(b, 0) != navigation.detour.MAGIC { fail .Payload }
+    if word(b, 4) != navigation.detour.VERSION { fail .DetourVersion }
+    let len: u64 = 100
+    for (at, width) in [(28u64, 12u64), (24, 32), (32, 16), (36, 12), (40, 12), (44, 4), (48, 16), (52, 36)] {
+        let count = word(b, at)
+        if count > 0x7FFF_FFFF { fail .Payload }
+        len += count.to_u64() * width
+    }
+    if len != b.len() || word(b, 24) == 0 || word(b, 28) == 0 { fail .Payload }
+}
+
+pub fn encode_tile(payload: [u8], uses_liquids: bool, l: Limits) -> Vec<u8> fails { Error } {
+    l.admit(payload.len() + TILE_HEADER_BYTES)?
+    payload_frame(payload)?
+    if payload.len() + TILE_HEADER_BYTES > l.heap_bytes { fail .Limit }
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + TILE_HEADER_BYTES)
+    for n in [MAGIC, navigation.detour.VERSION, VERSION, payload.len().to_u32(), if uses_liquids { 1u32 } else { 0 }] { push_word(mut out, n) }
+    out.push_bytes(payload)
+    out
+}
+
+/// Checks a tile file. The answer tells whether it uses liquids; the Detour
+/// tile starts after the header.
+pub fn parse_tile(b: [u8], l: Limits) -> bool fails { Error } {
+    l.admit(b.len())?
+    if b.len() < TILE_HEADER_BYTES { fail .Size }
+    if word(b, 0) != MAGIC { fail .Magic }
+    if word(b, 8) != VERSION { fail .Version }
+    if word(b, 4) != navigation.detour.VERSION { fail .DetourVersion }
+    if b.len() - TILE_HEADER_BYTES != word(b, 12).to_u64() { fail .Size }
+    if b[16] > 1 || b[17] != 0 || b[18] != 0 || b[19] != 0 { fail .Padding }
+    payload_frame(b[TILE_HEADER_BYTES..])?
+    b[16] != 0
+}
+
+/// The number with at least this many digits.
+fn digits(n: u32, width: u64) -> str {
+    let text = "${n}"
+    while text.len() < width { text = "0${text}" }
+    text
+}
+
+pub fn global_path(map_id: u32) -> str { "mmaps/${digits(map_id, 4)}.mmap" }
+
+pub fn tile_path(map_id: u32, row: u8, column: u8) -> str fails { Error } {
+    if row >= 64 || column >= 64 { fail .Coordinates }
+    "mmaps/${digits(map_id, 4)}_${digits(row.to_u32(), 2)}_${digits(column.to_u32(), 2)}.mmtile"
+}

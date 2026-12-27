@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Authored 2026-10-11: bounded explicit off-mesh connection projection.
+// Ported 2026-12-27 to Blood from the Rust crate `forever-navigation` (offmesh).
+/// Links between two points that the ground does not join.
+namespace navigation.offmesh
+
+@derive(Copy)
+pub struct Source { map_id: u32, row: u32, column: u32, from: [f32; 3], to: [f32; 3], radius: f32, connection_flags: u8, area: u8, flags: u16 }
+
+@derive(Copy)
+pub struct Connection { endpoints: [[f32; 3]; 2], radius: f32, direction: u8, area: u8, flags: u16 }
+
+@derive(Copy)
+pub struct Limits { input_records: u64 = 65536, output_records: u64 = 65536, heap_bytes: u64 = 2_097_152 }
+
+/// The size of a connection in Rust.
+pub const CONNECTION_BYTES: u64 = 32
+
+fn all_finite(v: [f32; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+/// The links of one tile in their order, with the axes that Detour uses.
+pub fn select(map_id: u32, row: u8, column: u8, source: [Source], l: Limits) -> Vec<Connection> fails { navigation.Error } {
+    if row >= 64 || column >= 64 { fail .Coordinates }
+    if l.input_records > 65536 || l.output_records > 65536 || l.heap_bytes > 2_097_152 || source.len() > l.input_records { fail .Limit }
+    let out: Vec<Connection> = []
+    let good = true
+    for s in source {
+        if s.map_id != map_id || s.row != row.to_u32() || s.column != column.to_u32() { continue }
+        good = good && all_finite(s.from) && all_finite(s.to) && s.radius.is_finite()
+        out.push(Connection { endpoints: [[s.from[1], s.from[2], s.from[0]], [s.to[1], s.to[2], s.to[0]]], radius: s.radius, direction: s.connection_flags & 1, area: s.area, flags: s.flags })
+    }
+    if out.len() > l.output_records || out.len() * CONNECTION_BYTES > l.heap_bytes { fail .Limit }
+    if !good { fail .NonFinite }
+    out
+}

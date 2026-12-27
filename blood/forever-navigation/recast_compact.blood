@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (recast/compact, area, distance).
+/// The open space above the ground: spans joined to those beside them, areas
+/// shrunk by the size of the walker, and the distance of each to an edge.
+namespace navigation.recast
+
+@derive(Copy)
+pub struct Cell { index: u32 = 0, count: u8 = 0 }
+
+@derive(Copy)
+pub struct CompactSpan { y: u16, zone: u16, connections: [u8; 4], height: u8, area: u8 }
+
+const CELL: u64 = 8
+const COMPACT_SPAN: u64 = 10
+const U8_SIZE: u64 = 1
+const U16_SIZE: u64 = 2
+
+pub struct Compact { grid: Grid, agent: Agent, cells: Vec<Cell>, spans: Vec<CompactSpan>, work: u64, limits: Limits }
+
+/// A span together with its column.
+@derive(Copy, Eq)
+struct Entry { cell: u32, index: u32 }
+
+const ENTRY: u64 = 8
+
+pub fn Compact.capacity_bytes(c: Compact) -> u64 { c.cells.len() * CELL + c.spans.len() * COMPACT_SPAN }
+
+/// Starts counting where the last step stopped.
+fn Compact.meter(c: Compact, held: u64) -> Meter { Meter { work: c.work, most_work: c.limits.work, bytes: held, most_bytes: c.limits.heap_bytes } }
+
+/// The span on this side, if one can walk there.
+@inline
+fn Compact.link(c: Compact, mut m: Meter, e: Entry, d: u64) -> Option<Entry> fails { Error } {
+    m.charge(1)?
+    let layer = c.spans[e.index.to_u64()].connections[d]
+    if layer == NOT_CONNECTED { return .None }
+    // A connection never leaves the grid.
+    let .Some(cell) = neighbor(c.grid, e.cell.to_u64(), d) else { return .None }
+    .Some(Entry { cell: cell.to_u32(), index: c.cells[cell].index + layer.to_u32() })
+}
+
+/// The numbers of the spans in a column: the first, and one past the last.
+@inline
+fn Compact.range(c: Compact, cell: u64) -> (u64, u64) {
+    let x = c.cells[cell]
+    (x.index.to_u64(), x.index.to_u64() + x.count.to_u64())
+}
+
+/// One value per span, counted as working memory.
+fn Compact.scratch<T: Copy>(c: Compact, mut m: Meter, value: T, size: u64, other: u64) -> Vec<T> fails { Error } {
+    let n = c.spans.len()
+    m.charge(n)?
+    if c.capacity_bytes() + other + n * size > m.most_bytes { fail .Limit }
+    let out: Vec<T> = []
+    for _ in 0..n { out.push(value.clone()) }
+    out
+}
+
+pub fn Heightfield.compact(mut h: Heightfield, agent: Agent) -> Compact fails { Error } {
+    let count: u64 = 0
+    for cell in 0..h.heads.len() {
+        h.charge(1)?
+        let at = h.heads[cell]
+        let local: u64 = 0
+        while at != NONE {
+            h.charge(1)?
+            let n = h.nodes[at.to_u64()]
+            if n.span.area != 0 { local += 1 }
+            at = n.next
+        }
+        if local > 255 { fail .Layers }
+        count += local
+    }
+    if h.capacity_bytes() + h.heads.len() * CELL + count * COMPACT_SPAN > h.limits.heap_bytes { fail .Limit }
+    let grid = h.grid
+    grid.max[1] = finite(grid.max[1] + agent.height.to_f32() * grid.cell_height)?
+    let out = Compact { grid, agent, cells: [], spans: [], work: 0, limits: h.limits }
+    for cell in 0..h.heads.len() {
+        h.charge(1)?
+        let at = h.heads[cell]
+        if at == NONE {
+            out.cells.push(Cell {})
+            continue
+        }
+        let start = out.spans.len()
+        while at != NONE {
+            h.charge(1)?
+            let n = h.nodes[at.to_u64()]
+            at = n.next
+            if n.span.area == 0 { continue }
+            let room = std.num.clamp(h.roof(at) - n.span.max.to_i32(), 0, 255)
+            out.spans.push(CompactSpan { y: n.span.max, zone: 0, connections: [NOT_CONNECTED; 4], height: room.to_u8(), area: n.span.area })
+        }
+        out.cells.push(Cell { index: start.to_u32(), count: (out.spans.len() - start).to_u8() })
+    }
+    let climb = agent.climb
+    let needed = agent.height.to_i32()
+    for cell in 0..out.cells.len() {
+        h.charge(1)?
+        let (from, to) = out.range(cell)
+        for i in from..to {
+            let s = out.spans[i]
+            for d in 0..4u64 {
+                h.charge(1)?
+                let .Some(beside) = neighbor(grid, cell, d) else { continue }
+                let c = out.cells[beside]
+                for layer in 0..c.count.to_u64() {
+                    h.charge(1)?
+                    let n = out.spans[c.index.to_u64() + layer]
+                    let floor = std.num.max(s.y, n.y).to_i32()
+                    let ceiling = std.num.min(s.y.to_i32() + s.height.to_i32(), n.y.to_i32() + n.height.to_i32())
+                    if ceiling - floor >= needed && difference(n.y, s.y) <= climb {
+                        if layer >= 63 { fail .Layers }
+                        out.spans[i].connections[d] = layer.to_u8()
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out.work = h.work
+    out
+}
+
+/// Spreads distances from the edges: 2 for a side, 3 for a corner. One pass
+/// forwards, one backwards.
+fn Compact.propagate(c: Compact, mut m: Meter, mut values: Vec<u16>) fails { Error } {
+    let n = c.cells.len()
+    for pass in 0..2u64 {
+        for step in 0..n {
+            m.charge(1)?
+            let cell = if pass == 0 { step } else { n - 1 - step }
+            let (from, to) = c.range(cell)
+            for i in from..to {
+                m.charge(1)?
+                for k in 0..2u64 {
+                    let side: u64 = if pass == 0 { k * 3 } else { 2 - k }
+                    let corner: u64 = if pass == 0 { 3 - k } else { 1 - k }
+                    let .Some(near) = c.link(mut m, Entry { cell: cell.to_u32(), index: i.to_u32() }, side)? else { continue }
+                    let v = std.num.min(values[i].to_u32(), values[near.index.to_u64()].to_u32() + 2)
+                    if c.link(mut m, near, corner)? is .Some(far) { v = std.num.min(v, values[far.index.to_u64()].to_u32() + 3) }
+                    // Never above the old value, so it always fits.
+                    values[i] = v.to_u16()
+                }
+            }
+        }
+    }
+}
+
+/// Removes the ground too close to an edge for the walker.
+pub fn Compact.erode(mut c: Compact, radius: u16) fails { Error } {
+    if radius > 127 { fail .Radius }
+    let m = c.meter(0)
+    let dist = c.scratch<u16>(mut m, 255, U8_SIZE, 0)?
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            if c.spans[i].area == 0 {
+                dist[i] = 0
+                continue
+            }
+            let count: u64 = 0
+            for d in 0..4u64 {
+                if c.link(mut m, Entry { cell: cell.to_u32(), index: i.to_u32() }, d)? is .Some(near) { if c.spans[near.index.to_u64()].area != 0 { count += 1 } }
+            }
+            if count != 4 { dist[i] = 0 }
+        }
+    }
+    c.propagate(mut m, mut dist)?
+    m.charge(c.spans.len())?
+    for i in 0..dist.len() { if dist[i] < radius * 2 { c.spans[i].area = 0 } }
+    c.work = m.work
+}
+
+/// Gives each span the middle one of the areas around it.
+pub fn Compact.median_filter(mut c: Compact) fails { Error } {
+    let m = c.meter(0)
+    let areas = c.scratch<u8>(mut m, 0, U8_SIZE, 0)?
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            let own = c.spans[i].area
+            if own == 0 { continue }
+            let near: [u8; 9] = [own; 9]
+            m.charge(81)?
+            for d in 0..4u64 {
+                let .Some(a) = c.link(mut m, Entry { cell: cell.to_u32(), index: i.to_u32() }, d)? else { continue }
+                let x = c.spans[a.index.to_u64()].area
+                if x != 0 { near[d * 2] = x }
+                if c.link(mut m, a, (d + 1) & 3)? is .Some(b) {
+                    let y = c.spans[b.index.to_u64()].area
+                    if y != 0 { near[d * 2 + 1] = y }
+                }
+            }
+            for a in 1..9u64 {
+                let x = near[a]
+                let b = a
+                while b > 0 && near[b - 1] > x {
+                    near[b] = near[b - 1]
+                    b -= 1
+                }
+                near[b] = x
+            }
+            areas[i] = near[4]
+        }
+    }
+    m.charge(c.spans.len())?
+    for i in 0..areas.len() { c.spans[i].area = areas[i] }
+    c.work = m.work
+}
+
+/// How far each span is from the edge of its area.
+pub struct Distances { values: Vec<u16>, maximum: u16 }
+
+fn Distances.held(d: Distances) -> u64 { d.values.len() * U16_SIZE }
+
+pub fn Compact.build_distance_field(mut c: Compact) -> Distances fails { Error } {
+    let m = c.meter(0)
+    let source = c.scratch<u16>(mut m, u16.MAX, U16_SIZE, 0)?
+    let result = c.scratch<u16>(mut m, 0, U16_SIZE, source.len() * U16_SIZE)?
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            let count: u64 = 0
+            for d in 0..4u64 {
+                if c.link(mut m, Entry { cell: cell.to_u32(), index: i.to_u32() }, d)? is .Some(near) { if c.spans[near.index.to_u64()].area == c.spans[i].area { count += 1 } }
+            }
+            if count != 4 { source[i] = 0 }
+        }
+    }
+    c.propagate(mut m, mut source)?
+    m.charge(c.spans.len())?
+    let maximum: u16 = 0
+    for v in source { maximum = std.num.max(maximum, v) }
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            let value = source[i].to_u32()
+            if value <= 2 {
+                result[i] = source[i]
+                continue
+            }
+            let sum = value
+            for d in 0..4u64 {
+                if c.link(mut m, Entry { cell: cell.to_u32(), index: i.to_u32() }, d)? is .Some(a) {
+                    sum += source[a.index.to_u64()].to_u32()
+                    sum += if c.link(mut m, a, (d + 1) & 3)? is .Some(b) { source[b.index.to_u64()].to_u32() } else { value }
+                } else { sum += value * 2 }
+            }
+            result[i] = ((sum + 5) / 9).to_u16()
+        }
+    }
+    c.work = m.work
+    Distances { values: move result, maximum }
+}
+
+pub fn Compact.prepare(mut c: Compact, radius: u16) -> Distances fails { Error } {
+    c.erode(radius)?
+    c.median_filter()?
+    c.build_distance_field()?
+}

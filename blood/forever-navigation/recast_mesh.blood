@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (mesh, adjacency, triangulate, merge, remove).
+/// Turns contours into convex polygons of at most six corners that know their
+/// neighbors.
+namespace navigation.recast
+
+const NULL: u16 = 0xFFFF
+const MAX_NVP: u64 = 6
+const POINT16: u64 = 6
+const POLYGON: u64 = 30
+const TRIANGLE: u64 = 24
+const U32_SIZE: u64 = 4
+
+@derive(Copy)
+pub struct Polygon { vertices: [u16; 6], neighbors: [u16; 6], zone: u16, area: u8, flags: u16 = 0 }
+
+fn polygon(zone: u16, area: u8) -> Polygon { Polygon { vertices: [NULL; 6], neighbors: [NULL; 6], zone, area } }
+
+/// The number of corners.
+@inline
+pub fn Polygon.len(p: Polygon) -> u64 {
+    let n: u64 = 0
+    while n < MAX_NVP && p.vertices[n] != NULL { n += 1 }
+    n
+}
+
+struct Data { vertices: Buf<[u16; 3]>, polygons: Buf<Polygon>, nvp: u64, most: u64, partial: u64 = 0 }
+
+pub struct PolyMesh { vertices: Buf<[u16; 3]>, polygons: Buf<Polygon>, nvp: u8, maximum_polygons: u64, partial_triangulations: u64, before: u64 }
+
+pub fn PolyMesh.capacity_bytes(p: PolyMesh) -> u64 { p.before + p.vertices.held() + p.polygons.held() }
+
+fn Data.store(mut d: Data, mut m: Meter, p: Polygon) fails { Error } {
+    if d.polygons.v.len() >= d.most || d.polygons.v.len() >= 0x8000 { fail .Mesh }
+    m.push(mut d.polygons, p)?
+}
+
+/// `partial` accepts contours that cannot be cut into triangles completely.
+pub fn Compact.build_mesh(mut c: Compact, s: ContourSet, nvp: u8, partial: bool) -> PolyMesh fails { Error } {
+    if nvp < 3 || nvp > 6 { fail .Mesh }
+    let held = s.capacity_bytes()
+    let m = c.meter(held)
+    let most_vertices: u64 = 0
+    let most: u64 = 0
+    for k in s.contours.v {
+        m.charge(1)?
+        if k.vertices.v.len() < 3 { continue }
+        most_vertices += k.vertices.v.len()
+        most += k.vertices.v.len() - 2
+        for v in k.vertices.v {
+            m.charge(1)?
+            if v[0] < 0 || v[0] > 1024 || v[2] < 0 || v[2] > 1024 || v[1] < 0 || v[1] > 65535 { fail .Numeric }
+        }
+    }
+    if most_vertices >= 0xFFFE { fail .Mesh }
+    let d = Data { vertices: buf<[u16; 3]>(POINT16), polygons: buf<Polygon>(POLYGON), nvp: nvp.to_u64(), most }
+    let first = m.filled<u16>(4096, NULL, U16_SIZE)?
+    let next = buf<u16>(U16_SIZE)
+    let flags = m.filled<u8>(most_vertices, 0, U8_SIZE)?
+    for k in s.contours.v {
+        m.charge(1)?
+        if k.vertices.v.len() < 3 { continue }
+        let (tris, stopped) = triangulate(mut m, k.vertices.v)?
+        if stopped && !partial { fail .Triangulation }
+        if stopped { d.partial += 1 }
+        let ids = buf<u16>(U16_SIZE)
+        for v in k.vertices.v {
+            let id = add_vertex(mut m, mut d.vertices, mut first.v, mut next, [v[0].to_u16(), v[1].to_u16(), v[2].to_u16()])?
+            m.push(mut ids, id)?
+            if v[3] & BORDER_VERTEX != 0 { flags.v[id.to_u64()] = 1 }
+        }
+        let polys = buf<Polygon>(POLYGON)
+        for t in tris.v {
+            m.charge(1)?
+            if t[0] == t[1] || t[0] == t[2] || t[1] == t[2] { continue }
+            let p = polygon(k.zone, k.area)
+            for j in 0..3u64 { p.vertices[j] = ids.v[t[j].to_u64()] }
+            m.push(mut polys, p)?
+        }
+        merge_polygons(mut m, d.vertices.v, mut polys.v, d.nvp)?
+        for p in polys.v { d.store(mut m, p)? }
+        m.release(polys)
+        m.release(ids)
+        m.release(tris)
+    }
+    m.release(first)
+    m.release(next)
+    let i: u64 = 0
+    while i < d.vertices.v.len() {
+        m.charge(1)?
+        if flags.v[i] != 0 && d.can_remove(mut m, i.to_u16())? {
+            d.remove_vertex(mut m, i.to_u16())?
+            m.charge(flags.v.len() - i)?
+            flags.v.remove(i) catch { _ => fail .Mesh }
+        } else { i += 1 }
+    }
+    m.release(flags)
+    d.adjacency(mut m)?
+    if s.border > 0 {
+        for k in 0..d.polygons.v.len() {
+            let n = d.polygons.v[k].len()
+            for j in 0..n {
+                m.charge(1)?
+                let p = d.polygons.v[k]
+                if p.neighbors[j] != NULL { continue }
+                let a = d.vertices.v[p.vertices[j].to_u64()]
+                let b = d.vertices.v[p.vertices[(j + 1) % n].to_u64()]
+                let side: u16 = NULL
+                if a[0] == 0 && b[0] == 0 { side = 0x8000 }
+                else if a[2] == s.grid.height && b[2] == s.grid.height { side = 0x8001 }
+                else if a[0] == s.grid.width && b[0] == s.grid.width { side = 0x8002 }
+                else if a[2] == 0 && b[2] == 0 { side = 0x8003 }
+                d.polygons.v[k].neighbors[j] = side
+            }
+        }
+    }
+    c.work = m.work
+    let Data { vertices, polygons, partial: stops, .. } = move d
+    PolyMesh { vertices: move vertices, polygons: move polygons, nvp, maximum_polygons: most, partial_triangulations: stops, before: held }
+}
+
+/// The number of a corner; two at the same place and nearly the same height
+/// are one.
+fn add_vertex(mut m: Meter, mut list: Buf<[u16; 3]>, mut first: Vec<u16>, mut next: Buf<u16>, v: [u16; 3]) -> u16 fails { Error } {
+    let bucket = (v[0].to_u32().wrapping_mul(0x8DA6_B343).wrapping_add(v[2].to_u32().wrapping_mul(0xCB1A_B31F)) & 4095).to_u64()
+    let at = first[bucket]
+    while at != NULL {
+        m.charge(1)?
+        let p = list.v[at.to_u64()]
+        if p[0] == v[0] && p[2] == v[2] && difference(p[1], v[1]) <= 2 { return at }
+        at = next.v[at.to_u64()]
+    }
+    if list.v.len() >= 0xFFFE { fail .Mesh }
+    let id = list.v.len().to_u16()
+    m.push(mut list, v)?
+    m.push(mut next, first[bucket])?
+    first[bucket] = id
+    id
+}
+
+@derive(Copy)
+struct Edge { end: u16, polygons: [u16; 2], slots: [u64; 2], next: u16 }
+
+const EDGE: u64 = 24
+
+/// Finds the polygon on the other side of each edge.
+fn Data.adjacency(mut d: Data, mut m: Meter) fails { Error } {
+    let first = m.filled<u16>(d.vertices.v.len(), NULL, U16_SIZE)?
+    let edges = buf<Edge>(EDGE)
+    for i in 0..d.polygons.v.len() {
+        let p = d.polygons.v[i]
+        let n = p.len()
+        for j in 0..n {
+            m.charge(1)?
+            let a = p.vertices[j]
+            let b = p.vertices[(j + 1) % n]
+            if a >= b { continue }
+            if edges.v.len() >= NULL.to_u64() { fail .Mesh }
+            let id = edges.v.len().to_u16()
+            m.push(mut edges, Edge { end: b, polygons: [i.to_u16(); 2], slots: [j, 0], next: first.v[a.to_u64()] })?
+            first.v[a.to_u64()] = id
+        }
+    }
+    for i in 0..d.polygons.v.len() {
+        let p = d.polygons.v[i]
+        let n = p.len()
+        for j in 0..n {
+            m.charge(1)?
+            let a = p.vertices[j]
+            let b = p.vertices[(j + 1) % n]
+            if a <= b { continue }
+            let at = first.v[b.to_u64()]
+            while at != NULL {
+                m.charge(1)?
+                let e = edges.v[at.to_u64()]
+                if e.end == a && e.polygons[0] == e.polygons[1] {
+                    edges.v[at.to_u64()].polygons[1] = i.to_u16()
+                    edges.v[at.to_u64()].slots[1] = j
+                    break
+                }
+                at = e.next
+            }
+        }
+    }
+    for e in edges.v {
+        m.charge(1)?
+        if e.polygons[0] != e.polygons[1] {
+            d.polygons.v[e.polygons[0].to_u64()].neighbors[e.slots[0]] = e.polygons[1]
+            d.polygons.v[e.polygons[1].to_u64()].neighbors[e.slots[1]] = e.polygons[0]
+        }
+    }
+    m.release(edges)
+    m.release(first)
+}
+
+const MASK: u32 = 0x0FFF_FFFF
+const EAR: u32 = 0x8000_0000
+
+@inline
+fn point(v: [[i32; 4]], ids: [u32], i: u64) -> [i32; 4] { v[(ids[i] & MASK).to_u64()] }
+
+/// Whether the line between two corners stays inside. `loose` also accepts
+/// lines that only touch the outline.
+fn diagonal(mut m: Meter, v: [[i32; 4]], ids: [u32], i: u64, j: u64, loose: bool) -> bool fails { Error } {
+    m.charge(1)?
+    let n = ids.len()
+    let a = point(v, ids, i)
+    let b = point(v, ids, j)
+    let c = point(v, ids, if i + 1 < n { i + 1 } else { 0 })
+    let d = point(v, ids, if i == 0 { n - 1 } else { i - 1 })
+    let inside = if cross4(d, a, c) <= 0 {
+        if loose { cross4(a, b, d) <= 0 && cross4(b, a, c) <= 0 } else { cross4(a, b, d) < 0 && cross4(b, a, c) < 0 }
+    } else { !(cross4(a, b, c) <= 0 && cross4(b, a, d) <= 0) }
+    if !inside { return false }
+    for k in 0..n {
+        m.charge(1)?
+        let l = if k + 1 < n { k + 1 } else { 0 }
+        if k == i || l == i || k == j || l == j { continue }
+        let p = point(v, ids, k)
+        let q = point(v, ids, l)
+        if same_place(a, p) || same_place(b, p) || same_place(a, q) || same_place(b, q) { continue }
+        if proper(a, b, p, q) || (!loose && touches(a, b, p, q)) { return false }
+    }
+    true
+}
+
+fn mark(mut m: Meter, v: [[i32; 4]], mut ids: Vec<u32>, i: u64, from: u64, to: u64) fails { Error } {
+    if diagonal(mut m, v, ids, from, to, false)? { ids[i] = ids[i] | EAR } else { ids[i] = ids[i] & MASK }
+}
+
+/// Cuts off the ear with the shortest diagonal until three corners are left.
+/// The second answer tells whether it had to stop before.
+fn triangulate(mut m: Meter, v: [[i32; 4]]) -> (Buf<[u32; 3]>, bool) fails { Error } {
+    if v.len() < 3 { fail .Triangulation }
+    let ids = buf<u32>(U32_SIZE)
+    for i in 0..v.len() { m.push(mut ids, i.to_u32())? }
+    let n = ids.v.len()
+    for i in 0..n {
+        let k = (i + 1) % n
+        if diagonal(mut m, v, ids.v, i, (k + 1) % n, false)? { ids.v[k] = ids.v[k] | EAR }
+    }
+    let tris = buf<[u32; 3]>(TRIANGLE)
+    while ids.v.len() > 3 {
+        n = ids.v.len()
+        let best: Option<u64> = .None
+        let shortest: i32 = 0
+        for i in 0..n {
+            m.charge(1)?
+            let k = (i + 1) % n
+            if ids.v[k] & EAR == 0 { continue }
+            let length = apart(point(v, ids.v, i), point(v, ids.v, (k + 1) % n))
+            if best.is_none() || length < shortest {
+                best = .Some(i)
+                shortest = length
+            }
+        }
+        if best.is_none() {
+            for i in 0..n {
+                let k = (i + 2) % n
+                if !diagonal(mut m, v, ids.v, i, k, true)? { continue }
+                let length = apart(point(v, ids.v, i), point(v, ids.v, (k + 1) % n))
+                if best.is_none() || length < shortest {
+                    best = .Some(i)
+                    shortest = length
+                }
+            }
+        }
+        // As in Rust, the numbers stay counted when it stops here.
+        let .Some(i) = best else { return (tris, true) }
+        let k = (i + 1) % n
+        m.push(mut tris, [ids.v[i] & MASK, ids.v[k] & MASK, ids.v[(k + 1) % n] & MASK])?
+        m.charge(n - k)?
+        ids.v.remove(k) catch { _ => fail .Triangulation }
+        n -= 1
+        if k >= n { k = 0 }
+        let p = if k == 0 { n - 1 } else { k - 1 }
+        mark(mut m, v, mut ids.v, p, if p == 0 { n - 1 } else { p - 1 }, k)?
+        mark(mut m, v, mut ids.v, k, p, (k + 1) % n)?
+    }
+    m.push(mut tris, [ids.v[0] & MASK, ids.v[1] & MASK, ids.v[2] & MASK])?
+    m.release(ids)
+    (tris, false)
+}
+
+fn apart(a: [i32; 4], b: [i32; 4]) -> i32 { (b[0] - a[0]) * (b[0] - a[0]) + (b[2] - a[2]) * (b[2] - a[2]) }
+
+fn turns_left(a: [u16; 3], b: [u16; 3], c: [u16; 3]) -> bool {
+    (b[0].to_i32() - a[0].to_i32()) * (c[2].to_i32() - a[2].to_i32()) - (c[0].to_i32() - a[0].to_i32()) * (b[2].to_i32() - a[2].to_i32()) < 0
+}
+
+@derive(Copy)
+struct Joint { value: i32, a: u64, b: u64 }
+
+/// The shared edge of two polygons, if together they are still convex.
+fn joint(mut m: Meter, v: [[u16; 3]], a: Polygon, b: Polygon, nvp: u64) -> Option<Joint> fails { Error } {
+    m.charge(1)?
+    let na = a.len()
+    let nb = b.len()
+    if na + nb - 2 > nvp { return .None }
+    let found = false
+    let ea: u64 = 0
+    let eb: u64 = 0
+    for i in 0..na {
+        let a0 = a.vertices[i]
+        let a1 = a.vertices[(i + 1) % na]
+        for j in 0..nb {
+            m.charge(1)?
+            let b0 = b.vertices[j]
+            let b1 = b.vertices[(j + 1) % nb]
+            if (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0) {
+                found = true
+                ea = i
+                eb = j
+                break
+            }
+        }
+    }
+    if !found { return .None }
+    let pa = a.vertices
+    let pb = b.vertices
+    if !turns_left(v[pa[(ea + na - 1) % na].to_u64()], v[pa[ea].to_u64()], v[pb[(eb + 2) % nb].to_u64()]) { return .None }
+    if !turns_left(v[pb[(eb + nb - 1) % nb].to_u64()], v[pb[eb].to_u64()], v[pa[(ea + 2) % na].to_u64()]) { return .None }
+    let p = v[pa[ea].to_u64()]
+    let q = v[pa[(ea + 1) % na].to_u64()]
+    let dx = p[0].to_i32() - q[0].to_i32()
+    let dz = p[2].to_i32() - q[2].to_i32()
+    .Some(Joint { value: dx * dx + dz * dz, a: ea, b: eb })
+}
+
+/// Joins the two polygons with the longest shared edge, again and again.
+fn merge_polygons(mut m: Meter, v: [[u16; 3]], mut polys: Vec<Polygon>, nvp: u64) fails { Error } {
+    if nvp <= 3 { return }
+    while true {
+        let best: Option<(Joint, u64, u64)> = .None
+        let longest: i32 = 0
+        for j in 0..polys.len() {
+            for k in j + 1..polys.len() {
+                let .Some(x) = joint(mut m, v, polys[j], polys[k], nvp)? else { continue }
+                if x.value > longest {
+                    longest = x.value
+                    best = .Some((x, j, k))
+                }
+            }
+        }
+        let .Some(found) = best else { return }
+        let (x, j, k) = found
+        let a = polys[j]
+        let b = polys[k]
+        let na = a.len()
+        let nb = b.len()
+        let joined = polygon(if a.zone == b.zone { a.zone } else { 0 }, a.area)
+        m.charge(na + nb - 2)?
+        for i in 0..na - 1 { joined.vertices[i] = a.vertices[(x.a + 1 + i) % na] }
+        for i in 0..nb - 1 { joined.vertices[na - 1 + i] = b.vertices[(x.b + 1 + i) % nb] }
+        polys[j] = joined
+        m.charge(1)?
+        let last = polys.len() - 1
+        polys[k] = polys[last]
+        polys.truncate(last)
+    }
+}
+
+@derive(Copy)
+struct Touch { vertex: u16, count: u64 }
+
+const TOUCH: u64 = 16
+
+/// Whether the polygons around this corner can be closed again without it.
+fn Data.can_remove(d: Data, mut m: Meter, rem: u16) -> bool fails { Error } {
+    let remaining: i64 = 0
+    for p in d.polygons.v {
+        let n = p.len()
+        let removed: i64 = 0
+        m.charge(n)?
+        for i in 0..n { if p.vertices[i] == rem { removed += 1 } }
+        if removed > 0 { remaining += n.to_i64() - (removed + 1) }
+    }
+    if remaining <= 2 { return false }
+    let edges = buf<Touch>(TOUCH)
+    for p in d.polygons.v {
+        let n = p.len()
+        for j in 0..n {
+            m.charge(1)?
+            let a = p.vertices[j]
+            let b = p.vertices[(j + n - 1) % n]
+            if a != rem && b != rem { continue }
+            let other = if b == rem { a } else { b }
+            let known = false
+            for k in 0..edges.v.len() {
+                m.charge(1)?
+                if edges.v[k].vertex == other {
+                    edges.v[k].count += 1
+                    known = true
+                }
+            }
+            if !known { m.push(mut edges, Touch { vertex: other, count: 1 })? }
+        }
+    }
+    m.charge(edges.v.len())?
+    let open: u64 = 0
+    for e in edges.v { if e.count < 2 { open += 1 } }
+    m.release(edges)
+    open <= 2
+}
+
+@derive(Copy)
+struct Rim { a: u16, b: u16, zone: u16, area: u8 }
+
+const RIM: u64 = 8
+
+/// Removes a corner with its polygons, and fills the hole with new ones.
+fn Data.remove_vertex(mut d: Data, mut m: Meter, rem: u16) fails { Error } {
+    let edges = buf<Rim>(RIM)
+    let i: u64 = 0
+    while i < d.polygons.v.len() {
+        let p = d.polygons.v[i]
+        let n = p.len()
+        m.charge(n)?
+        let has = false
+        for j in 0..n { if p.vertices[j] == rem { has = true } }
+        if !has {
+            i += 1
+            continue
+        }
+        for j in 0..n {
+            m.charge(1)?
+            let a = p.vertices[(j + n - 1) % n]
+            let b = p.vertices[j]
+            if a != rem && b != rem { m.push(mut edges, Rim { a, b, zone: p.zone, area: p.area })? }
+        }
+        m.charge(1)?
+        let last = d.polygons.v.len() - 1
+        d.polygons.v[i] = d.polygons.v[last]
+        d.polygons.v.truncate(last)
+    }
+    m.charge(d.vertices.v.len() - rem.to_u64())?
+    d.vertices.v.remove(rem.to_u64()) catch { _ => fail .Mesh }
+    for k in 0..d.polygons.v.len() {
+        for j in 0..MAX_NVP {
+            m.charge(1)?
+            let v = d.polygons.v[k].vertices[j]
+            if v == NULL { break }
+            if v > rem { d.polygons.v[k].vertices[j] = v - 1 }
+        }
+    }
+    for k in 0..edges.v.len() {
+        m.charge(1)?
+        if edges.v[k].a > rem { edges.v[k].a -= 1 }
+        if edges.v[k].b > rem { edges.v[k].b -= 1 }
+    }
+    if edges.v.is_empty() {
+        m.release(edges)
+        return
+    }
+    let hole = buf<[u16; 3]>(POINT16)
+    let e = edges.v[0]
+    m.push(mut hole, [e.a, e.zone, e.area.to_u16()])?
+    while !edges.v.is_empty() {
+        let matched = false
+        i = 0
+        while i < edges.v.len() {
+            m.charge(1)?
+            let x = edges.v[i]
+            if hole.v[0][0] == x.b {
+                m.reserve(mut hole, 1)?
+                m.charge(hole.v.len() + 1)?
+                hole.v.insert(0, [x.a, x.zone, x.area.to_u16()]) catch { _ => fail .Mesh }
+            } else if hole.v[hole.v.len() - 1][0] == x.a {
+                m.push(mut hole, [x.b, x.zone, x.area.to_u16()])?
+            } else {
+                i += 1
+                continue
+            }
+            m.charge(1)?
+            let last = edges.v.len() - 1
+            edges.v[i] = edges.v[last]
+            edges.v.truncate(last)
+            matched = true
+        }
+        if !matched { fail .MeshVertexRemoval }
+    }
+    m.release(edges)
+    let corners = buf<[i32; 4]>(VERTEX)
+    for h in hole.v {
+        let v = d.vertices.v[h[0].to_u64()]
+        m.push(mut corners, [v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), 0])?
+    }
+    let (tris, stopped) = triangulate(mut m, corners.v)?
+    if stopped { fail .Triangulation }
+    let polys = buf<Polygon>(POLYGON)
+    for t in tris.v {
+        m.charge(1)?
+        if t[0] == t[1] || t[0] == t[2] || t[1] == t[2] { continue }
+        let a = hole.v[t[0].to_u64()]
+        let b = hole.v[t[1].to_u64()]
+        let c = hole.v[t[2].to_u64()]
+        let p = polygon(if a[1] == b[1] && b[1] == c[1] { a[1] } else { 0 }, a[2].to_u8())
+        p.vertices[0] = a[0]
+        p.vertices[1] = b[0]
+        p.vertices[2] = c[0]
+        m.push(mut polys, p)?
+    }
+    merge_polygons(mut m, d.vertices.v, mut polys.v, d.nvp)?
+    for p in polys.v { d.store(mut m, p)? }
+    m.release(polys)
+    m.release(tris)
+    m.release(corners)
+    m.release(hole)
+}

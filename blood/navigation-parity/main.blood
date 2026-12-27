@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The Blood side of the comparison: the same cases, the same output.
+namespace navigation_parity
+
+struct Words { v: [u8], at: u64 = 0 }
+
+fn Words.u(mut w: Words) -> u32 {
+    w.at += 4
+    std.bytes.load_u32_le(w.v, w.at - 4)
+}
+fn Words.n(mut w: Words) -> u64 { w.u().to_u64() }
+fn Words.h(mut w: Words) -> u16 { w.u().to_u16() }
+fn Words.b(mut w: Words) -> u8 { w.u().to_u8() }
+fn Words.yes(mut w: Words) -> bool { w.u() != 0 }
+fn Words.f(mut w: Words) -> f32 { f32.from_bits(w.u()) }
+fn Words.p(mut w: Words) -> [f32; 3] {
+    let x = w.f()
+    let y = w.f()
+    [x, y, w.f()]
+}
+fn Words.points(mut w: Words) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    for _ in 0..w.n() { out.push(w.p()) }
+    out
+}
+fn Words.triples(mut w: Words) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = []
+    for _ in 0..w.n() {
+        let a = w.u()
+        let b = w.u()
+        out.push([a, b, w.u()])
+    }
+    out
+}
+
+struct Out { b: std.bytes.Bytes }
+
+fn Out.u(mut o: Out, v: u32) { o.b.push_u32_le(v) }
+fn Out.n(mut o: Out, v: u64) { o.b.push_u32_le(v.to_u32()) }
+fn Out.q(mut o: Out, v: u64) { o.b.push_u64_le(v) }
+fn Out.p(mut o: Out, v: [f32; 3]) { for x in v { o.u(x.to_bits()) } }
+fn Out.s(mut o: Out, v: str) {
+    o.n(v.len())
+    o.b.push_str(v)
+}
+fn Out.blob(mut o: Out, v: [u8]) {
+    o.n(v.len())
+    o.b.push_bytes(v)
+}
+
+fn field(mut o: Out, h: navigation.recast.Heightfield) {
+    o.q(h.work)
+    o.n(h.capacity_bytes())
+    o.n(h.live)
+    for z in 0..h.grid.height { for x in 0..h.grid.width {
+        for s in h.spans(x, z) {
+            o.u(s.min.to_u32() | (s.max.to_u32() << 16))
+            o.u(s.area.to_u32())
+        }
+        o.u(u32.MAX)
+    } }
+}
+
+fn compact(mut o: Out, c: navigation.recast.Compact) {
+    o.q(c.work)
+    o.n(c.capacity_bytes())
+    for v in c.cells {
+        o.u(v.index)
+        o.u(v.count.to_u32())
+    }
+    for s in c.spans {
+        o.u(s.y.to_u32() | (s.zone.to_u32() << 16))
+        for x in s.connections { o.b.push_byte(x) }
+        o.u(s.height.to_u32() | (s.area.to_u32() << 8))
+    }
+}
+
+fn header(mut o: Out, h: navigation.recast.MeshHeader) {
+    o.p(h.min)
+    o.p(h.max)
+    o.p([h.cell_size, h.cell_height, h.maximum_edge_error])
+    o.u(h.vertices_per_polygon.to_u32())
+    o.n(h.maximum_polygons)
+    o.u(h.border_size.to_u32())
+}
+
+fn polygons(mut o: Out, v: [[u16; 3]], p: [navigation.recast.Polygon]) {
+    o.n(v.len())
+    for x in v { for y in x { o.u(y.to_u32()) } }
+    o.n(p.len())
+    for x in p {
+        let n = x.len()
+        o.n(n)
+        for i in 0..n { o.u(x.vertices[i].to_u32()) }
+        for i in 0..n { o.u(x.neighbors[i].to_u32()) }
+        o.u(x.zone.to_u32())
+        o.u(x.area.to_u32())
+        o.u(x.flags.to_u32())
+    }
+}
+
+fn detail(mut o: Out, s: [navigation.recast.DetailSubmesh], v: [[f32; 3]], t: [[u8; 4]]) {
+    o.n(s.len())
+    for x in s { for y in [x.vertex_base, x.vertex_count, x.triangle_base, x.triangle_count] { o.u(y) } }
+    o.n(v.len())
+    for x in v { o.p(x) }
+    o.n(t.len())
+    for x in t { for y in x { o.b.push_byte(y) } }
+}
+
+fn tile(mut o: Out, t: navigation.recast.TileMesh) {
+    header(mut o, t.header)
+    polygons(mut o, t.vertices.v, t.polygons.v)
+    detail(mut o, t.submeshes.v, t.detail_vertices.v, t.detail_triangles.v)
+    o.u(t.losses.discarded_faces)
+    for x in [t.losses.partial_triangulations, t.losses.center_fallbacks, t.losses.unset_height_samples, t.processing_work, t.merge_work] { o.q(x) }
+    o.n(t.capacity_bytes())
+}
+
+struct World { spans: Vec<navigation.recast.SpanInput>, threshold: u16, v: Vec<[f32; 3]>, t: Vec<[u32; 3]>, lv: Vec<[f32; 3]>, lt: Vec<[u32; 3]>, la: Vec<u8> }
+
+struct Settings { limits: navigation.recast.Limits, slopes: navigation.recast.Slopes, agent: navigation.recast.Agent, rest: navigation.recast.Recipe }
+
+fn part(mut o: Out, w: World, r: Settings, grid: navigation.recast.Grid) -> navigation.recast.TileMesh needs { vmap.Libm } fails { navigation.recast.Error } {
+    let h = navigation.recast.Heightfield.new(grid, r.limits)?
+    h.add_spans(w.spans, w.threshold)?
+    h.rasterize_solid(w.v, w.t, r.slopes, r.agent.climb)?
+    field(mut o, h)
+    h.filter_low_obstacles(r.agent.climb)?
+    h.filter_ledges(r.agent)?
+    h.filter_clearance(r.agent.height)?
+    h.rasterize(w.lv, w.lt, w.la, r.agent.climb)?
+    field(mut o, h)
+    let c = h.compact(r.agent)?
+    compact(mut o, c)
+    c.erode(r.rest.radius)?
+    c.median_filter()?
+    compact(mut o, c)
+    let d = c.build_distance_field()?
+    o.q(c.work)
+    o.n(c.capacity_bytes() + d.values.len() * 2)
+    o.u(d.maximum.to_u32())
+    for v in d.values { o.u(v.to_u32()) }
+    let g = c.build_regions(d, r.rest.regions)?
+    compact(mut o, c)
+    let held = c.capacity_bytes() + d.values.len() * 2 + g.overlaps.held()
+    o.n(held)
+    o.u(g.maximum.to_u32())
+    o.n(g.overlaps.v.len())
+    for v in g.overlaps.v { o.u(v.to_u32()) }
+    let s = c.build_contours(g, held, r.rest.contours)?
+    o.q(c.work)
+    o.n(s.capacity_bytes())
+    o.n(s.contours.v.len())
+    for x in s.contours.v {
+        o.n(x.vertices.v.len())
+        for v in x.vertices.v { for y in v { o.u(y.to_u32()) } }
+        o.n(x.raw.v.len())
+        for v in x.raw.v { for y in v { o.u(y.to_u32()) } }
+        o.u(x.zone.to_u32())
+        o.u(x.area.to_u32())
+    }
+    let p = c.build_mesh(s, r.rest.nvp, r.rest.partial_triangulation)?
+    o.q(c.work)
+    o.n(p.capacity_bytes())
+    o.n(p.partial_triangulations)
+    polygons(mut o, p.vertices.v, p.polygons.v)
+    let e = c.build_detail(s, p, r.rest.detail, r.rest.lenient)?
+    o.n(e.capacity_bytes())
+    detail(mut o, e.submeshes.v, e.vertices.v, e.triangles.v)
+    let t = navigation.recast.tile_mesh(c, s, move p, move e)
+    tile(mut o, t)
+    t
+}
+
+@derive(Copy)
+struct Change { at: u64, x: u32 }
+
+/// Changes some bytes, or cuts the end off.
+fn change(b: [u8], changes: [Change]) -> Vec<u8> {
+    let v: Vec<u8> = b.to_vec()
+    for c in changes {
+        let n = v.len()
+        if n == 0 { break }
+        if c.x > 255 { v.truncate(c.at % n) } else { v[if c.at & 1 != 0 { c.at % n } else { c.at % 64 % n }] = c.x.to_u8() }
+    }
+    v
+}
+
+fn global(mut o: Out, map: u32, p: navigation.mmap.Params, s: [navigation.offmesh.Source], l: navigation.mmap.Limits, changes: [Change]) {
+    match try navigation.mmap.encode_global(map, p, s, l) {
+        .Err(e) => o.s(e.code())
+        .Ok(v) => {
+            o.blob(v)
+            match try navigation.mmap.parse_global(change(v, changes), map, l) {
+                .Err(e) => o.s(e.code())
+                .Ok(g) => {
+                    o.p(g.params.origin)
+                    for x in [g.params.tile_width.to_bits(), g.params.tile_height.to_bits(), g.params.max_tiles.to_u32(), g.params.max_polys.to_u32()] { o.u(x) }
+                    for x in g.sources {
+                        o.u(x.row)
+                        o.u(x.column)
+                        o.p(x.from)
+                        o.p(x.to)
+                        o.u(x.radius.to_bits())
+                        o.b.push_byte(x.connection_flags)
+                        o.b.push_byte(x.area)
+                        o.u(x.flags.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    o.s(navigation.mmap.global_path(map))
+    for (row, column) in [(map.to_u8(), 63u8), (3, 41)] {
+        match try navigation.mmap.tile_path(map, row, column) {
+            .Ok(v) => o.s(v)
+            .Err(e) => o.s(e.code())
+        }
+    }
+}
+
+struct Stop { code: str }
+
+fn grid_of(mut w: Words) -> navigation.recast.Grid {
+    let width = w.h()
+    let height = w.h()
+    let min = w.p()
+    let max = w.p()
+    let cell_size = w.f()
+    navigation.recast.Grid { width, height, min, max, cell_size, cell_height: w.f() }
+}
+
+fn settings(mut w: Words) -> Settings {
+    let limits = navigation.recast.Limits {}
+    limits.cells = w.n()
+    limits.spans = w.n()
+    limits.vertices = w.n()
+    limits.triangles = w.n()
+    limits.heap_bytes = w.n()
+    limits.work = w.n()
+    let maximum = w.f()
+    let slopes = navigation.recast.Slopes { maximum, non_steep: w.f() }
+    let height = w.h()
+    let agent = navigation.recast.Agent { height, climb: w.h() }
+    let radius = w.h()
+    let border_size = w.h()
+    let minimum_area = w.u()
+    let regions = navigation.recast.RegionOptions { border_size, minimum_area, merge_area: w.u() }
+    let contours = navigation.recast.ContourOptions {}
+    contours.maximum_error = w.f()
+    contours.maximum_edge_length = w.h()
+    contours.tessellate_walls = w.yes()
+    contours.tessellate_areas = w.yes()
+    let nvp = w.b()
+    let partial = w.yes()
+    let distance = w.f()
+    let detail = navigation.recast.DetailOptions { sample_distance: distance, maximum_error: w.f() }
+    let k = w.u()
+    let lenient = navigation.recast.Leniency { center_fallback: k >= 1, unset_height: k >= 2 }
+    Settings { limits, slopes, agent, rest: navigation.recast.Recipe { radius, regions, contours, detail, nvp, partial_triangulation: partial, lenient } }
+}
+
+fn world_of(mut w: Words) -> World {
+    let threshold = w.h()
+    let spans: Vec<navigation.recast.SpanInput> = []
+    for _ in 0..w.n() {
+        let x = w.h()
+        let z = w.h()
+        let min = w.h()
+        let max = w.h()
+        spans.push(navigation.recast.SpanInput { x, z, span: navigation.recast.Span { min, max, area: w.b() } })
+    }
+    let v = w.points()
+    let t = w.triples()
+    let lv = w.points()
+    let lt = w.triples()
+    let la: Vec<u8> = []
+    for _ in 0..w.n() { la.push(w.b()) }
+    World { spans: move spans, threshold, v: move v, t: move t, lv: move lv, lt: move lt, la: move la }
+}
+
+fn options_of(mut w: Words) -> navigation.detour.Options {
+    let a = w.u().to_i32()
+    let b = w.u().to_i32()
+    let c = w.u().to_i32()
+    let user_id = w.u()
+    let min = w.p()
+    let max = w.p()
+    let height = w.f()
+    let radius = w.f()
+    let climb = w.f()
+    let tree = w.yes()
+    navigation.detour.Options { tile: [a, b, c], user_id, min, max, walkable_height: height, walkable_radius: radius, walkable_climb: climb, build_bv_tree: tree, forever_flags: w.yes() }
+}
+
+fn run(mut o: Out, mut w: Words) needs { vmap.Libm } fails { Stop } {
+    let grids: Vec<navigation.recast.Grid> = []
+    for _ in 0..w.n() { grids.push(grid_of(mut w)) }
+    let r = settings(mut w)
+    let world = world_of(mut w)
+    let ml = navigation.recast.MergeLimits {}
+    ml.subtiles = w.n()
+    ml.heap_bytes = w.n()
+    ml.work = w.n()
+    let opts = options_of(mut w)
+    let dl = navigation.detour.Limits {}
+    dl.connections = w.n()
+    dl.output_bytes = w.n()
+    dl.heap_bytes = w.n()
+    dl.work = w.n()
+    let map = w.u()
+    let row = w.b()
+    let column = w.b()
+    let sources: Vec<navigation.offmesh.Source> = []
+    for _ in 0..w.n() {
+        let m = w.u()
+        let a = w.u()
+        let b = w.u()
+        let from = w.p()
+        let to = w.p()
+        let radius = w.f()
+        let c = w.b()
+        let area = w.b()
+        sources.push(navigation.offmesh.Source { map_id: m, row: a, column: b, from, to, radius, connection_flags: c, area, flags: w.h() })
+    }
+    let ol = navigation.offmesh.Limits {}
+    ol.input_records = w.n()
+    ol.output_records = w.n()
+    ol.heap_bytes = w.n()
+    let save = w.n()
+    let origin = w.p()
+    let tw = w.f()
+    let th = w.f()
+    let mt = w.u().to_i32()
+    let params = navigation.mmap.Params { origin, tile_width: tw, tile_height: th, max_tiles: mt, max_polys: w.u().to_i32() }
+    let liquids = w.yes()
+    let l = navigation.mmap.Limits {}
+    l.records = w.n()
+    l.file_bytes = w.n()
+    l.heap_bytes = w.n()
+    let changes: Vec<Change> = []
+    for _ in 0..w.n() {
+        let at = w.n()
+        changes.push(Change { at, x: w.u() })
+    }
+    let parts: Vec<navigation.recast.TileMesh> = []
+    for g in grids {
+        match try part(mut o, world, r, g) {
+            .Ok(t) => parts.push(move t)
+            .Err(e) => o.s(e.code())
+        }
+    }
+    global(mut o, map, params, sources, l, changes)
+    let links = navigation.offmesh.select(map, row, column, sources, ol) catch { e => fail Stop { code: e.code() } }
+    let whole = navigation.recast.merge_tiles(parts, grids.len(), ml) catch { e => fail Stop { code: e.code() } }
+    tile(mut o, whole)
+    let data = navigation.detour.build(whole, links, opts, dl) catch { e => fail Stop { code: e.code() } }
+    let s = data.statistics
+    for x in [s.stored_connections, s.culled_connections, s.maximum_links, s.extra_detail_vertices] { o.n(x) }
+    o.u(s.detail_base_wraps)
+    o.u(s.neighbor_marker_collisions)
+    o.q(s.work)
+    o.blob(data.bytes)
+    match try navigation.mmap.encode_tile(data.bytes, liquids, l) {
+        .Ok(v) => o.blob(v)
+        .Err(e) => o.s(e.code())
+    }
+    let saved = (move data).prepare_for_save(params, save) catch { e => fail Stop { code: e.code() } }
+    o.n(saved.statistics.links)
+    o.n(saved.statistics.snapped_endpoints)
+    o.q(saved.statistics.work)
+    o.blob(saved.bytes)
+    let file = navigation.mmap.encode_tile(saved.bytes, liquids, l) catch { e => fail Stop { code: e.code() } }
+    let changed = change(file, changes)
+    let wet = navigation.mmap.parse_tile(changed, l) catch { e => fail Stop { code: e.code() } }
+    o.u(if wet { 1 } else { 0 })
+    o.blob(changed[navigation.mmap.TILE_HEADER_BYTES..])
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let d = std.sys.Fs.read(args[0])?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at + 4 + std.bytes.load_u32_le(d, at).to_u64() * 4
+        let w = Words { v: d[at + 4..end] }
+        let o = Out { b: std.bytes.Bytes.new() }
+        match provide { vmap.Libm } { try run(mut o, mut w) } {
+            .Ok(_) => {}
+            .Err(e) => o.s(e.code)
+        }
+        at = end
+        out.push_u32_le(o.b.len().to_u32())
+        out.push_bytes(o.b.view_of())
+    }
+    std.sys.Fs.write(args[1], out.into_vec())?
+}

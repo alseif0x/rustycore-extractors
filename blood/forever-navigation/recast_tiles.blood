@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (tiles).
+namespace navigation.recast
+
+const TILE_MESH: u64 = 216
+
+@derive(Copy)
+pub struct MeshHeader { min: [f32; 3] = [0.0; 3], max: [f32; 3] = [0.0; 3], cell_size: f32 = 0.0, cell_height: f32 = 0.0, vertices_per_polygon: u8 = 0, maximum_polygons: u64 = 0, border_size: u16 = 0, maximum_edge_error: f32 = 0.0 }
+
+@derive(Copy, Eq)
+pub struct MergeLimits { subtiles: u64 = 4096, heap_bytes: u64 = 134_217_728, work: u64 = 128_000_000 }
+
+/// How often something was lost or guessed.
+@derive(Copy, Eq)
+pub struct Losses { discarded_faces: u32 = 0, partial_triangulations: u64 = 0, center_fallbacks: u64 = 0, unset_height_samples: u64 = 0 }
+
+pub struct TileMesh { header: MeshHeader, vertices: Buf<[u16; 3]>, polygons: Buf<Polygon>, submeshes: Buf<DetailSubmesh>, detail_vertices: Buf<[f32; 3]>, detail_triangles: Buf<[u8; 4]>, losses: Losses, processing_work: u64, merge_work: u64 }
+
+pub fn TileMesh.capacity_bytes(t: TileMesh) -> u64 { t.vertices.held() + t.polygons.held() + t.submeshes.held() + t.detail_vertices.held() + t.detail_triangles.held() }
+
+pub fn tile_mesh(c: Compact, s: ContourSet, move p: PolyMesh, move d: DetailMesh) -> TileMesh {
+    let header = MeshHeader { min: s.grid.min, max: s.grid.max, cell_size: s.grid.cell_size, cell_height: s.grid.cell_height, vertices_per_polygon: p.nvp, maximum_polygons: p.maximum_polygons, border_size: s.border, maximum_edge_error: s.options.maximum_error }
+    let losses = Losses { discarded_faces: d.discarded_faces, partial_triangulations: p.partial_triangulations, center_fallbacks: d.center_fallbacks, unset_height_samples: d.unset_height_samples }
+    let PolyMesh { vertices, polygons, .. } = move p
+    let DetailMesh { submeshes, vertices: detail_vertices, triangles: detail_triangles, .. } = move d
+    TileMesh { header, vertices: move vertices, polygons: move polygons, submeshes: move submeshes, detail_vertices: move detail_vertices, detail_triangles: move detail_triangles, losses, processing_work: c.work, merge_work: 0 }
+}
+
+/// The options of all the steps after the voxels.
+@derive(Copy)
+pub struct Recipe { radius: u16, regions: RegionOptions, contours: ContourOptions, detail: DetailOptions, nvp: u8, partial_triangulation: bool, lenient: Leniency }
+
+/// Runs all the steps from the open space to a finished part.
+pub fn Compact.finish(mut c: Compact, r: Recipe) -> TileMesh fails { Error } {
+    let d = c.prepare(r.radius)?
+    let g = c.build_regions(d, r.regions)?
+    let s = c.build_contours(g, c.capacity_bytes() + d.held() + g.overlaps.held(), r.contours)?
+    let p = c.build_mesh(s, r.nvp, r.partial_triangulation)?
+    let e = c.build_detail(s, p, r.detail, r.lenient)?
+    tile_mesh(c, s, move p, move e)
+}
+
+fn offset(max: f32, min: f32, cell: f32) -> u16 fails { Error } {
+    let v = ((max - min) / cell + 0.5).floor()
+    if !(v >= 0.0 && v <= 65535.0) { fail .Numeric }
+    v.to_u16()
+}
+
+/// Joins the parts of a tile and finds the neighbors across their borders.
+/// `room` is the space that Rust reserved for the list of parts.
+pub fn merge_tiles(parts: [TileMesh], room: u64, l: MergeLimits) -> TileMesh fails { Error } {
+    let most = MergeLimits {}
+    if l.subtiles > most.subtiles || l.heap_bytes > most.heap_bytes || l.work > most.work { fail .Limit }
+    if parts.len() > l.subtiles { fail .Limit }
+    let resident = room * TILE_MESH
+    for t in parts { resident += t.capacity_bytes() }
+    if resident > l.heap_bytes { fail .Limit }
+    let m = Meter { work: 0, most_work: l.work, bytes: resident, most_bytes: l.heap_bytes }
+    let h = MeshHeader {}
+    let count: u64 = 0
+    let work: u64 = 0
+    let lost = Losses {}
+    if !parts.is_empty() {
+        let f = parts[0].header
+        h = MeshHeader { min: f.min, max: f.max, cell_size: f.cell_size, cell_height: f.cell_height, vertices_per_polygon: f.vertices_per_polygon }
+    }
+    for t in parts {
+        m.charge(1)?
+        let o = t.header
+        if o.vertices_per_polygon != h.vertices_per_polygon || o.cell_size != h.cell_size || o.cell_height != h.cell_height || o.min[1] != h.min[1] || h.vertices_per_polygon < 3 || h.vertices_per_polygon > 6 { fail .MergeContract }
+        for a in 0..3u64 {
+            if h.min[a] >= o.min[a] { h.min[a] = o.min[a] }
+            if h.max[a] <= o.max[a] { h.max[a] = o.max[a] }
+        }
+        count += t.polygons.v.len()
+        if count > 0x8000 { fail .Mesh }
+        work += t.processing_work
+        if t.losses.discarded_faces > u32.MAX - lost.discarded_faces { fail .Limit }
+        lost.discarded_faces += t.losses.discarded_faces
+    }
+    let d = Data { vertices: buf<[u16; 3]>(POINT16), polygons: buf<Polygon>(POLYGON), nvp: h.vertices_per_polygon.to_u64(), most: count }
+    let submeshes = buf<DetailSubmesh>(SUBMESH)
+    let points = buf<[f32; 3]>(POINT)
+    let tris = buf<[u8; 4]>(U32_SIZE)
+    if !parts.is_empty() {
+        let first = m.filled<u16>(4096, NULL, U16_SIZE)?
+        let next = buf<u16>(U16_SIZE)
+        for t in parts {
+            m.charge(1)?
+            let ox = offset(t.header.min[0], h.min[0], h.cell_size)?
+            let oz = offset(t.header.min[2], h.min[2], h.cell_size)?
+            // Only the outer sides stay marked as borders.
+            let rims = [ox == 0, offset(h.max[2], t.header.max[2], h.cell_size)? == 0, offset(h.max[0], t.header.max[0], h.cell_size)? == 0, oz == 0]
+            let remap = buf<u16>(U16_SIZE)
+            for v in t.vertices.v {
+                m.charge(1)?
+                if v[0] > u16.MAX - ox || v[2] > u16.MAX - oz { fail .Numeric }
+                let id = add_vertex(mut m, mut d.vertices, mut first.v, mut next, [v[0] + ox, v[1], v[2] + oz])?
+                m.push(mut remap, id)?
+            }
+            for p in t.polygons.v {
+                m.charge(1)?
+                let q = polygon(p.zone, p.area)
+                q.flags = p.flags
+                let n = p.len()
+                m.charge(n + d.nvp)?
+                for k in 0..n { q.vertices[k] = remap.v[p.vertices[k].to_u64()] }
+                for k in 0..d.nvp {
+                    let x = p.neighbors[k]
+                    if x != NULL && x & 0x8000 != 0 && x & 15 < 4 { if rims[(x & 15).to_u64()] { q.neighbors[k] = x } }
+                }
+                d.store(mut m, q)?
+            }
+            m.release(remap)
+            let vb = points.v.len().to_u32()
+            let tb = tris.v.len().to_u32()
+            for s in t.submeshes.v { m.push(mut submeshes, DetailSubmesh { vertex_base: vb + s.vertex_base, vertex_count: s.vertex_count, triangle_base: tb + s.triangle_base, triangle_count: s.triangle_count })? }
+            for v in t.detail_vertices.v { m.push(mut points, v)? }
+            for x in t.detail_triangles.v { m.push(mut tris, x)? }
+        }
+        m.release(first)
+        m.release(next)
+        d.adjacency(mut m)?
+    }
+    for t in parts {
+        lost.partial_triangulations += t.losses.partial_triangulations
+        lost.center_fallbacks += t.losses.center_fallbacks
+        lost.unset_height_samples += t.losses.unset_height_samples
+    }
+    let Data { vertices, polygons, .. } = move d
+    TileMesh { header: h, vertices: move vertices, polygons: move polygons, submeshes: move submeshes, detail_vertices: move points, detail_triangles: move tris, losses: lost, processing_work: work + m.work, merge_work: m.work }
+}

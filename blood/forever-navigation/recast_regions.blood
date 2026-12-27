@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (regions, watershed, merge).
+/// Joins connected ground of one kind into regions, as water rising from the
+/// middle of each open space would, then drops or merges the small ones.
+namespace navigation.recast
+
+const BORDER: u16 = 0x8000
+
+@derive(Copy)
+pub struct RegionOptions { border_size: u16, minimum_area: u32, merge_area: u32 }
+
+/// The highest region, and the regions that lie above themselves.
+pub struct Regions { options: RegionOptions, maximum: u16, overlaps: Buf<u16> }
+
+/// The region and distance found so far for each span.
+struct Flood { reg: Vec<u16>, distance: Vec<u16> }
+
+@derive(Copy)
+struct Dirty { index: u32, zone: u16, distance: u16 }
+
+const DIRTY: u64 = 8
+const REGION: u64 = 64
+
+pub fn Compact.build_regions(mut c: Compact, d: Distances, o: RegionOptions) -> Regions fails { Error } {
+    if o.minimum_area > 0x7FFF_FFFF || o.merge_area > 0x7FFF_FFFF { fail .Numeric }
+    if d.maximum == u16.MAX { fail .Numeric }
+    let m = c.meter(c.capacity_bytes() + d.held())
+    let n = d.values.len()
+    let reg = m.filled<u16>(n, 0, U16_SIZE)?
+    let distance = m.filled<u16>(n, 0, U16_SIZE)?
+    let Buf { v: regions, .. } = move reg
+    let Buf { v: distances, .. } = move distance
+    let f = Flood { reg: move regions, distance: move distances }
+    let next = c.watershed(mut m, mut f, d, o.border_size)?
+    let r = c.merge_and_filter(mut m, mut f, next, o)?
+    m.charge(n)?
+    for i in 0..n { c.spans[i].zone = f.reg[i] }
+    c.work = m.work
+    r
+}
+
+/// Marks the rim of the grid, then floods from the highest distance down.
+/// Returns the first region number that is still free.
+fn Compact.watershed(c: Compact, mut m: Meter, mut f: Flood, field: Distances, border: u16) -> u16 fails { Error } {
+    let next: u16 = 1
+    let w = c.grid.width.to_u64()
+    let h = c.grid.height.to_u64()
+    if border > 0 {
+        let bw = std.num.min(border.to_u64(), w)
+        let bh = std.num.min(border.to_u64(), h)
+        for (x0, x1, z0, z1) in [(0u64, bw, 0u64, h), (w - bw, w, 0, h), (0, w, 0, bh), (0, w, h - bh, h)] {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    m.charge(1)?
+                    let (from, to) = c.range(x + z * w)
+                    for i in from..to {
+                        m.charge(1)?
+                        if c.spans[i].area != 0 { f.reg[i] = next | BORDER }
+                    }
+                }
+            }
+            next += 1
+        }
+    }
+    let levels: Vec<Buf<Entry>> = []
+    for _ in 0..8u64 { levels.push(buf<Entry>(ENTRY)) }
+    let stack = buf<Entry>(ENTRY)
+    let dirty = buf<Dirty>(DIRTY)
+    let level = (field.maximum + 1) & 0xFFFE
+    let bucket: u64 = 7
+    while level > 0 {
+        m.charge(1)?
+        level = if level > 2 { level - 2 } else { 0 }
+        bucket = (bucket + 1) & 7
+        if bucket == 0 {
+            for k in 0..8u64 { levels[k].v.clear() }
+            for cell in 0..c.cells.len() {
+                m.charge(1)?
+                let (from, to) = c.range(cell)
+                for i in from..to {
+                    m.charge(1)?
+                    if c.spans[i].area == 0 || f.reg[i] != 0 { continue }
+                    let own = field.values[i] >> 1
+                    let target: u64 = if level >> 1 > own { ((level >> 1) - own).to_u64() } else { 0 }
+                    if target < 8 { m.push(mut levels[target], Entry { cell: cell.to_u32(), index: i.to_u32() })? }
+                }
+            }
+        } else {
+            for j in 0..levels[bucket - 1].v.len() {
+                m.charge(1)?
+                let e = levels[bucket - 1].v[j]
+                if e.index != NONE && f.reg[e.index.to_u64()] == 0 { m.push(mut levels[bucket], e)? }
+            }
+        }
+        c.expand(mut m, mut f, level, mut levels[bucket].v, mut dirty)?
+        for j in 0..levels[bucket].v.len() {
+            m.charge(1)?
+            let e = levels[bucket].v[j]
+            if e.index == NONE || f.reg[e.index.to_u64()] != 0 { continue }
+            if next >= BORDER { fail .Regions }
+            if c.flood(mut m, mut f, field, e, level, next, mut stack)? {
+                next += 1
+                if next >= BORDER { fail .Regions }
+            }
+        }
+    }
+    stack.v.clear()
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            if f.reg[i] == 0 && c.spans[i].area != 0 { m.push(mut stack, Entry { cell: cell.to_u32(), index: i.to_u32() })? }
+        }
+    }
+    c.expand(mut m, mut f, 0, mut stack.v, mut dirty)?
+    for l in levels { m.release(l) }
+    m.release(stack)
+    m.release(dirty)
+    next
+}
+
+/// Grows the regions into the free spans of the list, at most eight steps
+/// unless the level is the last one.
+fn Compact.expand(c: Compact, mut m: Meter, mut f: Flood, level: u16, mut stack: Vec<Entry>, mut dirty: Buf<Dirty>) fails { Error } {
+    for k in 0..stack.len() {
+        m.charge(1)?
+        let i = stack[k].index
+        if i != NONE && f.reg[i.to_u64()] != 0 { stack[k].index = NONE }
+    }
+    let rounds: u64 = 0
+    while !stack.is_empty() {
+        m.charge(1)?
+        let failed: u64 = 0
+        dirty.v.clear()
+        for k in 0..stack.len() {
+            m.charge(1)?
+            let e = stack[k]
+            if e.index == NONE {
+                failed += 1
+                continue
+            }
+            let zone = f.reg[e.index.to_u64()]
+            let distance: u16 = u16.MAX
+            let area = c.spans[e.index.to_u64()].area
+            for d in 0..4u64 {
+                let .Some(near) = c.link(mut m, e, d)? else { continue }
+                let n = near.index.to_u64()
+                if c.spans[n].area != area { continue }
+                let r = f.reg[n]
+                if r > 0 && r & BORDER == 0 && f.distance[n].to_u32() + 2 < distance.to_u32() {
+                    zone = r
+                    distance = f.distance[n] + 2
+                }
+            }
+            if zone != 0 {
+                m.push(mut dirty, Dirty { index: e.index, zone, distance })?
+                stack[k].index = NONE
+            } else { failed += 1 }
+        }
+        for x in dirty.v {
+            m.charge(1)?
+            f.reg[x.index.to_u64()] = x.zone
+            f.distance[x.index.to_u64()] = x.distance
+        }
+        if failed == stack.len() { break }
+        if level > 0 {
+            rounds += 1
+            if rounds >= 8 { break }
+        }
+    }
+}
+
+/// Starts a new region here and fills down to the level. False if another
+/// region was already beside every span of it.
+fn Compact.flood(c: Compact, mut m: Meter, mut f: Flood, field: Distances, start: Entry, given: u16, zone: u16, mut stack: Buf<Entry>) -> bool fails { Error } {
+    let area = c.spans[start.index.to_u64()].area
+    stack.v.clear()
+    m.push(mut stack, start)?
+    f.reg[start.index.to_u64()] = zone
+    f.distance[start.index.to_u64()] = 0
+    let level: u16 = if given > 2 { given - 2 } else { 0 }
+    let count: u64 = 0
+    while !stack.v.is_empty() {
+        let e = stack.v[stack.v.len() - 1]
+        stack.v.truncate(stack.v.len() - 1)
+        m.charge(1)?
+        let conflict = false
+        for d in 0..4u64 {
+            let .Some(near) = c.link(mut m, e, d)? else { continue }
+            if c.spans[near.index.to_u64()].area != area { continue }
+            let r = f.reg[near.index.to_u64()]
+            if r & BORDER != 0 { continue }
+            if r != 0 && r != zone {
+                conflict = true
+                break
+            }
+            let .Some(far) = c.link(mut m, near, (d + 1) & 3)? else { continue }
+            if c.spans[far.index.to_u64()].area != area { continue }
+            let q = f.reg[far.index.to_u64()]
+            if q != 0 && q != zone {
+                conflict = true
+                break
+            }
+        }
+        if conflict {
+            f.reg[e.index.to_u64()] = 0
+            continue
+        }
+        count += 1
+        for d in 0..4u64 {
+            let .Some(near) = c.link(mut m, e, d)? else { continue }
+            let i = near.index.to_u64()
+            if c.spans[i].area == area && field.values[i] >= level && f.reg[i] == 0 {
+                f.reg[i] = zone
+                f.distance[i] = 0
+                m.push(mut stack, near)?
+            }
+        }
+    }
+    count > 0
+}
+
+/// A region while the small ones are merged. `connections` are the regions
+/// around it in order, `floors` those above or below it.
+struct Region { count: u32 = 0, id: u16, area: u8 = 0, remap: bool = false, visited: bool = false, overlap: bool = false, connections: Buf<u16>, floors: Buf<u16> }
+
+fn contains(list: [u16], x: u16) -> bool {
+    for v in list { if v == x { return true } }
+    false
+}
+
+fn position(list: [u16], x: u16) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == x { return .Some(i) } }
+    .None
+}
+
+fn Compact.merge_and_filter(c: Compact, mut m: Meter, mut f: Flood, next: u16, o: RegionOptions) -> Regions fails { Error } {
+    let list = buf<Region>(REGION)
+    m.reserve(mut list, next.to_u64() + 1)?
+    let id: u32 = 0
+    while id <= next.to_u32() {
+        m.push(mut list, Region { id: id.to_u16(), connections: buf<u16>(U16_SIZE), floors: buf<u16>(U16_SIZE) })?
+        id += 1
+    }
+    let n = list.v.len()
+    for cell in 0..c.cells.len() {
+        m.charge(1)?
+        let (from, to) = c.range(cell)
+        for i in from..to {
+            m.charge(1)?
+            let own = f.reg[i].to_u64()
+            if own == 0 || own >= n { continue }
+            list.v[own].count += 1
+            for j in from..to {
+                m.charge(1)?
+                if i == j { continue }
+                let floor = f.reg[j]
+                if floor == 0 || floor.to_u64() >= n { continue }
+                if floor.to_u64() == own { list.v[own].overlap = true }
+                add_floor(mut m, mut list.v[own], floor)?
+            }
+            if !list.v[own].connections.v.is_empty() { continue }
+            let e = Entry { cell: cell.to_u32(), index: i.to_u32() }
+            list.v[own].area = c.spans[i].area
+            for d in 0..4u64 {
+                if c.edge_region(mut m, f, e, d)? != f.reg[i] {
+                    list.v[own].connections = c.outline(mut m, f, e, d)?
+                    break
+                }
+            }
+        }
+    }
+    drop_small(mut m, mut list.v, o.minimum_area)?
+    merge_small(mut m, mut list.v, o.merge_area)?
+    // Close the gaps in the numbers.
+    for k in 0..n {
+        m.charge(1)?
+        list.v[k].remap = list.v[k].id != 0 && list.v[k].id & BORDER == 0
+    }
+    let maximum: u16 = 0
+    for i in 0..n {
+        m.charge(1)?
+        if !list.v[i].remap { continue }
+        let old = list.v[i].id
+        if maximum == u16.MAX { fail .Regions }
+        maximum += 1
+        for k in i..n {
+            m.charge(1)?
+            if list.v[k].id == old {
+                list.v[k].id = maximum
+                list.v[k].remap = false
+            }
+        }
+    }
+    m.charge(f.reg.len())?
+    for i in 0..f.reg.len() { if f.reg[i] & BORDER == 0 { f.reg[i] = list.v[f.reg[i].to_u64()].id } }
+    let overlaps = buf<u16>(U16_SIZE)
+    for r in list.v {
+        m.charge(1)?
+        if r.overlap { m.push(mut overlaps, r.id)? }
+    }
+    Regions { options: o, maximum, overlaps: move overlaps }
+}
+
+/// Removes groups of connected regions that are small and do not touch the rim.
+fn drop_small(mut m: Meter, mut list: Vec<Region>, least: u32) fails { Error } {
+    let stack = buf<u16>(U16_SIZE)
+    let trace = buf<u16>(U16_SIZE)
+    for i in 0..list.len() {
+        m.charge(1)?
+        if list[i].id == 0 || list[i].id & BORDER != 0 || list[i].count == 0 || list[i].visited { continue }
+        let border = false
+        let count: u32 = 0
+        stack.v.clear()
+        trace.v.clear()
+        list[i].visited = true
+        m.push(mut stack, i.to_u16())?
+        while !stack.v.is_empty() {
+            let at = stack.v[stack.v.len() - 1].to_u64()
+            stack.v.truncate(stack.v.len() - 1)
+            m.charge(1)?
+            count += list[at].count
+            m.push(mut trace, at.to_u16())?
+            for j in 0..list[at].connections.v.len() {
+                m.charge(1)?
+                let id = list[at].connections.v[j]
+                if id & BORDER != 0 {
+                    border = true
+                    continue
+                }
+                let k = id.to_u64()
+                if list[k].visited || list[k].id == 0 || list[k].id & BORDER != 0 { continue }
+                m.push(mut stack, list[k].id)?
+                list[k].visited = true
+            }
+        }
+        if count < least && !border {
+            for id in trace.v {
+                m.charge(1)?
+                list[id.to_u64()].count = 0
+                list[id.to_u64()].id = 0
+            }
+        }
+    }
+    // Both lists stay counted: the Rust code frees them after the merge.
+}
+
+/// Merges each small region into its smallest neighbor, until nothing changes.
+fn merge_small(mut m: Meter, mut list: Vec<Region>, most: u32) fails { Error } {
+    let n = list.len()
+    while true {
+        m.charge(1)?
+        let merged = false
+        for i in 0..n {
+            m.charge(1)?
+            if list[i].id == 0 || list[i].id & BORDER != 0 || list[i].overlap || list[i].count == 0 { continue }
+            m.charge(list[i].connections.v.len())?
+            if list[i].count > most && contains(list[i].connections.v, 0) { continue }
+            let smallest: u32 = 0x0FFF_FFFF
+            let old = list[i].id
+            let target = old
+            for j in 0..list[i].connections.v.len() {
+                m.charge(1)?
+                let id = list[i].connections.v[j]
+                if id & BORDER != 0 { continue }
+                let k = id.to_u64()
+                if list[k].id == 0 || list[k].id & BORDER != 0 || list[k].overlap { continue }
+                if list[k].count < smallest && can_merge(mut m, list[i], list[k])? && can_merge(mut m, list[k], list[i])? {
+                    smallest = list[k].count
+                    target = list[k].id
+                }
+            }
+            if target != old && merge(mut m, mut list, target.to_u64(), i)? {
+                for k in 0..n {
+                    m.charge(1)?
+                    if list[k].id == 0 || list[k].id & BORDER != 0 { continue }
+                    if list[k].id == old { list[k].id = target }
+                    replace(mut m, mut list[k], old, target)?
+                }
+                merged = true
+            }
+        }
+        if !merged { return }
+    }
+}
+
+fn add_floor(mut m: Meter, mut r: Region, id: u16) fails { Error } {
+    m.charge(r.floors.v.len())?
+    if !contains(r.floors.v, id) { m.push(mut r.floors, id)? }
+}
+
+/// Removes numbers that repeat the one after them, around the end too.
+fn dedup(mut m: Meter, mut list: Vec<u16>) fails { Error } {
+    let i: u64 = 0
+    while i < list.len() && list.len() > 1 {
+        m.charge(1)?
+        if list[i] == list[(i + 1) % list.len()] {
+            m.charge(list.len() - i)?
+            list.remove(i) catch { _ => fail .RegionContour }
+        } else { i += 1 }
+    }
+}
+
+fn replace(mut m: Meter, mut r: Region, old: u16, new: u16) fails { Error } {
+    let changed = false
+    for i in 0..r.connections.v.len() {
+        m.charge(1)?
+        if r.connections.v[i] == old {
+            r.connections.v[i] = new
+            changed = true
+        }
+    }
+    for i in 0..r.floors.v.len() {
+        m.charge(1)?
+        if r.floors.v[i] == old { r.floors.v[i] = new }
+    }
+    if changed { dedup(mut m, mut r.connections.v)? }
+}
+
+fn can_merge(mut m: Meter, a: Region, b: Region) -> bool fails { Error } {
+    if a.area != b.area { return false }
+    m.charge(a.connections.v.len() + a.floors.v.len())?
+    let times: u64 = 0
+    for id in a.connections.v { if id == b.id { times += 1 } }
+    times <= 1 && !contains(a.floors.v, b.id)
+}
+
+/// Puts `source` into `target` and joins their outlines where they meet.
+fn merge(mut m: Meter, mut list: Vec<Region>, target: u64, source: u64) -> bool fails { Error } {
+    let na = list[target].connections.v.len()
+    let nb = list[source].connections.v.len()
+    m.charge(na + nb)?
+    let .Some(ia) = position(list[target].connections.v, list[source].id) else { return false }
+    let .Some(ib) = position(list[source].connections.v, list[target].id) else { return false }
+    let joined = buf<u16>(U16_SIZE)
+    m.reserve(mut joined, na + nb - 2)?
+    for i in 0..na - 1 { m.push(mut joined, list[target].connections.v[(ia + 1 + i) % na])? }
+    for i in 0..nb - 1 { m.push(mut joined, list[source].connections.v[(ib + 1 + i) % nb])? }
+    dedup(mut m, mut joined.v)?
+    for i in 0..list[source].floors.v.len() {
+        let id = list[source].floors.v[i]
+        add_floor(mut m, mut list[target], id)?
+    }
+    m.release(list[target].connections)
+    list[target].connections = move joined
+    list[target].count += list[source].count
+    list[source].count = 0
+    list[source].connections.v.clear()
+    true
+}
+
+fn Compact.edge_region(c: Compact, mut m: Meter, f: Flood, e: Entry, d: u64) -> u16 fails { Error } {
+    if c.link(mut m, e, d)? is .Some(n) { f.reg[n.index.to_u64()] } else { 0 }
+}
+
+/// Walks around a region and lists the regions beside it.
+fn Compact.outline(c: Compact, mut m: Meter, f: Flood, start: Entry, start_d: u64) -> Buf<u16> fails { Error } {
+    let out = buf<u16>(U16_SIZE)
+    let e = start
+    let d = start_d
+    let current = c.edge_region(mut m, f, e, d)?
+    m.push(mut out, current)?
+    let closed = false
+    for _ in 0..39999u64 {
+        m.charge(1)?
+        let edge = c.edge_region(mut m, f, e, d)?
+        if edge != f.reg[e.index.to_u64()] {
+            if edge != current {
+                current = edge
+                m.push(mut out, current)?
+            }
+            d = (d + 1) & 3
+        } else {
+            let .Some(n) = c.link(mut m, e, d)? else { fail .RegionContour }
+            e = n
+            d = (d + 3) & 3
+        }
+        if e.index == start.index && d == start_d {
+            closed = true
+            break
+        }
+    }
+    if !closed { fail .RegionContour }
+    dedup(mut m, mut out.v)?
+    out
+}

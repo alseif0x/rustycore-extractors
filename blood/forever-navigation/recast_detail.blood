@@ -1,0 +1,803 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Modified/ported 2026-12-27 from the Rust crate `forever-navigation` (detail, height, math, sample, triangulate).
+/// Adds height to the polygons: each gets a small mesh of triangles that
+/// follows the ground within the allowed error.
+namespace navigation.recast
+
+const POINT: u64 = 12
+const U64_SIZE: u64 = 8
+const SUBMESH: u64 = 16
+const NODE_AT: u64 = 16
+const SAMPLE: u64 = 12
+
+@derive(Copy)
+pub struct DetailOptions { sample_distance: f32, maximum_error: f32 }
+
+/// What is accepted when no height can be found. Each was allowed by a later
+/// product version; the counts tell how often it was needed.
+@derive(Copy, Eq)
+pub struct Leniency { center_fallback: bool = false, unset_height: bool = false }
+
+@derive(Copy)
+pub struct DetailSubmesh { vertex_base: u32, vertex_count: u32, triangle_base: u32, triangle_count: u32 }
+
+/// The corners of a triangle within its polygon, and a flag for each edge on
+/// the outline.
+pub struct DetailMesh { submeshes: Buf<DetailSubmesh>, vertices: Buf<[f32; 3]>, triangles: Buf<[u8; 4]>, discarded_faces: u32, center_fallbacks: u64, unset_height_samples: u64, before: u64 }
+
+pub fn DetailMesh.capacity_bytes(d: DetailMesh) -> u64 { d.before + d.submeshes.held() + d.vertices.held() + d.triangles.held() }
+
+struct Local { vertices: Buf<[f32; 3]>, triangles: Buf<[u32; 3]>, discarded: u32 }
+
+pub fn Compact.build_detail(mut c: Compact, s: ContourSet, p: PolyMesh, o: DetailOptions, lenient: Leniency) -> DetailMesh fails { Error } {
+    if !o.sample_distance.is_finite() || o.sample_distance <= 0.0 || !o.maximum_error.is_finite() || o.maximum_error < 0.0 || !(o.maximum_error * o.maximum_error).is_finite() { fail .Numeric }
+    let held = p.capacity_bytes()
+    let m = c.meter(held)
+    let grid = s.grid
+    let radius = std.num.max(integer(s.options.maximum_error.ceil())?, 1)
+    if radius > 23169 { fail .Numeric }
+    let out = DetailMesh { submeshes: buf<DetailSubmesh>(SUBMESH), vertices: buf<[f32; 3]>(POINT), triangles: buf<[u8; 4]>(U32_SIZE), discarded_faces: 0, center_fallbacks: 0, unset_height_samples: 0, before: held }
+    for poly in p.polygons.v {
+        m.charge(1)?
+        let corners = buf<[f32; 3]>(POINT)
+        for i in 0..poly.len() {
+            let v = p.vertices.v[poly.vertices[i].to_u64()]
+            m.push(mut corners, [finite(v[0].to_f32() * grid.cell_size)?, finite(v[1].to_f32() * grid.cell_height)?, finite(v[2].to_f32() * grid.cell_size)?])?
+        }
+        let patch = c.height_patch(mut m, p.vertices.v, poly, s.border, lenient)?
+        if patch.center_fallback { out.center_fallbacks += 1 }
+        let local = detail_polygon(mut m, corners.v, o, radius, c.grid, mut patch)?
+        out.unset_height_samples += patch.unset
+        if local.discarded > u32.MAX - out.discarded_faces { fail .Limit }
+        out.discarded_faces += local.discarded
+        if local.vertices.v.len() > 127 || local.triangles.v.len() > 255 { fail .DetailLimit }
+        for i in 0..local.vertices.v.len() {
+            m.charge(1)?
+            let v = local.vertices.v[i]
+            let x = finite(v[0] + grid.min[0])?
+            let y = finite(v[1] + finite(grid.min[1] + c.grid.cell_height)?)?
+            local.vertices.v[i] = [x, y, finite(v[2] + grid.min[2])?]
+        }
+        for i in 0..corners.v.len() {
+            m.charge(1)?
+            let v = corners.v[i]
+            corners.v[i] = [finite(v[0] + grid.min[0])?, finite(v[1] + grid.min[1])?, finite(v[2] + grid.min[2])?]
+        }
+        m.push(mut out.submeshes, DetailSubmesh { vertex_base: out.vertices.v.len().to_u32(), vertex_count: local.vertices.v.len().to_u32(), triangle_base: out.triangles.v.len().to_u32(), triangle_count: local.triangles.v.len().to_u32() })?
+        for v in local.vertices.v { m.push(mut out.vertices, v)? }
+        for t in local.triangles.v {
+            for k in 0..3u64 { if t[k].to_u64() >= local.vertices.v.len() { fail .DetailTriangulation } }
+            let flags: u8 = 0
+            for e in 0..3u64 {
+                let a = local.vertices.v[t[e].to_u64()]
+                let b = local.vertices.v[t[(e + 1) % 3].to_u64()]
+                let n = corners.v.len()
+                for i in 0..n {
+                    m.charge(1)?
+                    let q = corners.v[i]
+                    let r = corners.v[(i + n - 1) % n]
+                    let near: f32 = 0.001 * 0.001
+                    if segment2(a, r, q) < near && segment2(b, r, q) < near {
+                        flags = flags | (1u8 << (e * 2).to_u8())
+                        break
+                    }
+                }
+            }
+            m.push(mut out.triangles, [t[0].to_u8(), t[1].to_u8(), t[2].to_u8(), flags])?
+        }
+        m.release(corners)
+        m.release(patch.data)
+        m.release(local.vertices)
+        m.release(local.triangles)
+    }
+    c.work = m.work
+    out
+}
+
+/// The heights of the ground around one polygon.
+struct Patch { min: [i32; 2], width: u64, height: u64, data: Buf<u16>, center_fallback: bool = false, lenient: Leniency, unset: u64 = 0 }
+
+@inline
+fn Patch.index(p: Patch, x: i32, z: i32) -> Option<u64> {
+    let a = x - p.min[0]
+    let b = z - p.min[1]
+    if a < 0 || b < 0 || a.to_u64() >= p.width || b.to_u64() >= p.height { .None } else { .Some(a.to_u64() + b.to_u64() * p.width) }
+}
+
+fn Patch.store(mut p: Patch, i: u64, value: u16) fails { Error } {
+    if value == NULL { fail .DetailHeight }
+    p.data.v[i] = value
+}
+
+fn Patch.fill(mut p: Patch, value: u16) { for i in 0..p.data.v.len() { p.data.v[i] = value } }
+
+@derive(Copy)
+struct At { x: i32, z: i32, index: u64 }
+
+fn Compact.cell_at(c: Compact, x: i32, z: i32) -> u64 fails { Error } {
+    if x < 0 || z < 0 || x >= c.grid.width.to_i32() || z >= c.grid.height.to_i32() { fail .DetailHeight }
+    x.to_u64() + z.to_u64() * c.grid.width.to_u64()
+}
+
+fn Compact.step(c: Compact, mut m: Meter, a: At, d: u64) -> Option<At> fails { Error } {
+    m.charge(1)?
+    if a.index >= c.spans.len() { fail .DetailHeight }
+    let layer = c.spans[a.index].connections[d]
+    if layer == NOT_CONNECTED { return .None }
+    let x = if d == 0 { a.x - 1 } else if d == 2 { a.x + 1 } else { a.x }
+    let z = if d == 1 { a.z + 1 } else if d == 3 { a.z - 1 } else { a.z }
+    let cell = c.cells[c.cell_at(x, z)?]
+    if layer >= cell.count { fail .DetailHeight }
+    .Some(At { x, z, index: cell.index.to_u64() + layer.to_u64() })
+}
+
+/// Copies the heights of the polygon's own region, then spreads outwards.
+fn Compact.height_patch(c: Compact, mut m: Meter, vertices: [[u16; 3]], poly: Polygon, border: u16, lenient: Leniency) -> Patch fails { Error } {
+    let w = c.grid.width.to_i32()
+    let h = c.grid.height.to_i32()
+    let xmin = w
+    let xmax: i32 = 0
+    let zmin = h
+    let zmax: i32 = 0
+    for i in 0..poly.len() {
+        m.charge(1)?
+        let v = vertices[poly.vertices[i].to_u64()]
+        xmin = std.num.min(xmin, v[0].to_i32())
+        xmax = std.num.max(xmax, v[0].to_i32())
+        zmin = std.num.min(zmin, v[2].to_i32())
+        zmax = std.num.max(zmax, v[2].to_i32())
+    }
+    xmin = std.num.max(xmin - 1, 0)
+    xmax = std.num.min(xmax + 1, w)
+    zmin = std.num.max(zmin - 1, 0)
+    zmax = std.num.min(zmax + 1, h)
+    let bs = border.to_i32()
+    if xmin >= xmax || zmin >= zmax || xmax + bs > w || zmax + bs > h { fail .DetailHeight }
+    let width = (xmax - xmin).to_u64()
+    let height = (zmax - zmin).to_u64()
+    let p = Patch { min: [xmin, zmin], width, height, data: m.filled<u16>(width * height, NULL, U16_SIZE)?, lenient }
+    let queue = buf<At>(NODE_AT)
+    let empty = true
+    if poly.zone != 0 {
+        for z in zmin..zmax {
+            for x in xmin..xmax {
+                m.charge(1)?
+                let cell = c.cells[c.cell_at(x + bs, z + bs)?]
+                for i in cell.index.to_u64()..cell.index.to_u64() + cell.count.to_u64() {
+                    m.charge(1)?
+                    let s = c.spans[i]
+                    if s.zone != poly.zone { continue }
+                    let .Some(at) = p.index(x, z) else { fail .DetailHeight }
+                    p.store(at, s.y)?
+                    empty = false
+                    let a = At { x: x + bs, z: z + bs, index: i }
+                    for d in 0..4u64 {
+                        let .Some(n) = c.step(mut m, a, d)? else { continue }
+                        if c.spans[n.index].zone != poly.zone {
+                            m.push(mut queue, a)?
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if empty { c.seed(mut m, vertices, poly, bs, mut p, mut queue)? }
+    let head: u64 = 0
+    while head < queue.v.len() {
+        m.charge(1)?
+        let a = queue.v[head]
+        head += 1
+        if head >= 256 {
+            let remain = queue.v.len() - 256
+            m.charge(remain)?
+            for i in 0..remain { queue.v[i] = queue.v[i + 256] }
+            queue.v.truncate(remain)
+            head = 0
+        }
+        for d in 0..4u64 {
+            let .Some(n) = c.step(mut m, a, d)? else { continue }
+            let .Some(at) = p.index(n.x - bs, n.z - bs) else { continue }
+            if p.data.v[at] != NULL { continue }
+            p.store(at, c.spans[n.index].y)?
+            m.push(mut queue, n)?
+        }
+    }
+    m.release(queue)
+    p
+}
+
+/// For a polygon without a region of its own: walks from the span nearest to
+/// a corner towards the middle, and starts there.
+fn Compact.seed(c: Compact, mut m: Meter, vertices: [[u16; 3]], poly: Polygon, bs: i32, mut p: Patch, mut queue: Buf<At>) fails { Error } {
+    let start: Option<At> = .None
+    let least: i32 = 65535
+    let n = poly.len()
+    for i in 0..n {
+        if least == 0 { break }
+        let v = vertices[poly.vertices[i].to_u64()]
+        for (ox, oz) in [(0i32, 0i32), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)] {
+            m.charge(1)?
+            if least == 0 { break }
+            let x = v[0].to_i32() + ox
+            let z = v[2].to_i32() + oz
+            if p.index(x, z).is_none() { continue }
+            let cell = c.cells[c.cell_at(x + bs, z + bs)?]
+            for k in cell.index.to_u64()..cell.index.to_u64() + cell.count.to_u64() {
+                m.charge(1)?
+                if least == 0 { break }
+                let d = (v[1].to_i32() - c.spans[k].y.to_i32()).abs()
+                if d < least {
+                    least = d
+                    start = .Some(At { x: x + bs, z: z + bs, index: k })
+                }
+            }
+        }
+    }
+    let .Some(first) = start else { fail .DetailHeight }
+    let cx: i32 = 0
+    let cz: i32 = 0
+    for i in 0..n {
+        m.charge(1)?
+        let v = vertices[poly.vertices[i].to_u64()]
+        cx += v[0].to_i32()
+        cz += v[2].to_i32()
+    }
+    cx = cx / n.to_i32() + bs
+    cz = cz / n.to_i32() + bs
+    queue.v.clear()
+    m.push(mut queue, first)?
+    m.charge(p.data.v.len())?
+    p.fill(0)
+    let reached = false
+    let last = first
+    while !queue.v.is_empty() {
+        let a = queue.v[queue.v.len() - 1]
+        queue.v.truncate(queue.v.len() - 1)
+        m.charge(1)?
+        last = a
+        if a.x == cx && a.z == cz {
+            reached = true
+            break
+        }
+        // The straight way is tried last, so it comes off the stack first.
+        let direct: u64 = if a.x == cx { if cz > a.z { 1 } else { 3 } } else if cx > a.x { 2 } else { 0 }
+        for k in 0..4u64 {
+            let d = if k == 3 { direct } else if k == direct { 3 } else { k }
+            let .Some(b) = c.step(mut m, a, d)? else { continue }
+            let .Some(at) = p.index(b.x - bs, b.z - bs) else { continue }
+            if p.data.v[at] != 0 { continue }
+            p.data.v[at] = 1
+            m.push(mut queue, b)?
+        }
+    }
+    if !reached && !p.lenient.center_fallback { fail .DetailHeight }
+    queue.v.clear()
+    m.push(mut queue, last)?
+    m.charge(p.data.v.len())?
+    p.fill(NULL)
+    let .Some(at) = p.index(last.x - bs, last.z - bs) else { fail .DetailHeight }
+    p.store(at, c.spans[last.index].y)?
+    p.center_fallback = !reached
+}
+
+/// The height at a point, or the nearest known one around it in rings.
+fn Patch.sample(mut p: Patch, mut m: Meter, at: [f32; 3], inverse: f32, cell_height: f32, radius: i32) -> u16 fails { Error } {
+    let ix = std.num.clamp(less(integer((at[0] * inverse + 0.01).floor())?, p.min[0])?, 0, p.width.to_i32() - 1)
+    let iz = std.num.clamp(less(integer((at[2] * inverse + 0.01).floor())?, p.min[1])?, 0, p.height.to_i32() - 1)
+    let h = p.data.v[ix.to_u64() + iz.to_u64() * p.width]
+    m.charge(1)?
+    if h != NULL { return h }
+    let x: i32 = 1
+    let z: i32 = 0
+    let dx: i32 = 1
+    let dz: i32 = 0
+    let size = radius * 2 + 1
+    let ring_end: i32 = 8
+    let ring: i32 = 16
+    let least = f32.MAX
+    for i in 0..size * size - 1 {
+        m.charge(1)?
+        let nx = ix + x
+        let nz = iz + z
+        if nx >= 0 && nz >= 0 && nx < p.width.to_i32() && nz < p.height.to_i32() {
+            let nh = p.data.v[nx.to_u64() + nz.to_u64() * p.width]
+            if nh != NULL {
+                let d = (nh.to_f32() * cell_height - at[1]).abs()
+                if d < least {
+                    h = nh
+                    least = d
+                }
+            }
+        }
+        if i + 1 == ring_end {
+            if h != NULL { break }
+            ring_end += ring
+            ring += 8
+        }
+        if x == z || (x < 0 && x == -z) || (x > 0 && x == 1 - z) {
+            let old = dx
+            dx = -dz
+            dz = old
+        }
+        x += dx
+        z += dz
+    }
+    if h == NULL {
+        if !p.lenient.unset_height { fail .DetailHeight }
+        p.unset += 1
+    }
+    h
+}
+
+fn less(a: i32, b: i32) -> i32 fails { Error } {
+    let d = a.to_i64() - b.to_i64()
+    if d < i32.MIN.to_i64() || d > i32.MAX.to_i64() { fail .Numeric }
+    d.to_i32()
+}
+
+fn dot2(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[2] * b[2] }
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = b[0] - a[0]
+    let z = b[2] - a[2]
+    (x * x + z * z).sqrt()
+}
+
+fn cross2(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 { (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]) }
+
+/// The circle through three points, seen from above.
+fn circle(a: [f32; 3], q: [f32; 3], r: [f32; 3]) -> ([f32; 3], f32) {
+    let zero: [f32; 3] = [0.0; 3]
+    let b = sub(q, a)
+    let c = sub(r, a)
+    let cp = cross2(zero, b, c)
+    if cp.abs() <= 0.000001 || cp.is_nan() { return (a, 0.0) }
+    let s0 = dot2(zero, zero)
+    let s1 = dot2(b, b)
+    let s2 = dot2(c, c)
+    let x = (s0 * (b[2] - c[2]) + s1 * (c[2] - zero[2]) + s2 * (zero[2] - b[2])) / (2.0 * cp)
+    let z = (s0 * (c[0] - b[0]) + s1 * (zero[0] - c[0]) + s2 * (b[0] - zero[0])) / (2.0 * cp)
+    ([x + a[0], 0.0 + a[1], z + a[2]], distance2([x, 0.0, z], zero))
+}
+
+/// The squared distance of a point from an edge, seen from above.
+fn segment2(pt: [f32; 3], p: [f32; 3], q: [f32; 3]) -> f32 {
+    let px = q[0] - p[0]
+    let pz = q[2] - p[2]
+    let d = px * px + pz * pz
+    let t = px * (pt[0] - p[0]) + pz * (pt[2] - p[2])
+    if d > 0.0 { t = t / d }
+    t = clamp01(t)
+    let x = p[0] + t * px - pt[0]
+    let z = p[2] + t * pz - pt[2]
+    x * x + z * z
+}
+
+fn segment3(pt: [f32; 3], p: [f32; 3], q: [f32; 3]) -> f32 {
+    let pq = sub(q, p)
+    let d = sub(pt, p)
+    let length = pq[0] * pq[0] + pq[1] * pq[1] + pq[2] * pq[2]
+    let t = pq[0] * d[0] + pq[1] * d[1] + pq[2] * d[2]
+    if length > 0.0 { t = t / length }
+    t = clamp01(t)
+    let x = p[0] + t * pq[0] - pt[0]
+    let y = p[1] + t * pq[1] - pt[1]
+    let z = p[2] + t * pq[2] - pt[2]
+    x * x + y * y + z * z
+}
+
+/// How far the point is above or below the triangle, if it is over it.
+fn triangle_height(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let v0 = sub(c, a)
+    let v1 = sub(b, a)
+    let v2 = sub(p, a)
+    let d00 = dot2(v0, v0)
+    let d01 = dot2(v0, v1)
+    let d02 = dot2(v0, v2)
+    let d11 = dot2(v1, v1)
+    let d12 = dot2(v1, v2)
+    let inv = 1.0 / (d00 * d11 - d01 * d01)
+    let u = (d11 * d02 - d01 * d12) * inv
+    let v = (d00 * d12 - d01 * d02) * inv
+    let slack: f32 = 0.0001
+    if u >= -slack && v >= -slack && u + v <= 1.0 + slack { (a[1] + v0[1] * u + v1[1] * v - p[1]).abs() } else { f32.MAX }
+}
+
+fn minimum_extent(mut m: Meter, v: [[f32; 3]]) -> f32 fails { Error } {
+    let least = f32.MAX
+    for i in 0..v.len() {
+        let next = (i + 1) % v.len()
+        let most: f32 = 0.0
+        for j in 0..v.len() {
+            m.charge(1)?
+            if j == i || j == next { continue }
+            let d = segment2(v[j], v[i], v[next])
+            if d > most { most = d }
+        }
+        if most < least { least = most }
+    }
+    finite(least.sqrt())?
+}
+
+/// The distance from the outline, negative inside.
+fn poly_distance(mut m: Meter, v: [[f32; 3]], p: [f32; 3]) -> f32 fails { Error } {
+    let least = f32.MAX
+    let inside = false
+    let n = v.len()
+    for i in 0..n {
+        m.charge(1)?
+        let a = v[i]
+        let b = v[(i + n - 1) % n]
+        if (a[2] > p[2]) != (b[2] > p[2]) { if p[0] < (b[0] - a[0]) * (p[2] - a[2]) / (b[2] - a[2]) + a[0] { inside = !inside } }
+        let d = segment2(p, b, a)
+        if d < least { least = d }
+    }
+    if inside { -least } else { least }
+}
+
+fn mesh_distance(mut m: Meter, p: [f32; 3], v: [[f32; 3]], tris: [[u32; 3]]) -> f32 fails { Error } {
+    let least = f32.MAX
+    for t in tris {
+        m.charge(1)?
+        let d = triangle_height(p, v[t[0].to_u64()], v[t[1].to_u64()], v[t[2].to_u64()])
+        if d < least { least = d }
+    }
+    if least == f32.MAX { -1.0 } else { least }
+}
+
+@derive(Copy)
+struct Sample { x: i32, z: i32, height: u16, added: bool }
+
+/// A small fixed shift, so that samples do not lie on straight lines.
+fn jitter(i: u64, by: u32) -> f32 { (i.to_u32().wrapping_mul(by) & 0xFFFF).to_f32() / 65535.0 * 2.0 - 1.0 }
+
+fn detail_polygon(mut m: Meter, input: [[f32; 3]], o: DetailOptions, radius: i32, g: Grid, mut patch: Patch) -> Local fails { Error } {
+    let count = input.len()
+    if count < 3 || count > MAX_NVP { fail .DetailTriangulation }
+    let distance = o.sample_distance
+    let error = o.maximum_error
+    let ch = g.cell_height
+    let inverse = finite(1.0 / g.cell_size)?
+    let extent = minimum_extent(mut m, input)?
+    let vertices = buf<[f32; 3]>(POINT)
+    for v in input { m.push(mut vertices, v)? }
+    let hull = buf<u32>(U64_SIZE)
+    for i in 0..count {
+        m.charge(1)?
+        let j = (i + count - 1) % count
+        refine_edge(mut m, input[j], input[i], j, o, radius, g, inverse, mut patch, mut vertices, mut hull)?
+    }
+    let tris = hull_triangles(mut m, vertices.v, hull.v, count)?
+    if extent < distance * 2.0 {
+        m.release(hull)
+        return Local { vertices: move vertices, triangles: move tris, discarded: 0 }
+    }
+    let samples = inner_samples(mut m, input, distance, radius, ch, inverse, mut patch)?
+    let discarded: u32 = 0
+    for _ in 0..samples.v.len() {
+        m.charge(1)?
+        if vertices.v.len() >= 127 { break }
+        let point: [f32; 3] = [0.0; 3]
+        let worst: f32 = 0.0
+        let best: Option<u64> = .None
+        for i in 0..samples.v.len() {
+            m.charge(1)?
+            let s = samples.v[i]
+            if s.added { continue }
+            let p = [finite(s.x.to_f32() * distance + jitter(i, 0x8DA6_B343) * g.cell_size * 0.1)?, finite(s.height.to_f32() * ch)?, finite(s.z.to_f32() * distance + jitter(i, 0xD816_3841) * g.cell_size * 0.1)?]
+            let d = mesh_distance(mut m, p, vertices.v, tris.v)?
+            if d < 0.0 { continue }
+            if d > worst {
+                worst = d
+                best = .Some(i)
+                point = p
+            }
+        }
+        if worst <= error { break }
+        let .Some(at) = best else { break }
+        samples.v[at].added = true
+        m.push(mut vertices, point)?
+        let (next, dropped) = delaunay(mut m, vertices.v, hull.v)?
+        if dropped > u32.MAX - discarded { fail .Limit }
+        discarded += dropped
+        m.release(tris)
+        tris = move next
+    }
+    if tris.v.len() > 255 { fail .DetailLimit }
+    m.release(samples)
+    m.release(hull)
+    Local { vertices: move vertices, triangles: move tris, discarded }
+}
+
+/// Adds the corners that one edge needs to follow the ground, always in the
+/// same direction, so that both sides of an edge agree.
+fn refine_edge(mut m: Meter, from: [f32; 3], to: [f32; 3], j: u64, o: DetailOptions, radius: i32, g: Grid, inverse: f32, mut patch: Patch, mut vertices: Buf<[f32; 3]>, mut hull: Buf<u32>) fails { Error } {
+    let swapped = if (from[0] - to[0]).abs() < 0.000001 { from[2] > to[2] } else { from[0] > to[0] }
+    let a = if swapped { to } else { from }
+    let b = if swapped { from } else { to }
+    let delta = sub(b, a)
+    let length = (delta[0] * delta[0] + delta[2] * delta[2]).sqrt()
+    let steps = integer((length / o.sample_distance).floor())?
+    if steps == i32.MAX { fail .Numeric }
+    let nn = std.num.min(steps + 1, 31).to_u64()
+    if vertices.v.len() + nn >= 127 {
+        if vertices.v.len() > 126 { fail .DetailLimit }
+        nn = 126 - vertices.v.len()
+    }
+    if nn == 0 { fail .DetailLimit }
+    let edge: [[f32; 3]; 33] = [[0.0; 3]; 33]
+    for k in 0..nn + 1 {
+        m.charge(1)?
+        let u = k.to_f32() / nn.to_f32()
+        let p = [finite(a[0] + delta[0] * u)?, finite(a[1] + delta[1] * u)?, finite(a[2] + delta[2] * u)?]
+        p[1] = finite(patch.sample(mut m, p, inverse, g.cell_height, radius)?.to_f32() * g.cell_height)?
+        edge[k] = p
+    }
+    let kept = buf<u64>(U64_SIZE)
+    m.push(mut kept, 0)?
+    m.push(mut kept, nn)?
+    let k: u64 = 0
+    while k + 1 < kept.v.len() {
+        m.charge(1)?
+        let c = kept.v[k]
+        let d = kept.v[k + 1]
+        let most: f32 = 0.0
+        let chosen: Option<u64> = .None
+        for i in c + 1..d {
+            m.charge(1)?
+            let x = segment3(edge[i], edge[c], edge[d])
+            if x > most {
+                most = x
+                chosen = .Some(i)
+            }
+        }
+        if most <= o.maximum_error * o.maximum_error { chosen = .None }
+        if chosen is .Some(i) {
+            m.reserve(mut kept, 1)?
+            m.charge(kept.v.len() - k)?
+            kept.v.insert(k + 1, i) catch { _ => fail .DetailLimit }
+        } else { k += 1 }
+    }
+    m.push(mut hull, j.to_u32())?
+    let n = kept.v.len()
+    for i in 1..n - 1 {
+        let id = kept.v[if swapped { n - 1 - i } else { i }]
+        m.push(mut hull, vertices.v.len().to_u32())?
+        m.push(mut vertices, edge[id])?
+    }
+    m.release(kept)
+}
+
+/// Points of a fixed grid well inside the polygon, with their heights.
+fn inner_samples(mut m: Meter, input: [[f32; 3]], distance: f32, radius: i32, ch: f32, inverse: f32, mut patch: Patch) -> Buf<Sample> fails { Error } {
+    let min = input[0]
+    let max = input[0]
+    for i in 1..input.len() {
+        m.charge(1)?
+        let v = input[i]
+        for k in 0..3u64 {
+            if v[k] < min[k] { min[k] = v[k] }
+            if v[k] > max[k] { max[k] = v[k] }
+        }
+    }
+    let x0 = integer((min[0] / distance).floor())?
+    let x1 = integer((max[0] / distance).ceil())?
+    let z0 = integer((min[2] / distance).floor())?
+    let z1 = integer((max[2] / distance).ceil())?
+    if z1 < z0 || x1 < x0 { fail .Numeric }
+    let rows = (z1.to_i64() - z0.to_i64()).to_u64()
+    let columns = (x1.to_i64() - x0.to_i64()).to_u64()
+    if columns != 0 && rows > m.most_work / columns { fail .Limit }
+    m.charge(rows * columns)?
+    let out = buf<Sample>(SAMPLE)
+    for z in z0..z1 {
+        for x in x0..x1 {
+            let p = [finite(x.to_f32() * distance)?, finite((max[1] + min[1]) * 0.5)?, finite(z.to_f32() * distance)?]
+            if poly_distance(mut m, input, p)? > -distance / 2.0 { continue }
+            let height = patch.sample(mut m, p, inverse, ch, radius)?
+            m.push(mut out, Sample { x, z, height, added: false })?
+        }
+    }
+    out
+}
+
+/// Fills the outline with triangles, always taking the shorter side.
+fn hull_triangles(mut m: Meter, v: [[f32; 3]], hull: [u32], original: u64) -> Buf<[u32; 3]> fails { Error } {
+    let n = hull.len()
+    if n < 3 { fail .DetailTriangulation }
+    let start: u64 = 0
+    let left: u64 = 1
+    let right = n - 1
+    let least = f32.MAX
+    for i in 0..n {
+        m.charge(1)?
+        if hull[i].to_u64() >= original { continue }
+        let pi = (i + n - 1) % n
+        let ni = (i + 1) % n
+        let p = v[hull[pi].to_u64()]
+        let c = v[hull[i].to_u64()]
+        let q = v[hull[ni].to_u64()]
+        let d = distance2(p, c) + distance2(c, q) + distance2(q, p)
+        if d < least {
+            start = i
+            left = ni
+            right = pi
+            least = d
+        }
+    }
+    let tris = buf<[u32; 3]>(TRIANGLE)
+    m.push(mut tris, [hull[start], hull[left], hull[right]])?
+    while (left + 1) % n != right {
+        m.charge(1)?
+        let nl = (left + 1) % n
+        let nr = (right + n - 1) % n
+        let cl = v[hull[left].to_u64()]
+        let vl = v[hull[nl].to_u64()]
+        let cr = v[hull[right].to_u64()]
+        let vr = v[hull[nr].to_u64()]
+        if distance2(cl, vl) + distance2(vl, cr) < distance2(cr, vr) + distance2(cl, vr) {
+            m.push(mut tris, [hull[left], hull[nl], hull[right]])?
+            left = nl
+        } else {
+            m.push(mut tris, [hull[left], hull[nr], hull[right]])?
+            right = nr
+        }
+    }
+    tris
+}
+
+const UNDEFINED: i32 = -1
+const HULL: i32 = -2
+
+/// An edge with the triangle on each side.
+@derive(Copy)
+struct Side { s: u32, t: u32, left: i32, right: i32 }
+
+fn Side.update(mut e: Side, s: u32, t: u32, face: i32) {
+    if e.s == s && e.t == t && e.left == UNDEFINED { e.left = face } else if e.t == s && e.s == t && e.right == UNDEFINED { e.right = face }
+}
+
+fn overlap(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> bool {
+    let a1 = cross2(a, b, d)
+    let a2 = cross2(a, b, c)
+    if !(a1 * a2 < 0.0) { return false }
+    let a3 = cross2(c, d, a)
+    let a4 = a3 + a2 - a1
+    a3 * a4 < 0.0
+}
+
+fn find_side(mut m: Meter, edges: [Side], s: u32, t: u32) -> Option<u64> fails { Error } {
+    for i in 0..edges.len() {
+        m.charge(1)?
+        let e = edges[i]
+        if (e.s == s && e.t == t) || (e.s == t && e.t == s) { return .Some(i) }
+    }
+    .None
+}
+
+fn add_side(mut m: Meter, mut edges: Buf<Side>, e: Side, most: u64) fails { Error } {
+    if edges.v.len() >= most { fail .DetailLimit }
+    if find_side(mut m, edges.v, e.s, e.t)?.is_none() { m.push(mut edges, e)? }
+}
+
+fn overlaps(mut m: Meter, points: [[f32; 3]], edges: [Side], s: u32, t: u32) -> bool fails { Error } {
+    for e in edges {
+        m.charge(1)?
+        if e.s == s || e.s == t || e.t == s || e.t == t { continue }
+        if overlap(points[e.s.to_u64()], points[e.t.to_u64()], points[s.to_u64()], points[t.to_u64()]) { return true }
+    }
+    false
+}
+
+/// Finds the third corner for the open side of an edge.
+fn facet(mut m: Meter, points: [[f32; 3]], mut edges: Buf<Side>, mut faces: i32, at: u64) fails { Error } {
+    let e = edges.v[at]
+    if e.left != UNDEFINED && e.right != UNDEFINED { return }
+    let s = if e.left == UNDEFINED { e.s } else { e.t }
+    let t = if e.left == UNDEFINED { e.t } else { e.s }
+    let ps = points[s.to_u64()]
+    let pt = points[t.to_u64()]
+    let selected: Option<u32> = .None
+    let center: [f32; 3] = [0.0; 3]
+    let radius: f32 = -1.0
+    for i in 0..points.len() {
+        m.charge(1)?
+        let u = i.to_u32()
+        if u == s || u == t { continue }
+        if !(cross2(ps, pt, points[i]) > 0.00001) { continue }
+        if !(radius < 0.0) {
+            let d = distance2(center, points[i])
+            let slack: f32 = 0.001
+            if d > radius * (1.0 + slack) { continue }
+            if !(d < radius * (1.0 - slack)) { if overlaps(mut m, points, edges.v, s, u)? || overlaps(mut m, points, edges.v, t, u)? { continue } }
+        }
+        selected = .Some(u)
+        let (c, r) = circle(ps, pt, points[i])
+        center = c
+        radius = r
+    }
+    let .Some(p) = selected else {
+        edges.v[at].update(s, t, HULL)
+        return
+    }
+    let face = faces
+    edges.v[at].update(s, t, face)
+    for (a, b) in [(p, s), (t, p)] {
+        if find_side(mut m, edges.v, a, b)? is .Some(k) { edges.v[k].update(a, b, face) } else { add_side(mut m, mut edges, Side { s: a, t: b, left: face, right: UNDEFINED }, points.len() * 10)? }
+    }
+    faces += 1
+}
+
+/// Triangles through all points within the outline, and how many incomplete
+/// ones were dropped.
+fn delaunay(mut m: Meter, points: [[f32; 3]], hull: [u32]) -> (Buf<[u32; 3]>, u32) fails { Error } {
+    let edges = buf<Side>(EDGE)
+    let n = hull.len()
+    for i in 0..n { add_side(mut m, mut edges, Side { s: hull[(i + n - 1) % n], t: hull[i], left: HULL, right: UNDEFINED }, points.len() * 10)? }
+    let faces: i32 = 0
+    let at: u64 = 0
+    while at < edges.v.len() {
+        m.charge(1)?
+        if edges.v[at].left == UNDEFINED { facet(mut m, points, mut edges, mut faces, at)? }
+        if edges.v[at].right == UNDEFINED { facet(mut m, points, mut edges, mut faces, at)? }
+        at += 1
+    }
+    if faces == 0 { fail .DetailTriangulation }
+    let records = m.filled<[i32; 3]>(faces.to_u64(), [-1, -1, -1], POINT)?
+    for e in edges.v {
+        m.charge(1)?
+        let s = e.s.to_i32()
+        let t = e.t.to_i32()
+        if e.right >= 0 { records.v[e.right.to_u64()] = joined_face(records.v[e.right.to_u64()], s, t) }
+        if e.left >= 0 { records.v[e.left.to_u64()] = joined_face(records.v[e.left.to_u64()], t, s) }
+    }
+    let discarded: u32 = 0
+    let i: u64 = 0
+    while i < records.v.len() {
+        m.charge(1)?
+        let t = records.v[i]
+        if t[0] != -1 && t[1] != -1 && t[2] != -1 {
+            i += 1
+            continue
+        }
+        discarded += 1
+        m.charge(1)?
+        let last = records.v.len() - 1
+        records.v[i] = records.v[last]
+        records.v.truncate(last)
+    }
+    if records.v.is_empty() { fail .DetailTriangulation }
+    let tris = buf<[u32; 3]>(TRIANGLE)
+    for t in records.v {
+        for k in 0..3u64 { if t[k] < 0 || t[k].to_u64() >= points.len() { fail .DetailTriangulation } }
+        m.push(mut tris, [t[0].to_u32(), t[1].to_u32(), t[2].to_u32()])?
+    }
+    m.release(records)
+    m.release(edges)
+    (tris, discarded)
+}
+
+/// Adds the edge from `a` to `b` to what is known of a triangle.
+fn joined_face(t: [i32; 3], a: i32, b: i32) -> [i32; 3] {
+    if t[0] == -1 { [a, b, t[2]] } else if t[0] == b { [t[0], t[1], a] } else if t[1] == a { [t[0], t[1], b] } else { t }
+}
