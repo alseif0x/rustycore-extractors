@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace db2_parity
+
+const CATALOGS: [db2.catalog.Catalog; 7] = [.Pinned, .Build70205, .Build70338, .Build70374, .Build70425, .Build70450, .Build70862]
+
+/// A file with one missing range.
+@derive(Copy)
+struct Holed { bytes: [u8], from: u64, to: u64 }
+
+impl db2.available.Source for Holed {
+    fn declared_bytes(s: Self) -> u64 { s.bytes.len() }
+    fn range(s: Self, offset: u64, size: u64) -> [u8] fails { db2.available.Unavailable } {
+        if offset + size > s.bytes.len() || (offset < s.to && offset + size > s.from) { fail db2.available.Unavailable {} }
+        s.bytes[offset..offset + size]
+    }
+}
+
+/// Appends one projected row in the shared output layout.
+trait Dump { fn dump(d: Self, mut o: std.bytes.Bytes) }
+
+impl Dump for db2.sources.MapFields {
+    fn dump(d: Self, mut o: std.bytes.Bytes) { o.push_u32_le(d.wdt_file_data_id.to_u32()); text(mut o, d.name); text(mut o, d.directory) }
+}
+impl Dump for db2.sources.VMapFields {
+    fn dump(d: Self, mut o: std.bytes.Bytes) {
+        o.push_u32_le(d.wdt_file_data_id.to_u32())
+        o.push_u32_le(d.parent_map_id.to_u16().to_u32())
+        text(mut o, d.name)
+        text(mut o, d.directory)
+    }
+}
+impl Dump for db2.sources.NavigationMapFields {
+    fn dump(d: Self, mut o: std.bytes.Bytes) {
+        o.push_u32_le(d.map_type.to_u32())
+        o.push_u32_le(d.instance_type.to_u8().to_u32())
+        o.push_u32_le(d.parent_map_id.to_u16().to_u32())
+        o.push_u32_le(d.cosmetic_parent_map_id.to_u16().to_u32())
+        o.push_u32_le(d.flags.to_u32())
+        o.push_u32_le(d.effective_parent().to_u16().to_u32())
+    }
+}
+impl Dump for db2.sources.GameObjectFields { fn dump(d: Self, mut o: std.bytes.Bytes) { o.push_u32_le(d.file_data_id) } }
+impl Dump for db2.sources.LiquidTypeFields {
+    fn dump(d: Self, mut o: std.bytes.Bytes) { o.push_u32_le(d.sound_bank.to_u32()); o.push_u32_le(d.material_id.to_u32()) }
+}
+impl Dump for db2.sources.LiquidMaterialFields {
+    fn dump(d: Self, mut o: std.bytes.Bytes) { o.push_u32_le(d.flags_bits); o.push_u32_le(d.lvf.to_u8().to_u32()) }
+}
+impl Dump for db2.sources.LiquidObjectFields { fn dump(d: Self, mut o: std.bytes.Bytes) { o.push_u32_le(d.liquid_type_id.to_u32()) } }
+
+fn text(mut o: std.bytes.Bytes, s: str) { o.push_u32_le(s.len().to_u32()); o.push_str(s) }
+
+fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+fn table(mut o: std.bytes.Bytes, t: db2.DecodedTable) {
+    o.push_u32_le(t.rows.len().to_u32())
+    t.rows.for_each { id, row =>
+        o.push_u32_le(id)
+        o.push_u32_le(row.fields.len().to_u32())
+        for field in row.fields {
+            o.push_u32_le(field.len().to_u32())
+            for value in field {
+                match value {
+                    .Unsigned(v) => { o.push_byte('u'); o.push_u32_le(v) }
+                    .Unsigned64(v) => { o.push_byte('U'); o.push_u64_le(v) }
+                    .Signed(v) => { o.push_byte('i'); o.push_u32_le(v.to_u32()) }
+                    .Signed64(v) => { o.push_byte('I'); o.push_u64_le(v.to_u64()) }
+                    .FloatBits(v) => { o.push_byte('f'); o.push_u32_le(v) }
+                    .Text(v) => { o.push_byte('t'); text(mut o, v) }
+                }
+            }
+        }
+    }
+}
+
+fn rows<T: Dump>(mut o: std.bytes.Bytes, list: [db2.sources.DirectRecord<T>]) {
+    o.push_u32_le(list.len().to_u32())
+    for r in list { o.push_u32_le(r.id); r.fields.dump(mut o) }
+}
+
+fn records<T: Dump>(mut o: std.bytes.Bytes, r: db2.sources.SourceRecords<T>) {
+    rows<T>(mut o, r.direct)
+    o.push_u32_le(r.copies.len().to_u32())
+    for c in r.copies { o.push_u32_le(c.new_id); o.push_u32_le(c.source_id) }
+    o.push_u32_le(r.text_used.to_u32())
+}
+
+fn coverage(mut o: std.bytes.Bytes, list: [db2.available.SectionCoverage]) {
+    o.push_u32_le(list.len().to_u32())
+    for c in list {
+        o.push_u32_le(c.ordinal)
+        o.push_u32_le(c.declared_records)
+        o.push_u32_le(c.declared_copies)
+        o.push_byte(flag(c.state == db2.available.SectionState.Admitted))
+    }
+}
+
+fn liquids<T: Dump>(mut o: std.bytes.Bytes, m: std.BTreeMap<u32, T>) {
+    o.push_u32_le(m.len().to_u32())
+    m.for_each { id, v => o.push_u32_le(id); v.dump(mut o) }
+}
+
+fn partial<T: Dump + db2.sources.Project>(mut o: std.bytes.Bytes, source: Holed, catalog: db2.catalog.Catalog) fails { db2.RecordError } {
+    let r = db2.available.read<T, Holed>(source, catalog)?
+    records<T>(mut o, r.records)
+    coverage(mut o, r.sections)
+    o.push_byte(flag(db2.available.all_admitted(r.sections)))
+}
+
+fn find(catalog: db2.catalog.Catalog, name: str) -> db2.catalog.Table fails { db2.RecordError } {
+    let .Some(t) = db2.catalog.table(catalog, name) else { fail .Schema }
+    t
+}
+
+struct Case { op: u32, catalog: u32, arg: u32, name: str, data: [u8], hole: Holed }
+
+fn run(mut o: std.bytes.Bytes, c: Case) fails { db2.RecordError } {
+    let catalog = CATALOGS[c.catalog.to_u64()]
+    match c.op {
+        0 => table(mut o, db2.read(c.data, find(catalog, c.name)?)?)
+        1 => {
+            let t = db2.read_with_direct(c.data, find(catalog, c.name)?, c.arg.to_u64())?
+            table(mut o, t)
+            o.push_u32_le(t.direct.len().to_u32())
+            t.direct.for_each { v => o.push_u32_le(v) }
+        }
+        2 => match db2.read_high_volume(c.data, catalog, c.name)? {
+            .Some(t) => table(mut o, t)
+            .None => o.push_str("none")
+        }
+        3 => db2.validate_raw(c.data, catalog, c.name)?
+        4 => db2.validate_raw_70450(c.data, c.name)?
+        5 => table(mut o, db2.read_numeric_sections(c.data, find(catalog, c.name)?, c.arg)?)
+        6 => table(mut o, db2.read_text_sections(c.data, find(catalog, c.name)?, c.arg)?)
+        7 => table(mut o, db2.read_catalog_sections(c.data, catalog, c.name, c.arg)?)
+        8 => complete(mut o, c, catalog)?
+        9 => match (c.name, c.arg) {
+            ("Map", 0) => partial<db2.sources.MapFields>(mut o, c.hole, catalog)?
+            ("Map", 1) => partial<db2.sources.VMapFields>(mut o, c.hole, catalog)?
+            ("Map", _) => partial<db2.sources.NavigationMapFields>(mut o, c.hole, catalog)?
+            ("GameObjectDisplayInfo", _) => partial<db2.sources.GameObjectFields>(mut o, c.hole, catalog)?
+            _ => o.push_str("skip")
+        }
+        _ => {
+            let f = match c.arg {
+                0 => db2.available.read_structure(c.hole, db2.available.Shape {})?
+                1 => db2.available.read_structure(c.hole, db2.available.shape(catalog, c.name))?
+                _ => db2.available.read_structure_schema_bound(c.hole, c.name)?
+            }
+            o.push_u32_le(f.tact_payload_sizes.len().to_u32())
+            for v in f.tact_payload_offsets { o.push_u32_le(v.to_u32()) }
+            for v in f.tact_payload_sizes { o.push_u32_le(v.to_u32()) }
+            coverage(mut o, f.sections)
+        }
+    }
+}
+
+fn complete(mut o: std.bytes.Bytes, c: Case, catalog: db2.catalog.Catalog) fails { db2.RecordError } {
+    match c.name {
+        "Map" => match c.arg {
+            0 => {
+                let r = db2.sources.read<db2.sources.MapFields>(c.data, catalog)?
+                records(mut o, r)
+                rows(mut o, db2.sources.terrain_maps(move r)?)
+            }
+            1 => {
+                let r = db2.sources.read<db2.sources.VMapFields>(c.data, catalog)?
+                records(mut o, r)
+                rows(mut o, db2.sources.vmap_maps(move r)?)
+            }
+            _ => records(mut o, db2.sources.read<db2.sources.NavigationMapFields>(c.data, catalog)?)
+        }
+        "GameObjectDisplayInfo" => records(mut o, db2.sources.read<db2.sources.GameObjectFields>(c.data, catalog)?)
+        "LiquidType" => {
+            let r = db2.sources.read<db2.sources.LiquidTypeFields>(c.data, catalog)?
+            records(mut o, r)
+            liquids(mut o, db2.sources.liquid_types(r)?)
+        }
+        "LiquidMaterial" => {
+            let r = db2.sources.read<db2.sources.LiquidMaterialFields>(c.data, catalog)?
+            records(mut o, r)
+            liquids(mut o, db2.sources.liquid_materials(r)?)
+        }
+        "LiquidObject" => {
+            let r = db2.sources.read<db2.sources.LiquidObjectFields>(c.data, catalog)?
+            records(mut o, r)
+            liquids(mut o, db2.sources.liquid_objects(r)?)
+        }
+        _ => o.push_str("skip")
+    }
+}
+
+/// Every schema fact of every catalog.
+fn facts(mut o: std.bytes.Bytes) {
+    for catalog in CATALOGS {
+        for name in db2.catalog.names(catalog) {
+            let .Some(t) = db2.catalog.declared(catalog, name) else { continue }
+            text(mut o, catalog.id())
+            text(mut o, name)
+            o.push_u32_le(t.file_data_id)
+            o.push_u32_le(if t.table_hash.is_some() { 1 } else { 0 })
+            o.push_u32_le(t.table_hash ?? 0)
+            o.push_u32_le(t.layout_hash)
+            o.push_u32_le(t.index.to_u32())
+            o.push_u32_le(t.parent.to_u32())
+            o.push_u32_le(t.physical.to_u32())
+            o.push_u32_le(t.fields.len().to_u32())
+            for f in t.fields {
+                o.push_byte(match f.declared { .String => 0, .NonLocalizedString => 1, .Byte => 2, .Short => 3, .Int => 4, .Long => 5, .Float => 6 })
+                o.push_byte(f.count.to_u8())
+                o.push_byte(flag(f.signed))
+            }
+            if db2.catalog.reviewed(name) is .Some(r) {
+                text(mut o, r.name)
+                o.push_u32_le(r.file_data_id)
+                o.push_u32_le(r.table_hash ?? 0)
+                o.push_u32_le(r.layout_hash)
+                o.push_u32_le(r.index.to_u32())
+                o.push_u32_le(r.physical.to_u32())
+            }
+        }
+        let p = catalog.provenance()
+        for s in [p.id, p.source_commit, p.source_blob, p.source_sha256, p.facts_sha256] { text(mut o, s) }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[0])?
+    let o = std.bytes.Bytes.new()
+    facts(mut o)
+    let at: u64 = 0
+    while at < data.len() {
+        let size = db2.word(data, at).to_u64()
+        let name_size = db2.word(data, at + 24).to_u64()
+        let start = at + 28 + name_size
+        let input = data.view_of()[start..start + size]
+        let c = Case {
+            op: db2.word(data, at + 4)
+            catalog: db2.word(data, at + 8)
+            arg: db2.word(data, at + 12)
+            name: std.bytes.to_str(data.view_of()[at + 28..start]) ?? ""
+            data: input
+            hole: Holed { bytes: input, from: db2.word(data, at + 16).to_u64(), to: db2.word(data, at + 20).to_u64() }
+        }
+        let mark = o.len()
+        match try run(mut o, c) {
+            .Ok(_) => o.push_str("ok\n")
+            .Err(e) => { o.truncate(mark); o.push_str(e.code()); o.push_byte('\n') }
+        }
+        at = start + size
+        o.push_str("#${at}\n")
+    }
+    std.sys.Fs.write(args[1], o.into_vec())?
+}

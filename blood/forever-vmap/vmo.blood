@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (vmo, vmo/convert, vmo/read).
+/// The server's `VMAP_4.E` model files: conversion from the raw intermediates
+/// and a complete reader that also checks the trees against the geometry.
+namespace vmap.vmo
+
+pub const MAGIC: [u8] = b"VMAP_4.E"
+pub const MAX_RAW_BYTES: u64 = 67_108_864
+pub const MAX_BYTES: u64 = 134_217_728
+pub const MAX_MEMORY_BYTES: u64 = 268_435_456
+pub const MAX_GROUPS: u64 = 1_000_000
+pub const MAX_VERTICES: u64 = 1_000_000
+pub const MAX_TRIANGLES: u64 = 1_000_000
+pub const MAX_LIQUID_VALUES: u64 = 1_000_000
+pub const MAX_WORK: u64 = 128_000_000
+/// What one group costs in the Rust structure `Group`.
+const GROUP_BYTES: u64 = 232
+
+/// Limits a caller can only lower.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_raw_bytes: u64 = MAX_RAW_BYTES
+    max_bytes: u64 = MAX_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+    max_groups: u64 = MAX_GROUPS
+    max_vertices: u64 = MAX_VERTICES
+    max_triangles: u64 = MAX_TRIANGLES
+    max_liquid_heights: u64 = MAX_LIQUID_VALUES
+    max_liquid_tiles: u64 = MAX_LIQUID_VALUES
+    max_work: u64 = MAX_WORK
+    bih: vmap.bih.Limits = vmap.bih.Limits {}
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLimits
+    Limit
+    Allocation
+    Framing
+    Flags
+    NonFinite
+    Bounds
+    Index
+    Liquid
+    Containment
+    RawM2(vmap.Error)
+    RawWmo(vmap.wmo.Error)
+    Bih(vmap.bih.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "vmo_invalid_limits"
+        .Limit => "vmo_policy_limit"
+        .Allocation => "vmo_allocation"
+        .Framing => "vmo_framing"
+        .Flags => "vmo_model_flags"
+        .NonFinite => "vmo_nonfinite"
+        .Bounds => "vmo_bounds"
+        .Index => "vmo_index"
+        .Liquid => "vmo_liquid"
+        .Containment => "vmo_bih_containment"
+        .RawM2(_) => "vmo_raw_m2"
+        .RawWmo(_) => "vmo_raw_wmo"
+        .Bih(_) => "vmo_bih"
+    }
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    l.bih.validate() catch { _ => fail .InvalidLimits }
+    if l.max_raw_bytes > MAX_RAW_BYTES || l.max_bytes > MAX_BYTES || l.max_memory_bytes > MAX_MEMORY_BYTES || l.max_groups > MAX_GROUPS
+        || l.max_vertices > MAX_VERTICES || l.max_triangles > MAX_TRIANGLES || l.max_liquid_heights > MAX_LIQUID_VALUES
+        || l.max_liquid_tiles > MAX_LIQUID_VALUES || l.max_work > MAX_WORK { fail .InvalidLimits }
+}
+
+/// The tree limits left after `resident` bytes and `used_work` steps.
+fn Limits.tree(l: Limits, resident: u64, used_work: u64) -> vmap.bih.Limits fails { Error } {
+    if resident > l.max_memory_bytes || used_work > l.max_work { fail .Limit }
+    let t = l.bih
+    t.max_memory_bytes = std.num.min(l.bih.max_memory_bytes, l.max_memory_bytes - resident)
+    t.max_work = std.num.min(l.bih.max_work, l.max_work - used_work)
+    t
+}
+
+@derive(Copy, Eq)
+pub struct Stats {
+    groups: u64 = 0
+    vertices: u64 = 0
+    triangles: u64 = 0
+    liquid_groups: u64 = 0
+    bytes: u64 = 0
+    resident_bytes: u64 = 0
+    peak_bytes: u64 = 0
+    build_work: u64 = 0
+}
+
+pub struct Model { bytes: std.bytes.Bytes, stats: Stats }
+
+struct Memory { live: u64, peak: u64, cap: u64 }
+
+fn Memory.observe(mut m: Memory, temporary: u64) fails { Error } {
+    if m.live + temporary > m.cap { fail .Limit }
+    m.peak = std.num.max(m.peak, m.live + temporary)
+}
+
+fn Memory.grow(mut m: Memory, old: u64, new: u64) fails { Error } {
+    if new <= old { return }
+    m.observe(new)?
+    m.live = m.live - old + new
+}
+
+/// One group of either raw form.
+@derive(Copy)
+struct Mesh { bounds: [u32; 6], flags: u32, id: u32, vertices: [u8], indices: [u8], liquid: Option<vmap.wmo.RawLiquid> }
+
+pub fn convert_m2(raw: vmap.RawM2, limits: Limits) -> Model fails { Error } {
+    limits.validate()?
+    let r = vmap.RawM2.parse(raw.bytes, vmap.Limits { max_input_bytes: limits.max_raw_bytes, max_vertices: limits.max_vertices, max_indices: limits.max_triangles * 3 }) catch { e => fail .RawM2(e) }
+    convert([Mesh { bounds: r.bounds, flags: 0, id: 0, vertices: r.vertices, indices: r.indices, liquid: .None }], 1, 0, limits)?
+}
+
+pub fn convert_wmo(raw: vmap.wmo.RawWmo, limits: Limits) -> Model fails { Error } {
+    limits.validate()?
+    let r = vmap.wmo.RawWmo.parse(raw.bytes, vmap.wmo.ConversionLimits {
+        source: vmap.wmo.Limits { max_input_bytes: limits.max_raw_bytes, max_groups: limits.max_groups, max_vertices: limits.max_vertices, max_indices: limits.max_triangles * 3 }
+        max_raw_bytes: limits.max_raw_bytes
+    }) catch { e => fail .RawWmo(e) }
+    let meshes: Vec<Mesh> = []
+    let at: u64 = 0
+    while r.group_at(mut at) is .Some(g) {
+        meshes.push(Mesh { bounds: g.bounds, flags: g.flags, id: g.id, vertices: g.vertices, indices: g.indices, liquid: g.liquid })
+    }
+    convert(meshes, 0, r.root_id, limits)?
+}
+
+struct Writer { o: std.bytes.Bytes, capacity: u64, memory: Memory, limits: Limits, work: u64 }
+
+/// Grows the output as the Rust writer does, so the reported peak agrees.
+fn Writer.ensure(mut w: Writer, size: u64) fails { Error } {
+    let needed = w.o.len() + size
+    if needed > w.limits.max_bytes { fail .Limit }
+    if needed > w.capacity {
+        let next = std.num.min(std.num.max(needed, w.capacity * 2), w.limits.max_bytes)
+        w.memory.grow(w.capacity, next)?
+        w.capacity = next
+    }
+}
+
+fn Writer.array(mut w: Writer, tag: [u8], count: u64) {
+    w.o.push_bytes(tag)
+    w.o.push_u32_le((4 + count * 12).to_u32())
+    w.o.push_u32_le(count.to_u32())
+}
+
+fn Writer.tree(mut w: Writer, boxes: [vmap.bih.Bounds], leaf: u32) -> vmap.bih.Bih fails { Error } {
+    let limits = w.limits.tree(w.memory.live, w.work)?
+    let t = vmap.bih.build(boxes, leaf, limits) catch { e => fail .Bih(e) }
+    w.memory.observe(t.stats.peak_bytes)?
+    w.memory.live += t.stats.resident_bytes
+    w.work += t.stats.build_work
+    t
+}
+
+fn bounds(bits: [u32; 6]) -> vmap.bih.Bounds fails { Error } {
+    vmap.bih.Bounds.from_bits(bits) catch { e => fail .Bih(e) }
+}
+
+/// The box of one triangle. On equal signed zeros the later point wins.
+fn triangle_bounds(vertices: [u8], triangles: [u8], index: u64) -> vmap.bih.Bounds fails { Error } {
+    let out: [u32; 6] = [0; 6]
+    for k in 0..3u64 {
+        let p = vmap.three(vertices, vmap.word(triangles, index * 12 + k * 4).to_u64() * 12)
+        for axis in 0..3u64 {
+            if k == 0 || f32.from_bits(p[axis]) <= f32.from_bits(out[axis]) { out[axis] = p[axis] }
+            if k == 0 || f32.from_bits(p[axis]) >= f32.from_bits(out[axis + 3]) { out[axis + 3] = p[axis] }
+        }
+    }
+    bounds(out)?
+}
+
+fn convert(meshes: [Mesh], flags: u32, root: u32, limits: Limits) -> Model fails { Error } {
+    let count = meshes.len()
+    if count > limits.max_groups { fail .Limit }
+    let w = Writer { o: std.bytes.Bytes.new(), capacity: 0, memory: Memory { live: 0, peak: 0, cap: limits.max_memory_bytes }, limits, work: 0 }
+    w.memory.grow(0, count * 24)?
+    let group_boxes = Vec.with_capacity<vmap.bih.Bounds>(count)
+    w.ensure(if count == 0 { 24 } else { 32 })?
+    w.o.push_bytes(MAGIC)
+    w.o.push_bytes(b"WMOD")
+    for v in [8u32, flags, root] { w.o.push_u32_le(v) }
+    if count != 0 {
+        w.o.push_bytes(b"GMOD")
+        w.o.push_u32_le(count.to_u32())
+    }
+    for m in meshes {
+        group_boxes.push(bounds(m.bounds)?)
+        let liquid = liquid_size(m.liquid, limits)?
+        let vertices = m.vertices.len() / 12
+        let triangles = m.indices.len() / 12
+        if vertices > limits.max_vertices || triangles > limits.max_triangles { fail .Limit }
+        if vertices == 0 {
+            // An empty group ends here and loses its liquid, as in the original.
+            w.ensure(44)?
+            w.group_header(m)
+            w.array(b"VERT", 0)
+            continue
+        }
+        w.memory.grow(0, triangles * 24)?
+        let boxes = Vec.with_capacity<vmap.bih.Bounds>(triangles)
+        for i in 0..triangles { boxes.push(triangle_bounds(m.vertices, m.indices, i)?) }
+        let tree = w.tree(boxes, 3)?
+        w.memory.live -= triangles * 24
+        w.ensure(68 + m.vertices.len() + m.indices.len() + tree.bytes.len() + liquid)?
+        w.group_header(m)
+        w.array(b"VERT", vertices)
+        w.o.push_bytes(m.vertices)
+        w.array(b"TRIM", triangles)
+        w.o.push_bytes(m.indices)
+        w.o.push_bytes(b"MBIH")
+        w.o.push_bytes(tree.bytes)
+        w.memory.live -= tree.stats.resident_bytes
+        w.o.push_bytes(b"LIQU")
+        w.o.push_u32_le(liquid.to_u32())
+        if m.liquid is .Some(l) { w.write_liquid(l, m.bounds[5]) }
+    }
+    if count != 0 {
+        let tree = w.tree(group_boxes, 1)?
+        w.ensure(4 + tree.bytes.len())?
+        w.o.push_bytes(b"GBIH")
+        w.o.push_bytes(tree.bytes)
+        w.memory.live -= tree.stats.resident_bytes
+    }
+    w.memory.live -= count * 24
+    if w.memory.live > limits.max_memory_bytes { fail .Limit }
+    let rest = limits
+    rest.max_memory_bytes = limits.max_memory_bytes - w.memory.live
+    let stats = View.parse(w.o, rest)?.stats
+    w.memory.observe(stats.peak_bytes)?
+    stats.resident_bytes = w.capacity
+    stats.peak_bytes = w.memory.peak
+    stats.build_work = w.work
+    let Writer { o, .. } = move w
+    Model { bytes: move o, stats }
+}
+
+fn Writer.group_header(mut w: Writer, m: Mesh) {
+    for v in m.bounds { w.o.push_u32_le(v) }
+    w.o.push_u32_le(m.flags)
+    w.o.push_u32_le(m.id)
+}
+
+fn liquid_size(liquid: Option<vmap.wmo.RawLiquid>, limits: Limits) -> u64 fails { Error } {
+    let .Some(l) = liquid else { return 0 }
+    if l.header.is_none() {
+        if limits.max_liquid_heights == 0 { fail .Limit }
+        return 28
+    }
+    if l.heights.len() / 4 > limits.max_liquid_heights || l.tiles.len() > limits.max_liquid_tiles { fail .Limit }
+    24 + l.heights.len() + l.tiles.len()
+}
+
+fn Writer.write_liquid(mut w: Writer, l: vmap.wmo.RawLiquid, flat_height: u32) {
+    if l.header is .Some(h) {
+        w.o.push_bytes(h[8..28])
+        w.o.push_u32_le(l.type_id)
+        w.o.push_bytes(l.heights)
+        w.o.push_bytes(l.tiles)
+    } else {
+        // Without surface data the liquid is flat at the top of the group.
+        for v in [0u32, 0, 0, 0, 0, l.type_id, flat_height] { w.o.push_u32_le(v) }
+    }
+}
+
+@derive(Copy)
+pub struct Liquid { dimensions: [u32; 2], corner: [u32; 3], type_id: u32, heights: [u8], tiles: [u8] }
+
+@derive(Copy)
+pub struct Group {
+    bounds: [u32; 6]
+    flags: u32
+    id: u32
+    vertices: [u8]
+    triangles: [u8]
+    mesh_bih: Option<vmap.bih.View>
+    liquid: Option<Liquid>
+}
+
+/// A model that passed every check; the geometry stays in the input bytes.
+pub struct View { bytes: [u8], flags: u32, root: u32, groups: Vec<Group>, group_bih: Option<vmap.bih.View>, stats: Stats }
+
+pub fn View.parse(b: [u8], limits: Limits) -> View fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_bytes { fail .Limit }
+    let at: u64 = 0
+    if take(b, mut at, 8)? != MAGIC || take(b, mut at, 4)? != b"WMOD" || take_word(b, mut at)? != 8 { fail .Framing }
+    let flags = take_word(b, mut at)?
+    let root = take_word(b, mut at)?
+    if flags > 1 { fail .Flags }
+    let stats = Stats { bytes: b.len() }
+    if at == b.len() { return View { bytes: b, flags, root, groups: [], group_bih: .None, stats } }
+    if take(b, mut at, 4)? != b"GMOD" { fail .Framing }
+    let count = take_word(b, mut at)?.to_u64()
+    if count == 0 { fail .Framing }
+    if count > limits.max_groups { fail .Limit }
+    // Refuse impossible counts before reserving space for them.
+    if count * 44 + 48 > b.len() - at { fail .Framing }
+    let memory = Memory { live: 0, peak: 0, cap: limits.max_memory_bytes }
+    memory.grow(0, count * GROUP_BYTES)?
+    let groups = Vec.with_capacity<Group>(count)
+    for _ in 0..count {
+        let g = read_group(b, mut at, limits, mut memory)?
+        stats.vertices += g.vertices.len() / 12
+        stats.triangles += g.triangles.len() / 12
+        if g.liquid.is_some() { stats.liquid_groups += 1 }
+        groups.push(g)
+    }
+    let tree = read_tree(b, mut at, b"GBIH", count, limits, mut memory)?
+    if at != b.len() { fail .Framing }
+    containment(tree, Boxes.Groups(groups))?
+    stats.groups = count
+    stats.resident_bytes = memory.live
+    stats.peak_bytes = memory.peak
+    View { bytes: b, flags, root, groups: move groups, group_bih: .Some(tree), stats }
+}
+
+fn take(b: [u8], mut at: u64, size: u64) -> [u8] fails { Error } {
+    if size > b.len() - at { fail .Framing }
+    let start = at
+    at += size
+    b[start..start + size]
+}
+
+fn take_word(b: [u8], mut at: u64) -> u32 fails { Error } { vmap.word(take(b, mut at, 4)?, 0) }
+
+fn take_array(b: [u8], mut at: u64, tag: [u8], cap: u64) -> [u8] fails { Error } {
+    if take(b, mut at, 4)? != tag { fail .Framing }
+    let size = take_word(b, mut at)?.to_u64()
+    let count = take_word(b, mut at)?.to_u64()
+    if count > cap { fail .Limit }
+    if size != 4 + count * 12 { fail .Framing }
+    take(b, mut at, count * 12)?
+}
+
+fn read_group(b: [u8], mut at: u64, limits: Limits, mut memory: Memory) -> Group fails { Error } {
+    let box = vmap.six(take(b, mut at, 24)?, 0)
+    let _ = bounds(box)?
+    let flags = take_word(b, mut at)?
+    let id = take_word(b, mut at)?
+    let vertices = take_array(b, mut at, b"VERT", limits.max_vertices)?
+    if !vmap.all_finite(vertices) { fail .NonFinite }
+    if vertices.is_empty() { return Group { bounds: box, flags, id, vertices, triangles: vertices, mesh_bih: .None, liquid: .None } }
+    let triangles = take_array(b, mut at, b"TRIM", limits.max_triangles)?
+    let count = vertices.len() / 12
+    for i in 0..triangles.len() / 4 { if vmap.word(triangles, i * 4).to_u64() >= count { fail .Index } }
+    let tree = read_tree(b, mut at, b"MBIH", triangles.len() / 12, limits, mut memory)?
+    containment(tree, Boxes.Mesh(vertices, triangles))?
+    if take(b, mut at, 4)? != b"LIQU" { fail .Framing }
+    let size = take_word(b, mut at)?.to_u64()
+    let liquid: Option<Liquid> = if size == 0 { .None } else { .Some(read_liquid(take(b, mut at, size)?, limits)?) }
+    Group { bounds: box, flags, id, vertices, triangles, mesh_bih: .Some(tree), liquid }
+}
+
+fn read_liquid(b: [u8], limits: Limits) -> Liquid fails { Error } {
+    let at: u64 = 0
+    // Field by field, because a cut-off part is reported before a bad value.
+    let dimensions = [take_word(b, mut at)?, take_word(b, mut at)?]
+    let corner = vmap.three(take(b, mut at, 12)?, 0)
+    for v in corner { if !vmap.finite(v) { fail .NonFinite } }
+    let type_id = take_word(b, mut at)?
+    let x = dimensions[0].to_u64()
+    let y = dimensions[1].to_u64()
+    // Either a grid or a single flat height; the server cannot copy other shapes.
+    if (x == 0) != (y == 0) { fail .Liquid }
+    let flat = x == 0
+    let heights = if flat { 1 } else { product(x + 1, y + 1)? }
+    let tiles = if flat { 0 } else { product(x, y)? }
+    if heights > limits.max_liquid_heights || tiles > limits.max_liquid_tiles { fail .Limit }
+    let height_bytes = take(b, mut at, heights * 4)?
+    if !vmap.all_finite(height_bytes) { fail .NonFinite }
+    let tile_bytes = take(b, mut at, tiles)?
+    if at != b.len() { fail .Liquid }
+    Liquid { dimensions, corner, type_id, heights: height_bytes, tiles: tile_bytes }
+}
+
+fn product(a: u64, b: u64) -> u64 fails { Error } { a.checked_mul(b) catch { _ => fail .Limit } }
+
+fn read_tree(b: [u8], mut at: u64, tag: [u8], count: u64, limits: Limits, mut memory: Memory) -> vmap.bih.View fails { Error } {
+    if take(b, mut at, 4)? != tag { fail .Framing }
+    let tail = b[at..]
+    let words = word_in(tail, 24)?.to_u64()
+    if words > limits.bih.max_tree_words { fail .Limit }
+    let count_at = 28 + words * 4
+    let objects = word_in(tail, count_at)?.to_u64()
+    if objects > limits.bih.max_primitives { fail .Limit }
+    let body = take(b, mut at, count_at + 4 + objects * 4)?
+    let tree_limits = limits.tree(memory.live, 0)?
+    let view = vmap.bih.View.parse(body, count, tree_limits) catch { e => fail .Bih(e) }
+    memory.observe(view.stats.peak_bytes)?
+    view
+}
+
+fn word_in(b: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4 > b.len() { fail .Framing }
+    vmap.word(b, at)
+}
+
+/// Where the boxes under a tree come from.
+@derive(Copy)
+enum Boxes { Groups([Group]), Mesh([u8], [u8]) }
+
+fn box_at(boxes: Boxes, index: u64) -> vmap.bih.Box fails { Error } {
+    let found = match boxes {
+        .Groups(g) => bounds(g[index].bounds)?
+        .Mesh(vertices, triangles) => triangle_bounds(vertices, triangles, index)?
+    }
+    vmap.bih.box_of(found.bits)
+}
+
+/// Every node must contain what lies under it. Signed zeros count as equal.
+fn containment(tree: vmap.bih.View, boxes: Boxes) fails { Error } {
+    if tree.stats.primitive_count == 0 { return }
+    let actual = node_box(tree, 0, boxes)?
+    let outer = vmap.bih.box_of(tree.bounds)
+    for axis in 0..3u64 {
+        if actual.v[axis] < outer.v[axis] || actual.v[axis + 3] > outer.v[axis + 3] { fail .Containment }
+    }
+}
+
+fn node_box(tree: vmap.bih.View, node: u64, boxes: Boxes) -> vmap.bih.Box fails { Error } {
+    let header = vmap.word(tree.tree, node * 4)
+    let first = vmap.word(tree.tree, node * 4 + 4)
+    let axis = (header >> 30).to_u64()
+    let offset = (header & 0x1FFF_FFFF).to_u64()
+    if axis == 3 {
+        let out = box_at(boxes, vmap.word(tree.objects, offset * 4).to_u64())?
+        for slot in offset + 1..offset + first.to_u64() { out = merge(out, box_at(boxes, vmap.word(tree.objects, slot * 4).to_u64())?) }
+        return out
+    }
+    let low = f32.from_bits(first)
+    let second = vmap.word(tree.tree, node * 4 + 8)
+    let high = f32.from_bits(second)
+    if header & 0x2000_0000 != 0 {
+        let child = node_box(tree, offset, boxes)?
+        if child.v[axis] < low || child.v[axis + 3] > high { fail .Containment }
+        return child
+    }
+    let has_left = first != 0xFF80_0000
+    let has_right = second != 0x7F80_0000
+    if !has_right {
+        let child = node_box(tree, offset, boxes)?
+        if child.v[axis + 3] > low { fail .Containment }
+        return child
+    }
+    if has_left {
+        let left = node_box(tree, offset, boxes)?
+        if left.v[axis + 3] > low { fail .Containment }
+        let right = node_box(tree, offset + 3, boxes)?
+        if right.v[axis] < high { fail .Containment }
+        return merge(left, right)
+    }
+    let right = node_box(tree, offset + 3, boxes)?
+    if right.v[axis] < high { fail .Containment }
+    right
+}
+
+fn merge(a: vmap.bih.Box, b: vmap.bih.Box) -> vmap.bih.Box {
+    let out = a
+    for axis in 0..3u64 {
+        if b.v[axis] < out.v[axis] { out.v[axis] = b.v[axis] }
+        if b.v[axis + 3] > out.v[axis + 3] { out.v[axis + 3] = b.v[axis + 3] }
+    }
+    out
+}

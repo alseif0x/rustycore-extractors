@@ -1,0 +1,8 @@
+/// Runs `forever-db2` over a case file, for a byte comparison with the Rust crate.
+Package {
+    name: "db2-parity"
+    src: "."
+    entry: "db2_parity.main"
+    caps: [.Fs, .Env]
+    deps: [Dep { name: "forever-db2", caps: [] }]
+}

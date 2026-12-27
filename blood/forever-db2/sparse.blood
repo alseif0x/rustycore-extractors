@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2
+
+@derive(Copy)
+priv struct Slot { size: u64, significant: u32 }
+
+/// Reads a sparse file with catalog ids, inline text and at most one section.
+/// `raw_parents` admits an appended parent block, and then checks framing only.
+pub fn read_sparse(data: [u8], meta: Metadata, table: db2.catalog.Table, direct: Option<u64>, limits: Limits, raw_parents: bool) -> DecodedTable fails { RecordError } {
+    let h = meta.header
+    let mode: TextMode = if raw_parents { .Opaque } else { .Strict }
+    let appended = raw_parents && table.parent >= 0 && table.parent.to_u64() == table.physical
+    if (table.parent >= 0 && !appended) || table.index >= 0 { fail .Unsupported }
+    for i in 0..table.physical { if table.fields[i].count == 0 || table.fields[i].bits == 64 { fail .Unsupported } }
+    if raw_parents && !appended { fail .Unsupported }
+    if h.parent_lookup_count > 1 { fail .Unsupported }
+    if h.parent_lookup_count != 0 && !appended { fail .Schema }
+    if meta.sections.len() > 1 || h.string_table_size != 0 || h.common_data_size != 0 || h.pallet_data_size != 0 { fail .Unsupported }
+    if h.record_count > 100_000 { fail .Limit }
+    let count = h.record_count.to_u64()
+    let row_values = table.values()
+    if count * row_values > 1_000_000 { fail .Limit }
+    if h.min_id > h.max_id { fail .Bounds }
+    if h.max_id == std.u32.MAX { fail .Id }
+    let extent = h.max_id + 1
+    let primitive = HEADER_SIZE + meta.sections.len() * SECTION_SIZE
+    let primitive_end = primitive + h.field_count.to_u64() * 4
+    if primitive_end > data.len() { fail .Bounds }
+    let slots: Vec<Slot> = []
+    for i in 0..table.physical {
+        let unused = half_at(data, primitive + i * 4)?.to_i16()
+        if unused < 0 || unused > 31 { fail .Column }
+        let field = table.fields[i]
+        // Bytes and shorts are read at their own width, so their slots must match it.
+        let wanted: i16 = match field.kind {
+            .Text | .Float => 0
+            _ => match field.bits { 8 => 24, 16 => 16, _ => unused }
+        }
+        if unused != wanted { fail .Column }
+        slots.push(Slot { size: 4 - (unused / 8).to_u64(), significant: 32 - unused.to_u32() })
+    }
+    let out = DecodedTable.new()
+    if meta.sections.is_empty() {
+        if h.record_count != 0 || h.column_meta_size != 0 || h.parent_lookup_count != 0 { fail .Unsupported }
+        if data.len() != primitive_end { fail .Bounds }
+        return out
+    }
+    let s = meta.sections[0]
+    if s.tact_declared || s.string_table_size != 0 || (h.parent_lookup_count == 0 && s.parent_lookup_data_size != 0) { fail .Unsupported }
+    if s.copy_table_count > 100_000 { fail .Limit }
+    if s.record_count != h.record_count || s.catalog_data_count != h.record_count { fail .Bounds }
+    if h.column_meta_size != 0 && h.column_meta_size.to_u64() != h.total_field_count.to_u64() * 24 { fail .Column }
+    let payload = primitive_end + h.column_meta_size.to_u64()
+    if payload > data.len() { fail .Bounds }
+    if h.column_meta_size != 0 {
+        for i in 0..table.physical {
+            let at = primitive_end + i * 24
+            if word_at(data, at + 4)? != 0 || word_at(data, at + 8)? != 0 { fail .Unsupported }
+        }
+    }
+    let catalog = s.catalog_data_offset.to_u64()
+    if s.file_offset.to_u64() != payload || catalog < payload || catalog > data.len() { fail .Bounds }
+    // Ids, copies, six-byte {offset, size} entries, then a second id table that the reference ignores.
+    if s.id_table_size.to_u64() != count * 4 { fail .Id }
+    let copies_at = catalog + count * 4
+    let entries = copies_at + s.copy_table_count.to_u64() * 8
+    let end = entries + count * 6 + count * 4
+    let budget = Budget { used: 0, limit: limits.text }
+    for i in 0..count {
+        let id = word_at(data, catalog + i * 4)?
+        if id >= extent || out.rows.contains(id) { fail .Id }
+        let at = word_at(data, entries + i * 6)?.to_u64()
+        let size = half_at(data, entries + i * 6 + 4)?.to_u64()
+        if at < payload || at + size > catalog || size == 0 { fail .Bounds }
+        let row = sparse_row(data[at..at + size], table, slots, mode, mut budget)?
+        if direct is .Some(field) { let _ = out.direct.insert(unsigned(row.fields[field])?) }
+        out.rows.insert(id, move row)
+    }
+    let pairs = s.copy_table_count.to_u64()
+    if copies_at + pairs * 8 > data.len() {
+        // The complete pairs that fit still apply, and can fail first, as in the reference order.
+        pairs = (data.len() - std.num.min(copies_at, data.len())) / 8
+        replay(mut out.rows, read_copies(data, copies_at, pairs), extent, table, count * row_values, row_values, 1_000_000, mut budget)?
+        fail .Bounds
+    }
+    replay(mut out.rows, read_copies(data, copies_at, pairs), extent, table, count * row_values, row_values, 1_000_000, mut budget)?
+    let parent_bytes: u64 = 0
+    if h.parent_lookup_count == 1 {
+        if s.parent_lookup_data_size < 12 { fail .Bounds }
+        let parents = word_at(data, end)?
+        if parents > 100_000 { fail .Limit }
+        parent_bytes = 12 + parents.to_u64() * 8
+    }
+    if s.parent_lookup_data_size.to_u64() != parent_bytes || end + parent_bytes != data.len() { fail .Bounds }
+    out
+}
+
+/// Fields follow each other without padding; bytes after the last one are ignored.
+priv fn sparse_row(raw: [u8], table: db2.catalog.Table, slots: [Slot], mode: TextMode, mut budget: Budget) -> Row fails { RecordError } {
+    let at: u64 = 0
+    let fields = Vec.with_capacity<Vec<Value>>(table.fields.len())
+    for i in 0..table.physical {
+        let field = table.fields[i]
+        let slot = slots[i]
+        let values = Vec.with_capacity<Value>(field.count)
+        for _ in 0..field.count {
+            if field.kind == db2.catalog.Kind.Text {
+                let .Some(size) = std.bytes.find_byte_opt(raw[at..], 0) else { fail .String }
+                budget.charge(size)?
+                values.push(.Text(text_of(raw[at..at + size], mode)?))
+                at += size + 1
+                continue
+            }
+            if slot.size > raw.len() - at { fail .Bounds }
+            let bits: u32 = 0
+            for b in 0..slot.size { bits = bits | (raw[at + b].to_u32() << (b * 8).to_u32()) }
+            at += slot.size
+            let drop = 32 - slot.significant
+            values.push(match field.kind {
+                .Signed => .Signed((bits << drop).to_i32() >> drop.to_i32())
+                .Unsigned => .Unsigned(if field.bits == 32 { bits & (std.u32.MAX >> drop) } else { bits })
+                _ => .FloatBits(bits)
+            })
+        }
+        fields.push(move values)
+    }
+    Row { fields: move fields }
+}

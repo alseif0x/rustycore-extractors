@@ -1,0 +1,7 @@
+/// Bounded WDC5 table readers and pinned schema catalogs. No CASC and no native code.
+Package {
+    name: "forever-db2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

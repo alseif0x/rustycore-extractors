@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2
+
+pub const MAX_FILE_BYTES: u64 = 16_777_216
+/// Cumulative text bytes in one decode. Overwritten rows are not refunded.
+pub const TEXT_LIMIT: u64 = 67_108_864
+pub const MAX_REGULAR_SECTIONS: u32 = 16
+
+pub enum Value {
+    Unsigned(u32)
+    /// Kept apart so that a wide value is never cut to 32 bits.
+    Unsigned64(u64)
+    Signed(i32)
+    Signed64(i64)
+    FloatBits(u32)
+    Text(str)
+}
+
+/// A decoded row: one list of values per field.
+pub struct Row { pub fields: Vec<Vec<Value>> }
+
+pub struct DecodedTable {
+    pub rows: std.BTreeMap<u32, Row>
+    /// Original values of the requested field, before any copy replaced a row.
+    pub direct: std.BTreeSet<u32>
+}
+
+pub fn DecodedTable.new() -> DecodedTable {
+    DecodedTable { rows: std.BTreeMap.new<u32, Row>(), direct: std.BTreeSet.new<u32>() }
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub records: u32 = 100_000
+    pub copies: u32 = 100_000
+    pub parents: u32 = 100_000
+    pub values: u64 = 1_000_000
+    pub text: u64 = 67_108_864
+}
+
+pub const HIGH_VOLUME: Limits = Limits { records: 160_000, parents: 160_000, values: 1_250_000 }
+
+/// The higher limits, for three named tables of the reviewed build catalogs.
+pub fn high_volume(catalog: db2.catalog.Catalog, name: str) -> Option<Limits> {
+    match catalog {
+        .Build70205 | .Build70338 | .Build70374 | .Build70450 => {
+            if name == "ManifestInterfaceData" || name == "ModelFileData" || name == "WMOMinimapTexture" {
+                return .Some(HIGH_VOLUME)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TextMode {
+    /// Text must be UTF-8 and is returned.
+    Strict
+    /// Only framing is checked; no text is returned.
+    Opaque
+}
+
+pub struct Budget {
+    pub used: u64
+    pub limit: u64
+}
+
+pub fn Budget.charge(mut b: Budget, bytes: u64) fails { RecordError } {
+    if bytes > b.limit - b.used { fail .Limit }
+    b.used += bytes
+}
+
+/// Where a decoder finds text, by offset in the joined string tables.
+pub trait Pool {
+    fn text(p: Self, at: u64, mode: TextMode, mut budget: Budget) -> str fails { RecordError }
+}
+
+@derive(Copy)
+pub struct Flat { pub bytes: [u8] }
+
+impl Pool for Flat {
+    fn text(p: Self, at: u64, mode: TextMode, mut budget: Budget) -> str fails { RecordError } {
+        if at >= p.bytes.len() { fail .String }
+        let tail = p.bytes[at..]
+        let .Some(size) = std.bytes.find_byte_opt(tail, 0) else { fail .String }
+        budget.charge(size)?
+        text_of(tail[..size], mode)?
+    }
+}
+
+pub fn text_of(bytes: [u8], mode: TextMode) -> str fails { RecordError } {
+    if mode == TextMode.Opaque { return "" }
+    std.bytes.to_str(bytes) catch { _ => fail .String }
+}
+
+/// Takes physical rows one by one, before ids are checked or copies applied.
+pub trait Sink {
+    /// False keeps ordinary logical rows instead.
+    fn physical(s: Self) -> bool
+    /// True when a null text pointer in this field is an error.
+    fn requires_text(s: Self, field: u64) -> bool
+    fn push(mut s: Self, id: u32, move row: Row) fails { RecordError }
+}
+
+@derive(Copy)
+pub struct NoSink {}
+
+impl Sink for NoSink {
+    fn physical(s: Self) -> bool { false }
+    fn requires_text(s: Self, field: u64) -> bool { false }
+    fn push(mut s: Self, id: u32, move row: Row) fails { RecordError } { fail .Schema }
+}
+
+/// The parts of a file that every row of it shares.
+pub struct Frame {
+    pub header: Header
+    pub table: db2.catalog.Table
+    pub columns: Vec<Column>
+    /// Rows in the whole file; text offsets count from their end.
+    pub rows: u64
+}
+
+/// Decodes every field of one record, including ones the caller ignores.
+pub fn Frame.row<P: Pool, S: Sink>(f: Frame, raw: [u8], id: u32, ordinal: u64, pool: P, sink: S, mode: TextMode, mut budget: Budget) -> Row fails { RecordError } {
+    let size = f.header.record_size.to_u64()
+    let fields = Vec.with_capacity<Vec<Value>>(f.table.fields.len())
+    for i in 0..f.table.physical {
+        let field = f.table.fields[i]
+        let values = Vec.with_capacity<Value>(field.count)
+        for array in 0..field.count {
+            let bits = f.columns[i].bits(raw, f.header.packed_data_offset, id, array, field.bits, field.count)?
+            if field.kind != db2.catalog.Kind.Text {
+                values.push(number(field, bits))
+                continue
+            }
+            if f.columns[i].compression != 0 { fail .Column }
+            if bits == 0 {
+                if sink.requires_text(i) { fail .String }
+                values.push(.Text(""))
+                continue
+            }
+            // A text pointer is relative to its own position in the records.
+            let pointer = ordinal * size + (f.columns[i].offset / 8).to_u64() + array * 4 + bits
+            if pointer < f.rows * size { fail .String }
+            values.push(.Text(pool.text(pointer - f.rows * size, mode, mut budget)?))
+        }
+        fields.push(move values)
+    }
+    Row { fields: move fields }
+}
+
+priv fn number(field: db2.catalog.Field, bits: u64) -> Value {
+    match field.kind {
+        .Signed => match field.bits {
+            64 => .Signed64(bits.to_i64())
+            8 => .Signed(bits.to_i8().to_i32())
+            16 => .Signed(bits.to_i16().to_i32())
+            _ => .Signed(bits.to_i32())
+        }
+        .Unsigned => if field.bits == 64 { .Unsigned64(bits) } else { .Unsigned(bits.to_u32()) }
+        _ => .FloatBits(bits.to_u32())
+    }
+}
+
+/// The id table stores 0 or small ids for rows numbered from the header's first id.
+pub fn repaired_id(stored: u32, min_id: u32, ordinal: u64) -> u32 fails { RecordError } {
+    if stored > min_id { return stored }
+    let id = min_id.to_u64() + ordinal
+    if id > std.u32.MAX.to_u64() { fail .Id }
+    id.to_u32()
+}
+
+/// Decodes a one-section regular file, a supported sparse file or an empty file.
+pub fn read(data: [u8], table: db2.catalog.Table) -> DecodedTable fails { RecordError } {
+    read_limited(data, table, .None, Limits {})?
+}
+
+/// As `read`, and collects one unsigned 32-bit field from the original records.
+pub fn read_with_direct(data: [u8], table: db2.catalog.Table, field: u64) -> DecodedTable fails { RecordError } {
+    read_limited(data, table, .Some(field), Limits {})?
+}
+
+pub fn read_limited(data: [u8], table: db2.catalog.Table, direct: Option<u64>, limits: Limits) -> DecodedTable fails { RecordError } {
+    let sink = NoSink {}
+    scan(data, table, direct, limits, .Strict, mut sink)?.decoded
+}
+
+/// The higher limits for the tables that need them; none for any other table.
+pub fn read_high_volume(data: [u8], catalog: db2.catalog.Catalog, name: str) -> Option<DecodedTable> fails { RecordError } {
+    let .Some(limits) = high_volume(catalog, name) else { return .None }
+    let h = Header.parse(data) catch { _ => fail .Metadata }
+    if h.section_count != 1 || h.sparse() { fail .Unsupported }
+    let .Some(table) = db2.catalog.table(catalog, name) else { fail .Schema }
+    .Some(read_limited(data, table, .None, limits)?)
+}
+
+/// Checks a file whose original bytes are kept. Text need not be UTF-8.
+pub fn validate_raw(data: [u8], catalog: db2.catalog.Catalog, name: str) fails { RecordError } {
+    validate(data, catalog, name, catalog == .Build70205 || catalog == .Build70338 || catalog == .Build70374)?
+}
+
+/// As `validate_raw`, for the three sparse collectable tables of build 70450.
+pub fn validate_raw_70450(data: [u8], name: str) fails { RecordError } {
+    if !collectable(name) { fail .Unsupported }
+    validate(data, .Build70450, name, true)?
+}
+
+priv fn collectable(name: str) -> bool {
+    name == "CollectableSourceEncounterSparse" || name == "CollectableSourceQuestSparse" || name == "CollectableSourceVendorSparse"
+}
+
+priv fn validate(data: [u8], catalog: db2.catalog.Catalog, name: str, parents: bool) fails { RecordError } {
+    let .Some(table) = db2.catalog.table(catalog, name) else { fail .Schema }
+    if parents && collectable(name) && data.len() >= 174 && (half(data, 172) & SPARSE_FLAG) != 0 {
+        if data.len() > MAX_FILE_BYTES { fail .Limit }
+        let meta = Metadata.parse(data) catch { _ => fail .Metadata }
+        if !table.matches(meta.header) { fail .Schema }
+        let _ = read_sparse(data, meta, table, .None, Limits {}, true)?
+        return
+    }
+    let sink = NoSink {}
+    let _ = scan(data, table, .None, high_volume(catalog, name) ?? Limits {}, .Opaque, mut sink)?
+}
+
+@derive(Copy, Eq)
+pub struct RecordCopy {
+    pub new_id: u32
+    pub source_id: u32
+}
+
+pub struct Scan {
+    pub decoded: DecodedTable
+    /// Unapplied copy pairs, for a physical sink.
+    pub copies: Vec<RecordCopy>
+    pub text_used: u64
+}
+
+/// Reads a complete file. A physical sink takes the rows and gets the copies back unapplied.
+pub fn scan<S: Sink>(data: [u8], table: db2.catalog.Table, direct: Option<u64>, limits: Limits, mode: TextMode, mut sink: S) -> Scan fails { RecordError } {
+    if data.len() > MAX_FILE_BYTES { fail .Limit }
+    let meta = Metadata.parse(data) catch { _ => fail .Metadata }
+    let h = meta.header
+    if !table.matches(h) { fail .Schema }
+    if direct is .Some(i) {
+        if i >= table.physical { fail .Schema }
+        let field = table.fields[i]
+        if field.kind != db2.catalog.Kind.Unsigned || field.bits != 32 || field.count != 1 { fail .Schema }
+    }
+    let empty: Vec<RecordCopy> = []
+    if h.sparse() {
+        if sink.physical() || mode != TextMode.Strict { fail .Unsupported }
+        return Scan { decoded: read_sparse(data, meta, table, direct, limits, false)?, copies: move empty, text_used: 0 }
+    }
+    if h.parent_lookup_count > 1 { fail .Unsupported }
+    if h.parent_lookup_count == 1 && table.parent < 0 { fail .Schema }
+    if meta.sections.is_empty() {
+        check_empty(data, h)?
+        return Scan { decoded: DecodedTable.new(), copies: move empty, text_used: 0 }
+    }
+    if meta.sections.len() > 1 { fail .Unsupported }
+    let s = meta.sections[0]
+    if s.tact_declared || s.catalog_data_count != 0 { fail .Unsupported }
+    let count = h.record_count.to_u64()
+    let row_values = table.values() + (if table.appended_parent() { 1 } else { 0 })
+    if h.record_count > limits.records || s.copy_table_count > limits.copies || count * row_values > limits.values { fail .Limit }
+    if s.record_count != h.record_count || s.string_table_size != h.string_table_size || h.record_size == 0 { fail .Bounds }
+    if !sink.physical() && h.min_id > h.max_id { fail .Bounds }
+    let columns = Columns.parse(data, h, HEADER_SIZE + SECTION_SIZE)?
+    let start = s.file_offset.to_u64()
+    if start != columns.end { fail .Bounds }
+    let size = h.record_size.to_u64()
+    let strings = start + count * size
+    let ids = strings + s.string_table_size.to_u64()
+    let id_bytes: u64 = if table.index < 0 { count * 4 } else { 0 }
+    if s.id_table_size.to_u64() != id_bytes { fail .Id }
+    let copies_at = ids + id_bytes
+    let end = copies_at + s.copy_table_count.to_u64() * 8
+    let parents: u64 = 0
+    if h.parent_lookup_count == 1 {
+        let entries = word_at(data, end)?
+        if entries > limits.parents { fail .Limit }
+        parents = entries.to_u64()
+        if s.parent_lookup_data_size.to_u64() != 12 + parents * 8 || end + 12 + parents * 8 != data.len() { fail .Bounds }
+    } else if s.parent_lookup_data_size != 0 || end != data.len() {
+        fail .Bounds
+    }
+    let frame = Frame { header: h, table: table.clone(), columns: move columns.all, rows: count }
+    if table.index >= 0 {
+        let c = frame.columns[table.index.to_u64()].compression
+        if c != 0 && c != 1 && c != 5 { fail .Column }
+    }
+    let budget = Budget { used: 0, limit: limits.text }
+    let pool = Flat { bytes: data[strings..ids] }
+    let out = DecodedTable.new()
+    let ordinals = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        let raw = data[start + i * size..start + i * size + size]
+        let id = frame.id(raw, data[ids..copies_at], i)?
+        if !sink.physical() && (id > h.max_id || out.rows.contains(id)) { fail .Id }
+        let row = frame.row(raw, id, i, pool, sink, mode, mut budget)?
+        if direct is .Some(field) { let _ = out.direct.insert(unsigned(row.fields[field])?) }
+        if table.appended_parent() {
+            row.fields.push([if table.appended_unsigned() { Value.Unsigned(0) } else { Value.Signed(0) }])
+        }
+        if sink.physical() {
+            sink.push(id, move row)?
+        } else {
+            ordinals.push(id)
+            out.rows.insert(id, move row)
+        }
+    }
+    let pairs = read_copies(data, copies_at, s.copy_table_count.to_u64())
+    if sink.physical() { return Scan { decoded: move out, copies: move pairs, text_used: budget.used } }
+    let extent = copy_extent(out.rows, pairs, h.max_id)?
+    // Parents apply before copies, so that a copied row carries its source's parent.
+    for i in 0..parents {
+        let at = end + 12 + i * 8
+        let ordinal = word(data, at + 4).to_u64()
+        if ordinal >= ordinals.len() { fail .Id }
+        let value = parent_value(table, word(data, at))?
+        let .Some(old) = out.rows.remove(ordinals[ordinal]) else { fail .Id }
+        let row = move old
+        row.fields[table.parent.to_u64()][0] = move value
+        out.rows.insert(ordinals[ordinal], move row)
+    }
+    replay(mut out.rows, pairs, extent, table, count * row_values, row_values, limits.values, mut budget)?
+    Scan { decoded: move out, copies: move empty, text_used: budget.used }
+}
+
+priv fn Frame.id(f: Frame, raw: [u8], ids: [u8], ordinal: u64) -> u32 fails { RecordError } {
+    if f.table.index < 0 { return repaired_id(word(ids, ordinal * 4), f.header.min_id, ordinal)? }
+    let i = f.table.index.to_u64()
+    let bits = f.columns[i].bits(raw, f.header.packed_data_offset, 0, 0, f.table.fields[i].bits, 1)?
+    if bits > std.u32.MAX.to_u64() { fail .Id }
+    bits.to_u32()
+}
+
+priv fn check_empty(data: [u8], h: Header) fails { RecordError } {
+    if h.record_count != 0 || h.string_table_size != 0 || h.common_data_size != 0 || h.pallet_data_size != 0 { fail .Unsupported }
+    let count = h.field_count.to_u64()
+    if h.column_meta_size == 0 {
+        if data.len() != HEADER_SIZE + count * 4 { fail .Bounds }
+        return
+    }
+    if h.column_meta_size.to_u64() != count * 24 { fail .Unsupported }
+    if Columns.parse(data, h, HEADER_SIZE)?.end != data.len() { fail .Bounds }
+}
+
+pub fn unsigned(values: [Value]) -> u32 fails { RecordError } {
+    if values.is_empty() { fail .Schema }
+    match values[0] {
+        .Unsigned(v) => v
+        _ => fail .Schema
+    }
+}
+
+/// A parent must fit the width of the stored field it replaces.
+priv fn parent_value(table: db2.catalog.Table, parent: u32) -> Value fails { RecordError } {
+    if table.appended_parent() {
+        return if table.appended_unsigned() { .Unsigned(parent) } else { .Signed(parent.to_i32()) }
+    }
+    let field = table.fields[table.parent.to_u64()]
+    let top: u32 = match field.bits { 8 => 0xFF, 16 => 0xFFFF, _ => std.u32.MAX }
+    match field.kind {
+        .Signed | .Unsigned => { if parent > top { fail .Id } }
+        _ => fail .Schema
+    }
+    if field.kind == db2.catalog.Kind.Unsigned { return .Unsigned(parent) }
+    match field.bits {
+        8 => .Signed(parent.to_i8().to_i32())
+        16 => .Signed(parent.to_i16().to_i32())
+        _ => .Signed(parent.to_i32())
+    }
+}
+
+/// The range must already be checked.
+pub fn read_copies(data: [u8], at: u64, count: u64) -> Vec<RecordCopy> {
+    let out = Vec.with_capacity<RecordCopy>(count)
+    for i in 0..count { out.push(RecordCopy { new_id: word(data, at + i * 8), source_id: word(data, at + i * 8 + 4) }) }
+    out
+}
+
+/// One past the largest id. Every copy target counts, even one that is skipped later.
+priv fn copy_extent(rows: std.BTreeMap<u32, Row>, copies: [RecordCopy], max_id: u32) -> u32 fails { RecordError } {
+    let top: u32 = 0
+    rows.for_each { id, _ => top = std.num.max(top, id) }
+    for c in copies { top = std.num.max(top, c.new_id) }
+    if top > max_id || top == std.u32.MAX { fail .Id }
+    top + 1
+}
+
+/// Applies copies in order. An earlier copy can be the source of a later one.
+pub fn replay(mut rows: std.BTreeMap<u32, Row>, copies: [RecordCopy], extent: u32, table: db2.catalog.Table, values: u64, row_values: u64, value_limit: u64, mut budget: Budget) fails { RecordError } {
+    let total = values
+    for c in copies {
+        if c.source_id == 0 || c.source_id >= extent || c.new_id >= extent { continue }
+        let .Some(row) = rows.get_cloned(c.source_id) else { continue }
+        // The reference reads undefined storage for a self copy and overwrites
+        // neighbouring fields when a narrow inline id is replaced.
+        if c.source_id == c.new_id || (table.index >= 0 && table.fields[table.index.to_u64()].bits != 32) { fail .Unsupported }
+        if !rows.contains(c.new_id) {
+            total += row_values
+            if total > value_limit { fail .Limit }
+        }
+        let bytes: u64 = 0
+        for field in row.fields { for value in field { if value is .Text(t) { bytes += t.len() } } }
+        budget.charge(bytes)?
+        if table.index >= 0 { row.fields[table.index.to_u64()][0] = .Unsigned(c.new_id) }
+        rows.insert(c.new_id, move row)
+    }
+}
+
+pub fn word_at(data: [u8], at: u64) -> u32 fails { RecordError } {
+    if at > data.len() || data.len() - at < 4 { fail .Bounds }
+    word(data, at)
+}
+
+pub fn half_at(data: [u8], at: u64) -> u16 fails { RecordError } {
+    if at > data.len() || data.len() - at < 2 { fail .Bounds }
+    half(data, at)
+}

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-platform` (linux/mount).
+/// The conventional mount number of an open descriptor, asked anew each time.
+namespace platform.mount
+
+const STATX_MNT_ID: u32 = 0x1000
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000
+const AT_EMPTY_PATH: i64 = 0x1000
+const NR_STATX: i64 = 332
+
+@derive(Copy, Eq)
+pub enum Error { Unsupported, Unavailable, MissingMask, Query, Invalid }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Unsupported => "linux_mount_unsupported"
+        .Unavailable => "linux_mount_unavailable"
+        .MissingMask => "linux_mount_missing_mask"
+        .Query => "linux_mount_query"
+        .Invalid => "linux_mount_invalid"
+    }
+}
+
+/// Whether the caller may use its own strict reader instead.
+pub fn Error.allows_fallback(e: Error) -> bool { e is .Unsupported | .Unavailable | .MissingMask }
+
+/// `struct statx`: 256 bytes, with the mask first and the mount number at 0x90.
+@derive(Copy)
+@repr(C)
+struct Statx { words: [u64; 32] }
+
+pub extern service Sys {
+    priv fn statx(number: i64, ...fd: i64, path: std.ffi.CStr, flags: i64, mask: i64, mut out: Statx) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+/// Judges one answer; `errno` is None when the call succeeded.
+pub fn response(errno: Option<i32>, mask: u32, mount: u64) -> u64 fails { Error } {
+    match errno {
+        .Some(38) => fail .Unsupported
+        .Some(1) | .Some(95) => fail .Unavailable
+        .Some(_) => fail .Query
+        .None => {}
+    }
+    // The same field can carry two kinds of number; only one is comparable.
+    if mask & STATX_MNT_ID_UNIQUE != 0 { fail .Invalid }
+    if mask & STATX_MNT_ID == 0 { fail .MissingMask }
+    if mount == 0 { fail .Invalid }
+    mount
+}
+
+pub fn id(file: std.os.Fd) -> u64 needs { Sys } fails { Error } {
+    let out = Statx { words: [0; 32] }
+    let errno: Option<i32> = match try Sys.statx(NR_STATX, file.borrow().raw_fd().to_i64(), c"", AT_EMPTY_PATH, STATX_MNT_ID.to_i64(), mut out) {
+        .Ok(0) => .None
+        .Ok(_) => fail .Invalid
+        .Err(e) => .Some(e.code)
+    }
+    response(errno, out.words[0].to_u32(), out.words[18])?
+}

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-platform` (linux/space).
+/// Free space seen through an open directory. Neither a reservation nor a guarantee.
+namespace platform.space
+
+pub const PROFILE: str = "linux-gnu-x64-directory-available-space-v1"
+
+@derive(Copy, Eq)
+pub struct Available {
+    allocation_unit: u64
+    bytes: u64
+    /// None when the filesystem reports no finite count; that is not zero.
+    inodes: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub enum Error { Unsupported, FileType, Metadata, Unavailable, Invalid, Overflow }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Unsupported => "linux_space_unsupported"
+        .FileType => "linux_space_file_type"
+        .Metadata => "linux_space_metadata"
+        .Unavailable => "linux_space_unavailable"
+        .Invalid => "linux_space_invalid"
+        .Overflow => "linux_space_overflow"
+    }
+}
+
+/// `struct statvfs` on x86_64: 112 bytes of eight-byte fields and a spare tail.
+@derive(Copy)
+@repr(C)
+struct Statvfs { words: [u64; 14] }
+
+pub extern service Sys {
+    priv fn fstatvfs(fd: i32, mut out: Statvfs) -> i32 = "fstatvfs"
+}
+
+pub fn available(directory: std.os.Fd) -> Available needs { Sys, std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_fd(directory) catch { _ => fail .Metadata }
+    if stat.kind != std.sys.FileKind.Dir { fail .FileType }
+    let out = Statvfs { words: [0; 14] }
+    if Sys.fstatvfs(directory.borrow().raw_fd(), mut out) != 0 { fail .Unavailable }
+    from_counts(out.words[1], out.words[4], out.words[5], out.words[7])?
+}
+
+pub fn from_counts(fragment_size: u64, blocks: u64, files: u64, free_files: u64) -> Available fails { Error } {
+    if fragment_size == 0 { fail .Invalid }
+    let bytes = blocks.checked_mul(fragment_size) catch { _ => fail .Overflow }
+    let inodes: Option<u64> = if files == 0 || files == u64.MAX || free_files == u64.MAX {
+        .None
+    } else if free_files > files {
+        fail .Invalid
+    } else {
+        .Some(free_files)
+    }
+    Available { allocation_unit: fragment_size, bytes, inodes }
+}

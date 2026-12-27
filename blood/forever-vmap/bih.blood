@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (bih, bih/build, bih/validate).
+/// Bounding interval trees: construction and a complete check of the stored form.
+/// The order of the float operations, the swaps and the axis ties follow the
+/// server's own builder, so equal inputs give equal bytes.
+namespace vmap.bih
+
+pub const MAX_PRIMITIVES: u64 = 1_000_000
+pub const MAX_TREE_WORDS: u64 = 16_000_000
+pub const MAX_BYTES: u64 = 134_217_728
+pub const MAX_MEMORY_BYTES: u64 = 268_435_456
+pub const MAX_WORK: u64 = 128_000_000
+/// The original stops at 64, but an inserted single-child node can add one more.
+pub const MAX_DEPTH: u64 = 65
+
+const EMPTY_BITS: u32 = 0x7FC0_0000
+const LEAF: u32 = 0xC000_0000
+const OFFSET_MASK: u32 = 0x1FFF_FFFF
+/// Marks a node that only narrows the bounds.
+const BVH2: u32 = 0x2000_0000
+const PLUS_INFINITY: u32 = 0x7F80_0000
+const MINUS_INFINITY: u32 = 0xFF80_0000
+
+/// Limits a caller can only lower.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_primitives: u64 = MAX_PRIMITIVES
+    max_tree_words: u64 = MAX_TREE_WORDS
+    max_bytes: u64 = MAX_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+    max_work: u64 = MAX_WORK
+    max_depth: u64 = MAX_DEPTH
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, LeafSize, Limit, WorkLimit, Allocation, NonFinite, Bounds, Partition, Framing, PrimitiveCount, Graph, Clip, Range, Permutation, Empty }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "bih_invalid_limits"
+        .LeafSize => "bih_leaf_size"
+        .Limit => "bih_policy_limit"
+        .WorkLimit => "bih_work_limit"
+        .Allocation => "bih_allocation"
+        .NonFinite => "bih_nonfinite_bounds"
+        .Bounds => "bih_inverted_bounds"
+        .Partition => "bih_invalid_partition"
+        .Framing => "bih_framing"
+        .PrimitiveCount => "bih_primitive_count"
+        .Graph => "bih_invalid_graph"
+        .Clip => "bih_invalid_clip"
+        .Range => "bih_invalid_leaf_range"
+        .Permutation => "bih_object_permutation"
+        .Empty => "bih_empty_encoding"
+    }
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_primitives > MAX_PRIMITIVES || l.max_tree_words > MAX_TREE_WORDS || l.max_bytes > MAX_BYTES
+        || l.max_memory_bytes > MAX_MEMORY_BYTES || l.max_work > MAX_WORK || l.max_depth > MAX_DEPTH { fail .InvalidLimits }
+}
+
+/// Low x, y, z and then high x, y, z. The bits of the input are kept.
+@derive(Copy)
+pub struct Bounds { bits: [u32; 6] }
+
+pub fn Bounds.from_bits(bits: [u32; 6]) -> Bounds fails { Error } {
+    for v in bits { if !vmap.finite(v) { fail .NonFinite } }
+    if !vmap.ordered(bits) { fail .Bounds }
+    Bounds { bits }
+}
+
+@derive(Copy)
+struct Box { v: [f32; 6] }
+
+fn box_of(bits: [u32; 6]) -> Box {
+    Box { v: [f32.from_bits(bits[0]), f32.from_bits(bits[1]), f32.from_bits(bits[2]), f32.from_bits(bits[3]), f32.from_bits(bits[4]), f32.from_bits(bits[5])] }
+}
+
+/// Counts the bytes the Rust builder would hold, with the overlap of a growing buffer.
+struct Memory { live: u64, peak: u64, cap: u64 }
+
+fn Memory.grow(mut m: Memory, old: u64, new: u64) fails { Error } {
+    if new <= old { return }
+    if m.live + new > m.cap { fail .Limit }
+    m.peak = std.num.max(m.peak, m.live + new)
+    m.live = m.live - old + new
+}
+
+@derive(Copy)
+pub struct Stats {
+    primitive_count: u64
+    tree_words: u64
+    node_count: u64
+    max_depth: u64
+    build_work: u64
+    resident_bytes: u64
+    peak_bytes: u64
+}
+
+pub struct Bih { bytes: std.bytes.Bytes, stats: Stats }
+
+@derive(Copy)
+struct Frame { start: u64, end: u64, node: u64, depth: u64, grid: Box, bounds: Box }
+
+struct Builder {
+    objects: Vec<u32>
+    tree: Vec<[u32; 3]>
+    tree_capacity: u64
+    memory: Memory
+    limits: Limits
+    leaf: u64
+    work: u64
+}
+
+/// Builds and then checks a tree; leaves hold at most 1 or 3 objects.
+pub fn build(primitives: [Bounds], leaf_size: u32, limits: Limits) -> Bih fails { Error } {
+    limits.validate()?
+    if leaf_size != 1 && leaf_size != 3 { fail .LeafSize }
+    let count = primitives.len()
+    if count > limits.max_primitives || limits.max_depth == 0 { fail .Limit }
+    let s = Builder {
+        objects: Vec.with_capacity<u32>(count), tree: [], tree_capacity: 0
+        memory: Memory { live: 0, peak: 0, cap: limits.max_memory_bytes }, limits, leaf: leaf_size.to_u64(), work: 0
+    }
+    s.memory.grow(0, count * 4)?
+    for i in 0..count { s.objects.push(i.to_u32()) }
+    s.allocate()?
+    s.tree[0] = [LEAF, 0, 0]
+    let outer: [u32; 6] = [EMPTY_BITS; 6]
+    if count != 0 {
+        let merged = box_of(primitives[0].bits)
+        for i in 1..count {
+            let new = box_of(primitives[i].bits)
+            // On equal signed zeros the newest box wins here, unlike in a partition.
+            for axis in 0..3u64 {
+                merged.v[axis] = min_first(new.v[axis], merged.v[axis])
+                merged.v[axis + 3] = max_first(new.v[axis + 3], merged.v[axis + 3])
+            }
+        }
+        s.subdivide(primitives, Frame { start: 0, end: count, node: 0, depth: 1, grid: merged, bounds: merged })?
+        for k in 0..6u64 { outer[k] = merged.v[k].to_bits() }
+    }
+    let tree_words = s.tree.len() * 3
+    let size = (tree_words + count) * 4 + 32
+    if size > limits.max_bytes { fail .Limit }
+    s.memory.grow(0, size)?
+    let o = std.bytes.Bytes.with_capacity(size)
+    for v in outer { o.push_u32_le(v) }
+    o.push_u32_le(tree_words.to_u32())
+    for node in s.tree { for v in node { o.push_u32_le(v) } }
+    o.push_u32_le(count.to_u32())
+    for v in s.objects { o.push_u32_le(v) }
+    // The working buffers are gone when the result is checked; only it is charged.
+    let rest = limits
+    rest.max_memory_bytes = limits.max_memory_bytes - size
+    let checked = View.parse(o, count, rest)?.stats
+    let stats = Stats {
+        primitive_count: count, tree_words, node_count: checked.node_count, max_depth: checked.max_depth, build_work: s.work
+        resident_bytes: size, peak_bytes: std.num.max(s.memory.peak, size + checked.peak_bytes)
+    }
+    Bih { bytes: move o, stats }
+}
+
+@inline
+fn Builder.visit(mut s: Builder) fails { Error } {
+    s.work += 1
+    if s.work > s.limits.max_work { fail .WorkLimit }
+}
+
+fn Builder.allocate(mut s: Builder) -> u64 fails { Error } {
+    let max_nodes = s.limits.max_tree_words / 3
+    if s.tree.len() >= max_nodes { fail .Limit }
+    if s.tree.len() == s.tree_capacity {
+        let next = std.num.min(std.num.max(s.tree_capacity * 2, 1), max_nodes)
+        s.memory.grow(s.tree_capacity * 12, next * 12)?
+        s.tree_capacity = next
+    }
+    s.tree.push([0, 0, 0])
+    s.tree.len() - 1
+}
+
+fn Builder.set_leaf(mut s: Builder, f: Frame) {
+    s.tree[f.node][0] = LEAF | f.start.to_u32()
+    s.tree[f.node][1] = (f.end - f.start).to_u32()
+}
+
+fn Builder.subdivide(mut s: Builder, primitives: [Bounds], start: Frame) fails { Error } {
+    let f = start
+    s.visit()?
+    if f.depth > s.limits.max_depth { fail .Limit }
+    if f.end - f.start <= s.leaf || f.depth >= 64 { s.set_leaf(f); return }
+    let previous_axis: u64 = 3
+    let previous_split: f32 = 0.0
+    // A clip only counts once a one-sided cut has set it.
+    let previous_clip: Option<f32> = .None
+    let was_left = true
+    let axis: u64 = 0
+    let split: f32 = 0.0
+    let boundary: u64 = 0
+    let clip_left: f32 = 0.0
+    let clip_right: f32 = 0.0
+    while true {
+        s.visit()?
+        let extent: [f32; 3] = [f.grid.v[3] - f.grid.v[0], f.grid.v[4] - f.grid.v[1], f.grid.v[5] - f.grid.v[2]]
+        for v in extent { if v < 0.0 { fail .Partition } }
+        for k in 0..3u64 {
+            if f.bounds.v[k + 3] < f.grid.v[k] || f.bounds.v[k] > f.grid.v[k + 3] { fail .Partition }
+        }
+        axis = primary_axis(extent)
+        split = 0.5 * (f.grid.v[axis] + f.grid.v[axis + 3])
+        clip_left = f32.from_bits(MINUS_INFINITY)
+        clip_right = f32.from_bits(PLUS_INFINITY)
+        let minimum = f32.from_bits(PLUS_INFINITY)
+        let maximum = f32.from_bits(MINUS_INFINITY)
+        let at = f.start
+        boundary = f.end
+        while at < boundary {
+            s.visit()?
+            let id = s.objects[at]
+            let low = f32.from_bits(primitives[id.to_u64()].bits[axis])
+            let high = f32.from_bits(primitives[id.to_u64()].bits[axis + 3])
+            let center = (low + high) * 0.5
+            if center <= split {
+                at += 1
+                if clip_left < high { clip_left = high }
+            } else {
+                boundary -= 1
+                s.objects[at] = s.objects[boundary]
+                s.objects[boundary] = id
+                if clip_right > low { clip_right = low }
+            }
+            minimum = min_first(minimum, low)
+            maximum = max_first(maximum, high)
+        }
+        if minimum > f.bounds.v[axis] && maximum < f.bounds.v[axis + 3] {
+            let old_width = f.bounds.v[axis + 3] - f.bounds.v[axis]
+            let new_width = maximum - minimum
+            if 1.3 * new_width < old_width {
+                let child = s.allocate()?
+                s.tree[f.node] = [(axis.to_u32() << 30) | BVH2 | (child * 3).to_u32(), minimum.to_bits(), maximum.to_bits()]
+                f.bounds.v[axis] = minimum
+                f.bounds.v[axis + 3] = maximum
+                f.node = child
+                f.depth += 1
+                s.subdivide(primitives, f)?
+                return
+            }
+        }
+        if boundary == f.end || boundary == f.start {
+            // Everything fell on one side: cut the grid, or give up when it no longer shrinks.
+            if previous_axis == axis && fuzzy_eq(previous_split, split) { s.set_leaf(f); return }
+            if boundary == f.end {
+                f.grid.v[axis + 3] = split
+                if clip_left <= split { was_left = true; previous_clip = .Some(clip_left) } else { previous_clip = .None }
+            } else {
+                f.grid.v[axis] = split
+                if clip_right >= split { was_left = false; previous_clip = .Some(clip_right) } else { previous_clip = .None }
+            }
+        } else {
+            if previous_clip is .Some(clip) {
+                let child = s.allocate()?
+                let head = previous_axis.to_u32() << 30
+                s.tree[f.node] = if was_left {
+                    [head | (child * 3).to_u32(), clip.to_bits(), PLUS_INFINITY]
+                } else {
+                    [head | (child * 3 - 3).to_u32(), MINUS_INFINITY, clip.to_bits()]
+                }
+                f.node = child
+                f.depth += 1
+                if f.depth > s.limits.max_depth { fail .Limit }
+            }
+            break
+        }
+        previous_axis = axis
+        previous_split = split
+    }
+    let left = s.allocate()?
+    let right = s.allocate()?
+    s.tree[f.node] = [(axis.to_u32() << 30) | (left * 3).to_u32(), clip_left.to_bits(), clip_right.to_bits()]
+    let a = f
+    a.end = boundary
+    a.node = left
+    a.depth += 1
+    a.grid.v[axis + 3] = split
+    a.bounds.v[axis + 3] = clip_left
+    let b = f
+    b.start = boundary
+    b.node = right
+    b.depth += 1
+    b.grid.v[axis] = split
+    b.bounds.v[axis] = clip_right
+    s.subdivide(primitives, a)?
+    s.subdivide(primitives, b)?
+}
+
+@inline
+fn min_first(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+@inline
+fn max_first(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+fn primary_axis(extent: [f32; 3]) -> u64 {
+    let x = extent[0].abs()
+    let y = extent[1].abs()
+    let z = extent[2].abs()
+    if x > y { if x > z { 0 } else { 2 } } else if y > z { 1 } else { 2 }
+}
+
+fn fuzzy_eq(a: f32, b: f32) -> bool {
+    let magnitude: f32 = a.abs() + 1.0
+    let epsilon: f32 = if magnitude.to_bits() == PLUS_INFINITY { 0.00001 } else { 0.00001 * magnitude }
+    a == b || (a - b).abs() <= epsilon
+}
+
+/// `peak_bytes` is the check's own scratch space.
+@derive(Copy)
+pub struct ViewStats { primitive_count: u64, tree_words: u64, node_count: u64, max_depth: u64, peak_bytes: u64 }
+
+/// A stored tree that passed every check.
+@derive(Copy)
+pub struct View { bytes: [u8], bounds: [u32; 6], tree: [u8], objects: [u8], stats: ViewStats }
+
+/// Checks a tree against its own object count.
+pub fn View.parse_intrinsic(b: [u8], limits: Limits) -> View fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_bytes { fail .Limit }
+    let words = word(b, 24)?.to_u64()
+    if words > limits.max_tree_words { fail .Limit }
+    let count = word(b, words * 4 + 28)?.to_u64()
+    if count > limits.max_primitives { fail .Limit }
+    View.parse(b, count, limits)?
+}
+
+fn word(b: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4 > b.len() { fail .Framing }
+    vmap.word(b, at)
+}
+
+pub fn View.parse(b: [u8], expected: u64, limits: Limits) -> View fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_bytes || expected > limits.max_primitives || limits.max_depth == 0 { fail .Limit }
+    if b.len() < 28 { fail .Framing }
+    let bounds = vmap.six(b, 0)
+    let words = vmap.word(b, 24).to_u64()
+    if words > limits.max_tree_words { fail .Limit }
+    if words < 3 || words % 3 != 0 { fail .Framing }
+    let tree_end = words * 4 + 28
+    let count = word(b, tree_end)?.to_u64()
+    if count > limits.max_primitives { fail .Limit }
+    if count != expected { fail .PrimitiveCount }
+    if tree_end + 4 + count * 4 != b.len() { fail .Framing }
+    let tree = b[28..tree_end]
+    let objects = b[tree_end + 4..]
+    if count == 0 {
+        for v in bounds { if v != EMPTY_BITS { fail .Empty } }
+        if words != 3 || vmap.word(tree, 0) != LEAF || vmap.word(tree, 4) != 0 || vmap.word(tree, 8) != 0 { fail .Empty }
+        return View { bytes: b, bounds, tree, objects, stats: ViewStats { primitive_count: 0, tree_words: 3, node_count: 1, max_depth: 1, peak_bytes: 0 } }
+    }
+    let _ = Bounds.from_bits(bounds)?
+    let nodes = words / 3
+    if nodes + count > limits.max_memory_bytes { fail .Limit }
+    let visited = Vec.filled<bool>(nodes, false)
+    let used_ids = Vec.filled<bool>(count, false)
+    for i in 0..count {
+        let id = vmap.word(objects, i * 4).to_u64()
+        if id >= count || used_ids[id] { fail .Permutation }
+        used_ids[id] = true
+    }
+    let deepest = walk(tree, bounds, count, mut visited, limits)?
+    for seen in visited { if !seen { fail .Graph } }
+    View { bytes: b, bounds, tree, objects, stats: ViewStats { primitive_count: count, tree_words: words, node_count: nodes, max_depth: deepest, peak_bytes: nodes + count } }
+}
+
+/// Visits left before right. Leaves must cover the objects in that order, with
+/// no gap or overlap. Returns the greatest depth.
+fn walk(tree: [u8], bounds: [u32; 6], count: u64, mut visited: Vec<bool>, limits: Limits) -> u64 fails { Error } {
+    let words = tree.len() / 4
+    let pending: [(u64, u64); 66] = [(0, 0); 66]
+    pending[0] = (0, 1)
+    let used: u64 = 1
+    let next_slot: u64 = 0
+    let deepest: u64 = 1
+    while used != 0 {
+        used -= 1
+        let (node, depth): (u64, u64) = pending[used]
+        if depth > limits.max_depth { fail .Limit }
+        deepest = std.num.max(deepest, depth)
+        if node >= words || node % 3 != 0 || visited[node / 3] { fail .Graph }
+        visited[node / 3] = true
+        let header = vmap.word(tree, node * 4)
+        let first = vmap.word(tree, node * 4 + 4)
+        let second = vmap.word(tree, node * 4 + 8)
+        let axis = (header >> 30).to_u64()
+        let offset = (header & OFFSET_MASK).to_u64()
+        let narrows = header & BVH2 != 0
+        if axis == 3 {
+            if narrows || second != 0 { fail .Graph }
+            let limit = offset + first.to_u64()
+            if first == 0 || offset != next_slot || limit > count { fail .Range }
+            next_slot = limit
+            continue
+        }
+        let low = f32.from_bits(bounds[axis])
+        let high = f32.from_bits(bounds[axis + 3])
+        let left = true
+        let right = false
+        if narrows {
+            if !clips(first, low, high) || !clips(second, low, high) || f32.from_bits(first) > f32.from_bits(second) { fail .Clip }
+        } else {
+            left = first != MINUS_INFINITY
+            right = second != PLUS_INFINITY
+            if (left && !clips(first, low, high)) || (right && !clips(second, low, high)) || (!left && !right) { fail .Clip }
+        }
+        // An unused side may hold any offset, so only live children are checked.
+        for (live, child) in [(right, offset + 3), (left, offset)] {
+            if !live { continue }
+            if child <= node || child >= words || child % 3 != 0 { fail .Graph }
+            if used == 66 { fail .Limit }
+            pending[used] = (child, depth + 1)
+            used += 1
+        }
+    }
+    if next_slot != count { fail .Range }
+    deepest
+}
+
+fn clips(bits: u32, low: f32, high: f32) -> bool {
+    let v = f32.from_bits(bits)
+    vmap.finite(bits) && v >= low && v <= high
+}

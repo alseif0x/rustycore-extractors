@@ -1,0 +1,7 @@
+/// Collision geometry: M2 and WMO decoding, spatial trees and the server's model files. Pure: no I/O and no services.
+Package {
+    name: "forever-vmap"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

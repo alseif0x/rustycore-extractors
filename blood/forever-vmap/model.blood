@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (lib, m2, raw).
+/// M2 collision meshes and the raw `VMAP04E` intermediate of a single model.
+namespace vmap
+
+pub const M2_HEADER_BYTES: u64 = 304
+pub const MAX_INPUT_BYTES: u64 = 67_108_864
+pub const MAX_RAW_BYTES: u64 = 33_554_432
+pub const MAX_VERTICES: u64 = 1_000_000
+pub const MAX_INDICES: u64 = 3_000_000
+pub const RAW_MAGIC: [u8] = b"VMAP04E\0"
+
+/// Limits a caller can only lower.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_input_bytes: u64 = MAX_INPUT_BYTES
+    max_vertices: u64 = MAX_VERTICES
+    max_indices: u64 = MAX_INDICES
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, MissingMd20, Truncated, Bounds, Geometry, Index, NonFinite, InvertedBounds, RawFormat, RawExtent, Allocation }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "vmap_invalid_limits"
+        .Limit => "vmap_policy_limit"
+        .MissingMd20 => "vmap_missing_md20"
+        .Truncated => "vmap_truncated"
+        .Bounds => "vmap_array_bounds"
+        .Geometry => "vmap_invalid_geometry"
+        .Index => "vmap_invalid_index"
+        .NonFinite => "vmap_nonfinite"
+        .InvertedBounds => "vmap_inverted_bounds"
+        .RawFormat => "vmap_raw_m2_format"
+        .RawExtent => "vmap_raw_m2_extent"
+        .Allocation => "vmap_allocation"
+    }
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_input_bytes > MAX_INPUT_BYTES || l.max_vertices > MAX_VERTICES || l.max_indices > MAX_INDICES { fail .InvalidLimits }
+}
+
+fn Limits.counts(l: Limits, vertices: u64, indices: u64) fails { Error } {
+    if vertices > l.max_vertices || indices > l.max_indices { fail .Limit }
+    if vertices == 0 || indices == 0 || indices % 3 != 0 { fail .Geometry }
+}
+
+/// Little-endian readers for extents the caller has already checked.
+@inline
+pub fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+@inline
+pub fn half(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+/// Whether these bits are a finite f32.
+@inline
+pub fn finite(bits: u32) -> bool { bits & 0x7F80_0000 != 0x7F80_0000 }
+
+pub fn all_finite(b: [u8]) -> bool {
+    let at: u64 = 0
+    while at < b.len() {
+        if !finite(word(b, at)) { return false }
+        at += 4
+    }
+    true
+}
+
+pub fn three(b: [u8], at: u64) -> [u32; 3] { [word(b, at), word(b, at + 4), word(b, at + 8)] }
+
+pub fn six(b: [u8], at: u64) -> [u32; 6] {
+    [word(b, at), word(b, at + 4), word(b, at + 8), word(b, at + 12), word(b, at + 16), word(b, at + 20)]
+}
+
+/// Whether every low bound is at most its high bound; the values must be finite.
+pub fn ordered(b: [u32; 6]) -> bool {
+    for axis in 0..3u64 { if f32.from_bits(b[axis]) > f32.from_bits(b[axis + 3]) { return false } }
+    true
+}
+
+fn slice(b: [u8], offset: u64, count: u64, width: u64) -> [u8] fails { Error } {
+    let end = offset + count * width
+    if end > b.len() { fail .Bounds }
+    b[offset..end]
+}
+
+fn bounds_at(b: [u8], at: u64) -> [u32; 6] fails { Error } {
+    let bits = six(b, at)
+    for v in bits { if !finite(v) { fail .NonFinite } }
+    if !ordered(bits) { fail .InvertedBounds }
+    bits
+}
+
+fn raw_size(vertices: u64, indices: u64) -> u64 { 100 + indices * 4 + vertices * 12 }
+
+/// Checked collision geometry borrowed from the whole file. The first `MD20`
+/// counts, and offsets are relative to it.
+@derive(Copy)
+pub struct M2Collision {
+    header_offset: u64
+    bounds: [u32; 6]
+    vertices: [u8]
+    /// Two-byte indices in the file's own order.
+    indices: [u8]
+}
+
+/// None when the model has no collision mesh.
+pub fn M2Collision.parse(bytes: [u8], limits: Limits) -> Option<M2Collision> fails { Error } {
+    limits.validate()?
+    if bytes.len() > limits.max_input_bytes { fail .Limit }
+    let start: u64 = 0
+    while true {
+        start = std.bytes.find_byte(bytes, start, bytes.len(), 'M')
+        if start + 4 > bytes.len() { fail .MissingMd20 }
+        if bytes[start + 1] == 'D' && bytes[start + 2] == '2' && bytes[start + 3] == '0' { break }
+        start += 1
+    }
+    let source = bytes[start..]
+    if source.len() < M2_HEADER_BYTES { fail .Truncated }
+    let index_count = word(source, 216).to_u64()
+    // Without indices nothing else in the header is looked at.
+    if index_count == 0 { return .None }
+    let vertex_count = word(source, 224).to_u64()
+    limits.counts(vertex_count, index_count)?
+    let bounds = bounds_at(source, 188)?
+    let vertices = slice(source, word(source, 228).to_u64(), vertex_count, 12)?
+    let indices = slice(source, word(source, 220).to_u64(), index_count, 2)?
+    if !all_finite(vertices) { fail .NonFinite }
+    for i in 0..index_count { if half(indices, i * 2).to_u64() >= vertex_count { fail .Index } }
+    .Some(M2Collision { header_offset: start, bounds, vertices, indices })
+}
+
+pub fn M2Collision.vertex_count(m: M2Collision) -> u64 { m.vertices.len() / 12 }
+pub fn M2Collision.index_count(m: M2Collision) -> u64 { m.indices.len() / 2 }
+
+/// The single-group intermediate. Winding changes to indices 0, 2, 1; the two
+/// coordinate swaps of the original cancel out, so vertices keep their bits.
+pub fn M2Collision.write_raw(m: M2Collision, max_bytes: u64) -> std.bytes.Bytes fails { Error } {
+    if max_bytes > MAX_RAW_BYTES { fail .InvalidLimits }
+    let size = raw_size(m.vertex_count(), m.index_count())
+    if size > max_bytes { fail .Limit }
+    let vertices = m.vertex_count().to_u32()
+    let indices = m.index_count().to_u32()
+    let o = std.bytes.Bytes.with_capacity(size)
+    o.push_bytes(RAW_MAGIC)
+    for v in [vertices, 1u32, 0, 1, 0, 0] { o.push_u32_le(v) }
+    for v in m.bounds { o.push_u32_le(v) }
+    o.push_u32_le(0)
+    o.push_bytes(b"GRP ")
+    for v in [8u32, 1, indices] { o.push_u32_le(v) }
+    o.push_bytes(b"INDX")
+    // The format declares two-byte indices and stores four-byte ones.
+    o.push_u32_le(4 + 2 * indices)
+    o.push_u32_le(indices)
+    let at: u64 = 0
+    while at < m.indices.len() {
+        for k in [0u64, 4, 2] { o.push_u32_le(half(m.indices, at + k).to_u32()) }
+        at += 6
+    }
+    o.push_bytes(b"VERT")
+    o.push_u32_le(4 + 12 * vertices)
+    o.push_u32_le(vertices)
+    o.push_bytes(m.vertices)
+    o
+}
+
+/// The intermediate that `write_raw` emits, checked in full.
+@derive(Copy)
+pub struct RawM2 {
+    bytes: [u8]
+    bounds: [u32; 6]
+    vertices: [u8]
+    /// Four-byte indices.
+    indices: [u8]
+}
+
+pub fn RawM2.parse(b: [u8], limits: Limits) -> RawM2 fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_input_bytes || b.len() > MAX_RAW_BYTES { fail .Limit }
+    if b.len() < 100 { fail .Truncated }
+    if b[0..8] != RAW_MAGIC || word(b, 12) != 1 || word(b, 16) != 0 || word(b, 20) != 1 || word(b, 24) != 0 || word(b, 28) != 0
+        || word(b, 56) != 0 || b[60..64] != b"GRP " || word(b, 64) != 8 || word(b, 68) != 1 || b[76..80] != b"INDX" { fail .RawFormat }
+    let vertex_count = word(b, 8).to_u64()
+    let index_count = word(b, 84).to_u64()
+    limits.counts(vertex_count, index_count)?
+    if raw_size(vertex_count, index_count) != b.len() { fail .RawExtent }
+    if word(b, 72).to_u64() != index_count || word(b, 80).to_u64() != 4 + index_count * 2 { fail .RawFormat }
+    let head = 88 + index_count * 4
+    if b[head..head + 4] != b"VERT" || word(b, head + 4).to_u64() != 4 + vertex_count * 12 || word(b, head + 8).to_u64() != vertex_count { fail .RawFormat }
+    let indices = b[88..head]
+    let vertices = b[head + 12..]
+    let bounds = bounds_at(b, 32)?
+    if !all_finite(vertices) { fail .NonFinite }
+    for i in 0..index_count {
+        let index = word(indices, i * 4).to_u64()
+        if index > 0xFFFF || index >= vertex_count { fail .Index }
+    }
+    RawM2 { bytes: b, bounds, vertices, indices }
+}

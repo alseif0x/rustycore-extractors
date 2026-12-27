@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2.catalog
+
+/// A pinned schema catalog. Builds keep separate identities even where their facts agree.
+@derive(Copy, Eq)
+pub enum Catalog {
+    Pinned
+    Build70205
+    Build70338
+    Build70374
+    Build70425
+    Build70450
+    Build70862
+}
+
+pub struct Provenance {
+    pub id: str
+    pub source_commit: str
+    pub source_blob: str
+    pub source_sha256: str
+    pub facts_sha256: str
+}
+
+const MANIFEST_BLOB_A: str = "8a5d8122f312ae6a9564e8286fdc491831fecc22"
+const MANIFEST_SHA_A: str = "4314266fe055e30207e1c39498a7a31058a1aa2ab6cd674726491b313d135265"
+const MANIFEST_BLOB_B: str = "f95528066d44e1b70ea6cd124a35a5a63685d384"
+const MANIFEST_SHA_B: str = "f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a"
+
+pub fn Catalog.provenance(c: Catalog) -> Provenance {
+    match c {
+        .Pinned => Provenance {
+            id: "pinned-metadata-v1"
+            source_commit: "02245dcd245e7433e524577656177723d3e4992e"
+            source_blob: "d06b97bad72ca2aecad3987ce9c348ac6055e0db"
+            source_sha256: "897bde5aa04bab3b40ce4fe2e34d2127385b11d908d5266dce0fae7b52e23def"
+            facts_sha256: "0f1ed0c419e851078d99f46ad3b37cadddb27b0556a2d1b52d3fd9ab62b76ec9"
+        }
+        .Build70205 => Provenance {
+            id: "wowdbdefs-70205-v1"
+            source_commit: "674636522d51c010f250ad1b5fe549ef6bc8eb0a"
+            source_blob: MANIFEST_BLOB_A
+            source_sha256: MANIFEST_SHA_A
+            facts_sha256: "fc8a2d07e18931be37a269e018e57ab00df6bd3b19794f2a025d06eaa280521b"
+        }
+        .Build70338 => Provenance {
+            id: "wowdbdefs-70338-v1"
+            source_commit: "d6f50d4f351193e84226aa62a36faa0f58528afa"
+            source_blob: MANIFEST_BLOB_A
+            source_sha256: MANIFEST_SHA_A
+            facts_sha256: "9fb8852f7ec15a5721ff17da4708970eacb54c5e79c4e78703891a2468905405"
+        }
+        .Build70374 => Provenance {
+            id: "wowdbdefs-70374-v1"
+            source_commit: "464a25b3a7c02b0c74726be7a53a0b0ccf1a2d10"
+            source_blob: MANIFEST_BLOB_A
+            source_sha256: MANIFEST_SHA_A
+            facts_sha256: "cf9a5a549136090c3aba1dddccc76c4aec45eb8a30162f053860f2bed44d2faf"
+        }
+        .Build70425 => Provenance {
+            id: "wowdbdefs-70425-v1"
+            source_commit: "996e53f029c0213b223aecb94d754f6b4b9efb49"
+            source_blob: MANIFEST_BLOB_B
+            source_sha256: MANIFEST_SHA_B
+            facts_sha256: "2150cbfc6a431931d410c3368e5e7b8de2c66b6b6a798d0052886f948624488a"
+        }
+        .Build70450 => Provenance {
+            id: "wowdbdefs-70450-v1"
+            source_commit: "bfebcbc5181f47b954e7886862f92c5577dbbe4a"
+            source_blob: MANIFEST_BLOB_B
+            source_sha256: MANIFEST_SHA_B
+            facts_sha256: "4589beb2e106f5bba4b8a1801b051f40915dca51dc0aafe85350b5b3c24b29c8"
+        }
+        .Build70862 => Provenance {
+            id: "wowdbdefs-70862-v1"
+            source_commit: "fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c"
+            source_blob: MANIFEST_BLOB_B
+            source_sha256: MANIFEST_SHA_B
+            facts_sha256: "632cb38f8a62bcac4057ddf8dd7cc1b117137b8878875432eed294c340e8d72d"
+        }
+    }
+}
+
+pub fn Catalog.id(c: Catalog) -> str { c.provenance().id }
+
+pub fn Catalog.from_id(id: str) -> Option<Catalog> {
+    match id {
+        "pinned-metadata-v1" => .Some(.Pinned)
+        "wowdbdefs-70205-v1" => .Some(.Build70205)
+        "wowdbdefs-70338-v1" => .Some(.Build70338)
+        "wowdbdefs-70374-v1" => .Some(.Build70374)
+        "wowdbdefs-70425-v1" => .Some(.Build70425)
+        "wowdbdefs-70450-v1" => .Some(.Build70450)
+        "wowdbdefs-70862-v1" => .Some(.Build70862)
+        _ => .None
+    }
+}
+
+/// The declared type. Localized and nonlocalized text stay distinct facts.
+@derive(Copy, Eq)
+pub enum FieldType {
+    String
+    NonLocalizedString
+    Byte
+    Short
+    Int
+    Long
+    Float
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Text
+    Unsigned
+    Signed
+    Float
+}
+
+/// One declared field: its source type, and how the decoder reads it.
+@derive(Copy, Eq)
+pub struct Field {
+    pub declared: FieldType
+    pub signed: bool
+    pub kind: Kind
+    pub bits: u32
+    pub count: u64
+}
+
+/// One table's schema. `fields` includes an appended parent when one is declared.
+pub struct Table {
+    pub name: str
+    /// None for a hand-reviewed schema.
+    pub catalog: Option<Catalog>
+    pub file_data_id: u32
+    pub table_hash: Option<u32>
+    pub layout_hash: u32
+    /// The inline id field, or -1 for a separate id table.
+    pub index: i32
+    /// The parent field, or -1. It can be one past the physical fields.
+    pub parent: i32
+    /// Fields stored in the file.
+    pub physical: u64
+    pub fields: Vec<Field>
+}
+
+/// True when the parent is an extra field after the physical ones.
+pub fn Table.appended_parent(t: Table) -> bool { t.parent >= 0 && t.parent.to_u64() >= t.physical }
+pub fn Table.appended_unsigned(t: Table) -> bool {
+    t.appended_parent() && t.parent.to_u64() < t.fields.len() && !t.fields[t.parent.to_u64()].signed
+}
+
+pub fn Table.has_text(t: Table) -> bool {
+    for i in 0..t.physical { if t.fields[i].kind == Kind.Text { return true } }
+    false
+}
+
+/// Scalars in one decoded row, without an appended parent.
+pub fn Table.values(t: Table) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.physical { n += t.fields[i].count }
+    n
+}
+
+/// Compares the header's identity with the schema: layout hash, table hash when
+/// known, and field counts. The header's own index field is not part of it.
+pub fn Table.matches(t: Table, h: db2.Header) -> bool {
+    if t.table_hash is .Some(hash) { if h.table_hash != hash { return false } }
+    if h.layout_hash != t.layout_hash { return false }
+    // An empty catalog file can count its appended parent as a field.
+    if t.catalog.is_some() && h.section_count == 0 && h.record_count == 0
+        && t.parent >= 0 && t.parent.to_u64() == t.physical && t.fields.len() == t.physical + 1
+        && h.field_count.to_u64() == t.fields.len() && h.total_field_count == h.field_count {
+        return true
+    }
+    h.field_count.to_u64() == t.physical && h.total_field_count == h.field_count
+}
+
+/// A hand-reviewed schema, or none.
+pub fn reviewed(name: str) -> Option<Table> { lookup(db2.rows.REVIEWED, name, .None) }
+
+/// The declaration in one catalog, without the reviewed precedence.
+pub fn declared(catalog: Catalog, name: str) -> Option<Table> {
+    match catalog {
+        .Pinned => lookup(db2.rows.PINNED, name, .Some(catalog))
+        .Build70862 => {
+            let changed = lookup(db2.rows.CHANGED_70862, name, .Some(catalog))
+            if changed.is_some() { return changed }
+            lookup(db2.rows.WOWDBDEFS, name, .Some(catalog))
+        }
+        _ => lookup(db2.rows.WOWDBDEFS, name, .Some(catalog))
+    }
+}
+
+/// The schema to decode with. Reviewed schemas win only in the pinned catalog.
+pub fn table(catalog: Catalog, name: str) -> Option<Table> {
+    if catalog == Catalog.Pinned {
+        let known = reviewed(name)
+        if known.is_some() { return known }
+    }
+    declared(catalog, name)
+}
+
+/// Every table name, in byte order.
+pub fn names(catalog: Catalog) -> Vec<str> {
+    let rows = if catalog == Catalog.Pinned { db2.rows.PINNED } else { db2.rows.WOWDBDEFS }
+    let text: [u8] = rows
+    let out: Vec<str> = []
+    // The generated text opens with a line break.
+    let at: u64 = 1
+    while at < text.len() {
+        let space = std.bytes.find_byte(text, at, text.len(), ' ')
+        out.push(std.bytes.to_str(text[at..space]) ?? "")
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+    }
+    out
+}
+
+/// Binary search over sorted lines, by byte position.
+priv fn lookup(rows: str, name: str, catalog: Option<Catalog>) -> Option<Table> {
+    if name.is_empty() { return .None }
+    let text: [u8] = rows
+    let wanted: [u8] = name
+    let low: u64 = 0
+    let high = text.len()
+    while low < high {
+        let start = low + (high - low) / 2
+        while start > low && text[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        let space = std.bytes.find_byte(text, start, end, ' ')
+        match std.bytes.cmp(text[start..space], wanted) {
+            .Equal => return .Some(parse(name, text[space + 1..end], catalog))
+            .Less => { low = end + 1 }
+            .Greater => { high = start }
+        }
+    }
+    .None
+}
+
+/// The rows are generated and checked by the tests, so a bad number cannot occur here.
+priv fn parse(name: str, row: [u8], catalog: Option<Catalog>) -> Table {
+    let at: u64 = 0
+    let file_data_id = number(token(row, mut at), 10).to_u32()
+    let hash = token(row, mut at)
+    let table_hash: Option<u32> = if hash == b"-" { .None } else { .Some(number(hash, 16).to_u32()) }
+    let layout_hash = number(token(row, mut at), 16).to_u32()
+    let index = number(token(row, mut at), 10).to_i32()
+    let parent = number(token(row, mut at), 10).to_i32()
+    let physical = number(token(row, mut at), 10).to_u64()
+    let fields: Vec<Field> = []
+    while at < row.len() { fields.push(field(token(row, mut at))) }
+    Table { name: name.clone(), catalog, file_data_id, table_hash, layout_hash, index, parent, physical, fields: move fields }
+}
+
+priv fn token(row: [u8], mut at: u64) -> [u8] {
+    let start = at
+    let end = std.bytes.find_byte(row, start, row.len(), ' ')
+    at = end + 1
+    row[start..end]
+}
+
+priv fn number(digits: [u8], radix: i64) -> i64 {
+    let n: i64 = 0
+    let negative = false
+    for d in digits {
+        if d == '-' { negative = true; continue }
+        n = n * radix + (if d >= 'A' { d - 'A' + 10 } else { d - '0' }).to_i64()
+    }
+    if negative { -n } else { n }
+}
+
+priv fn field(text: [u8]) -> Field {
+    let signed = text[0] < 'a'
+    let (declared, width): (FieldType, u32) = match if signed { text[0] } else { text[0] - 32 } {
+        'S' => (.String, 0)
+        'N' => (.NonLocalizedString, 0)
+        'B' => (.Byte, 8)
+        'H' => (.Short, 16)
+        'I' => (.Int, 32)
+        'L' => (.Long, 64)
+        _ => (.Float, 0)
+    }
+    let colon = std.bytes.find_byte(text, 1, text.len(), ':')
+    let bits = if colon < text.len() { number(text[colon + 1..], 10).to_u32() } else if width == 0 { 32 } else { width }
+    let kind: Kind = if declared == FieldType.Float { .Float } else if width == 0 { .Text } else if signed { .Signed } else { .Unsigned }
+    Field { declared, signed, kind, bits, count: number(text[1..colon], 10).to_u64() }
+}

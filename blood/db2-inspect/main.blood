@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust binary `forever-db2-inspect`; same arguments, output and exit codes.
+namespace db2_inspect
+
+struct Invocation { file: str, json: bool }
+
+@derive(Copy)
+struct Usage {}
+
+/// None asks for the help text.
+fn parse(args: [str]) -> Option<Invocation> fails { Usage } {
+    if args.len() == 1 && args[0] == "--help" { return .None }
+    let file = ""
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--file" && file.is_empty() {
+            i += 1
+            if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { fail Usage {} }
+            file = args[i].clone()
+        } else if args[i] == "--json" && !json {
+            json = true
+        } else {
+            fail Usage {}
+        }
+        i += 1
+    }
+    if file.is_empty() { fail Usage {} }
+    .Some(Invocation { file: move file, json })
+}
+
+/// Reads only the header and the section entries.
+fn read(path: str) -> db2.Metadata needs { std.sys.Fs } fails { db2.Error } {
+    let bytes = read_prefix(path) catch { _ => fail .Io }
+    db2.Metadata.parse(bytes)?
+}
+
+fn read_prefix(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let wanted = db2.HEADER_SIZE
+    while out.len() < wanted {
+        if std.sys.Fs.read_at(fd, out.len(), wanted - out.len(), mut out)? == 0 { break }
+        if out.len() >= db2.HEADER_SIZE {
+            let sections = std.num.min(db2.word(out, 200), db2.MAX_SECTIONS)
+            wanted = db2.HEADER_SIZE + sections.to_u64() * db2.SECTION_SIZE
+        }
+    }
+    out
+}
+
+fn report(m: db2.Metadata) -> str {
+    let h = m.header
+    let o = "{\"report_version\":1,\"status\":\"success\",\"scope\":\"metadata_only\",\"offline\":true,\"read_only\":true,"
+    o.push("\"client_build_verified\":false,\"table_schema_validated\":false,\"record_data_decoded\":false,")
+    o.push("\"header\":{\"magic\":\"WDC5\",\"version\":5,\"record_count\":${h.record_count},\"field_count\":${h.field_count},")
+    o.push("\"record_size\":${h.record_size},\"string_table_size\":${h.string_table_size},\"table_hash\":${h.table_hash},")
+    o.push("\"layout_hash\":${h.layout_hash},\"min_id\":${h.min_id},\"max_id\":${h.max_id},\"locale_mask\":${h.locale_mask},")
+    o.push("\"flags\":${h.flags},\"index_field\":${h.index_field},\"total_field_count\":${h.total_field_count},")
+    o.push("\"packed_data_offset\":${h.packed_data_offset},\"parent_lookup_count\":${h.parent_lookup_count},")
+    o.push("\"column_meta_size\":${h.column_meta_size},\"common_data_size\":${h.common_data_size},")
+    o.push("\"pallet_data_size\":${h.pallet_data_size},\"section_count\":${h.section_count}},\"sections\":[")
+    for i in 0..m.sections.len() {
+        let s = m.sections[i]
+        if i != 0 { o.push(",") }
+        o.push("{\"tact_declared\":${s.tact_declared},\"file_offset\":${s.file_offset},\"record_count\":${s.record_count},")
+        o.push("\"string_table_size\":${s.string_table_size},\"catalog_data_offset\":${s.catalog_data_offset},")
+        o.push("\"id_table_size\":${s.id_table_size},\"parent_lookup_data_size\":${s.parent_lookup_data_size},")
+        o.push("\"catalog_data_count\":${s.catalog_data_count},\"copy_table_count\":${s.copy_table_count}}")
+    }
+    o.push("]}\n")
+    o
+}
+
+fn failure(code: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Codes are fixed text, so a path never reaches the output.
+    if json {
+        std.sys.Stdio.write_out("{\"report_version\":1,\"status\":\"error\",\"code\":\"$code\"}\n")?
+    } else {
+        std.sys.Stdio.eprintln("Inspection failed: $code")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let json = args.contains("--json")
+    match try parse(args) {
+        .Err(_) => { failure("invalid_invocation", json)?; 2 }
+        .Ok(.None) => {
+            std.sys.Stdio.write_out("Usage: forever-db2-inspect --file <local.db2> [--json]\nRead-only WDC5 header inspection; no CASC or record validation.\n")?
+            0
+        }
+        .Ok(.Some(call)) => match try read(call.file) {
+            .Err(e) => { failure(e.code(), call.json)?; e.exit_code() }
+            .Ok(m) => {
+                if call.json {
+                    std.sys.Stdio.write_out(report(m))?
+                } else {
+                    std.sys.Stdio.write_out("WDC5/version 5: ${m.header.record_count} declared records, ${m.header.field_count} fields, ${m.sections.len()} sections.\nMetadata readable only; client build, schema and record data NOT validated.\n")?
+                }
+                0
+            }
+        }
+    }
+}

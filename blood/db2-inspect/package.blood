@@ -1,0 +1,9 @@
+/// `forever-db2-inspect`: prints the header of one local WDC5 file. Read-only and offline.
+Package {
+    name: "db2-inspect"
+    version: "0.1.0"
+    src: "."
+    entry: "db2_inspect.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "forever-db2", caps: [] }]
+}

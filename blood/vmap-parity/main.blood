@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace vmap_parity
+
+/// Both lookup tables come from one number of the case.
+@derive(Copy)
+struct Table { seed: u32 }
+
+impl vmap.wmo.LiquidLookup for Table {
+    fn material_id(s: Self, t: u32) -> Option<u8> {
+        if (t ^ s.seed) % 5 == 0 { .None } else { .Some((t.wrapping_mul(7) ^ s.seed).to_u8()) }
+    }
+    fn material_flags(s: Self, m: u8) -> Option<u32> {
+        if (m.to_u32() ^ s.seed) % 7 == 0 { .None } else { .Some(m.to_u32() ^ (s.seed >> 3)) }
+    }
+}
+
+/// The stable code of a failure, or the word printed instead of one.
+struct Stop { code: str }
+
+struct Case { op: u32, arg: u32, memory: u64, changes: [u8], data: [u8] }
+
+fn all(mut o: std.bytes.Bytes, list: [u32]) { for v in list { o.push_u32_le(v) } }
+fn sizes(mut o: std.bytes.Bytes, list: [u64]) { for v in list { o.push_u32_le(v.to_u32()) } }
+fn blob(mut o: std.bytes.Bytes, b: [u8]) { o.push_u32_le(b.len().to_u32()); o.push_bytes(b) }
+
+fn change(b: [u8], c: Case) -> Vec<u8> {
+    let v: Vec<u8> = b.to_vec()
+    for i in 0..c.changes.len() / 8 {
+        if v.is_empty() { break }
+        let at = vmap.word(c.changes, i * 8).to_u64()
+        let value = vmap.word(c.changes, i * 8 + 4)
+        let n = v.len()
+        match value >> 24 {
+            0 => { v[at % n] = value.to_u8() }
+            1 => v.truncate(at % n)
+            2 => v.push(value.to_u8())
+            k => {
+                if n < 4 { continue }
+                let a = at % (n / 4) * 4
+                let x: u32 = match k {
+                    3 => 0x7F80_0000
+                    4 => 0xFF80_0000
+                    5 => 0x7FC0_0000
+                    6 => 0x8000_0000
+                    7 => value & 0xFFFF
+                    _ => vmap.word(v, a).wrapping_add(value & 7).wrapping_sub(3)
+                }
+                for j in 0..4u32 { v[a + j.to_u64()] = (x >> (j * 8)).to_u8() }
+            }
+        }
+    }
+    v
+}
+
+fn model_limits(c: Case) -> vmap.vmo.Limits { if c.memory != 0 { vmap.vmo.Limits { max_memory_bytes: c.memory } } else { vmap.vmo.Limits {} } }
+fn tree_limits(c: Case) -> vmap.bih.Limits { if c.memory != 0 { vmap.bih.Limits { max_memory_bytes: c.memory } } else { vmap.bih.Limits {} } }
+
+fn stats(mut o: std.bytes.Bytes, s: vmap.vmo.Stats) {
+    sizes(mut o, [s.groups, s.vertices, s.triangles, s.liquid_groups, s.bytes, s.resident_bytes, s.peak_bytes, s.build_work])
+}
+
+fn tree(mut o: std.bytes.Bytes, v: vmap.bih.View) {
+    let s = v.stats
+    sizes(mut o, [s.primitive_count, s.tree_words, s.node_count, s.max_depth, s.peak_bytes])
+    all(mut o, v.bounds)
+    o.push_bytes(v.tree)
+    o.push_bytes(v.objects)
+}
+
+fn read(mut o: std.bytes.Bytes, b: [u8], c: Case) fails { Stop } {
+    let v = vmap.vmo.View.parse(b, model_limits(c)) catch { e => fail Stop { code: e.code() } }
+    stats(mut o, v.stats)
+    o.push_u32_le(v.flags)
+    o.push_u32_le(v.root)
+    for g in v.groups {
+        all(mut o, g.bounds)
+        o.push_u32_le(g.flags)
+        o.push_u32_le(g.id)
+        o.push_bytes(g.vertices)
+        o.push_bytes(g.triangles)
+        if g.mesh_bih is .Some(t) { tree(mut o, t) }
+        if g.liquid is .Some(l) {
+            all(mut o, l.dimensions)
+            all(mut o, l.corner)
+            o.push_u32_le(l.type_id)
+            o.push_bytes(l.heights)
+            blob(mut o, l.tiles)
+        }
+    }
+    if v.group_bih is .Some(t) { tree(mut o, t) }
+}
+
+/// The model, then the same bytes with the case's changes read back.
+fn model(mut o: std.bytes.Bytes, m: vmap.vmo.Model, c: Case) fails { Stop } {
+    blob(mut o, m.bytes)
+    stats(mut o, m.stats)
+    read(mut o, change(m.bytes, c), c)?
+}
+
+fn m2(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let found = vmap.M2Collision.parse(c.data, vmap.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let .Some(m) = found else {
+        if c.op == 1 { fail Stop { code: "none" } }
+        o.push_str("none")
+        return
+    }
+    if c.op == 0 { o.push_u32_le(m.header_offset.to_u32()) }
+    let cap = if c.op == 1 || c.arg == 0 { vmap.MAX_RAW_BYTES } else { c.arg.to_u64() }
+    let raw = m.write_raw(cap) catch { e => fail Stop { code: e.code() } }
+    if c.op == 0 { blob(mut o, raw) }
+    let bytes = if c.op == 1 { change(raw, c) } else { raw.view_of().to_vec() }
+    let r = vmap.RawM2.parse(bytes, vmap.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let out = vmap.vmo.convert_m2(r, model_limits(c)) catch { e => fail Stop { code: e.code() } }
+    if c.op == 1 { blob(mut o, out.bytes) } else { model(mut o, out, c)? }
+}
+
+fn wmo(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let parts: Vec<[u8]> = []
+    let at: u64 = 0
+    while at < c.data.len() {
+        let n = vmap.word(c.data, at).to_u64()
+        let part: [u8] = c.data[at + 4..at + 4 + n]
+        parts.push(part)
+        at += 4 + n
+    }
+    let root = vmap.wmo.Root.parse(parts[0], vmap.wmo.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let ids = root.detailed_group_ids()
+    let groups: Vec<vmap.wmo.GroupInput> = []
+    for i in 1..parts.len() {
+        let group = vmap.wmo.Group.parse(parts[i], vmap.wmo.Limits {}) catch { e => fail Stop { code: e.code() } }
+        groups.push(vmap.wmo.GroupInput { file_data_id: if i <= ids.len() { ids[i - 1] } else { 1 }, group })
+    }
+    if c.op == 6 { return doodads(mut o, c, root, groups)? }
+    let limits = if c.memory != 0 { vmap.wmo.ConversionLimits { max_memory_bytes: c.memory } } else { vmap.wmo.ConversionLimits {} }
+    let made = vmap.wmo.convert<Table>(root, groups, Table { seed: c.arg }, limits) catch { e => fail Stop { code: e.code() } }
+    let .Some(m) = made else { o.push_str("none"); return }
+    blob(mut o, m.bytes)
+    o.push_u32_le(m.groups)
+    o.push_u32_le(m.triangles)
+    let bytes = if c.op == 3 { change(m.bytes, c) } else { m.bytes.view_of().to_vec() }
+    let r = vmap.wmo.RawWmo.parse(bytes, vmap.wmo.ConversionLimits {}) catch { e => fail Stop { code: e.code() } }
+    let out = vmap.vmo.convert_wmo(r, model_limits(c)) catch { e => fail Stop { code: e.code() } }
+    if c.op == 3 { blob(mut o, out.bytes) } else { model(mut o, out, c)? }
+}
+
+fn doodads(mut o: std.bytes.Bytes, c: Case, root: vmap.wmo.Root, groups: [vmap.wmo.GroupInput]) fails { Stop } {
+    let names: Vec<u32> = []
+    let i: u32 = 0
+    for r in vmap.wmo.requests(root) {
+        o.push_u32_le(r.name_index)
+        match r.target {
+            .FileDataId(v) => o.push_u32_le(v)
+            .Name(v) => blob(mut o, v)
+        }
+        if (c.arg >> (i % 24)) & 1 != 0 { names.push(r.name_index) }
+        i += 1
+    }
+    if c.arg >> 28 == 0 { names.push(c.arg & 63) }
+    let limits = if c.memory != 0 { vmap.wmo.Limits { max_projection_bytes: c.memory } } else { vmap.wmo.Limits {} }
+    let s = vmap.wmo.resolve_doodads(root, groups, names, limits) catch { e => fail Stop { code: e.code() } }
+    o.push_u32_le(s.resident_bytes().to_u32())
+    for has_geometry in [false, true] {
+        o.push_u32_le(match s.outcome(has_geometry) { .Ok => 0, .OkNoCollision => 1, .FailedNoCollision => 2 })
+    }
+    for k in 0..4u16 {
+        for r in s.set_references(k) { o.push_u32_le(r.set_index.to_u32()); o.push_u32_le(r.reference.to_u32()) }
+        o.push_u32_le(0xFFFF_FFFF)
+    }
+}
+
+fn boxes(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let list: Vec<vmap.bih.Bounds> = []
+    for i in 0..c.data.len() / 24 {
+        list.push(vmap.bih.Bounds.from_bits(vmap.six(c.data, i * 24)) catch { e => fail Stop { code: e.code() } })
+    }
+    let limits = tree_limits(c)
+    if c.arg >> 8 != 0 { limits.max_work = (c.arg >> 8).to_u64() }
+    let t = vmap.bih.build(list, c.arg & 255, limits) catch { e => fail Stop { code: e.code() } }
+    let s = t.stats
+    blob(mut o, t.bytes)
+    sizes(mut o, [s.primitive_count, s.tree_words, s.node_count, s.max_depth, s.build_work, s.resident_bytes, s.peak_bytes])
+    let changed = change(t.bytes, c)
+    let view = vmap.bih.View.parse_intrinsic(changed, tree_limits(c)) catch { e => fail Stop { code: e.code() } }
+    tree(mut o, view)
+}
+
+fn run(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    match c.op {
+        0 | 1 => m2(mut o, c)?
+        4 => boxes(mut o, c)?
+        _ => wmo(mut o, c)?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let d = std.sys.Fs.read(args[0])?
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let body = at + 20 + vmap.word(d, at + 16).to_u64() * 8
+        let end = body + vmap.word(d, at).to_u64()
+        let c = Case { op: vmap.word(d, at + 4), arg: vmap.word(d, at + 8), memory: vmap.word(d, at + 12).to_u64(), changes: d[at + 20..body], data: d[body..end] }
+        // Output before a failure stays, so every stage is compared.
+        match try run(mut o, c) {
+            .Ok(_) => o.push_str("ok\n")
+            .Err(e) => { o.push_str(e.code); o.push_byte('\n') }
+        }
+        at = end
+        o.push_str("#${at}\n")
+    }
+    std.sys.Fs.write(args[1], o.into_vec())?
+}

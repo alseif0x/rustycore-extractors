@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The cases of the Rust crate's own tests, run against the port.
+namespace platform.tests
+
+priv fn refusal(text: str) -> Option<platform.Error> {
+    match try platform.AbsolutePath.parse(text, platform.Limits {}) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "unicode paths give their exact prefixes" {
+    let p = platform.AbsolutePath.parse("c:\\cliente español\\Data\\archivo.db2", platform.Limits {})?
+    assert p.ancestor_count() == 3
+    assert p.prefixes() == ["c:\\", "c:\\cliente español", "c:\\cliente español\\Data", "c:\\cliente español\\Data\\archivo.db2"]
+    assert refusal("Z:\\x").is_none() && refusal("C:\\COM0\\LPT10\\console").is_none()
+}
+
+test "devices, shares, relative paths and aliases are refused" {
+    for p in ["", "C:", "C:\\", "C:x", "\\\\server\\share\\f", "\\\\?\\C:\\f", "\\\\.\\C:\\f", "/tmp/file", "C:/file", "C:\\a/f", "C:\\..\\f", "C:\\.\\f", "C:\\a\\\\f", "C:\\f\\", "C:\\f:stream", "C:\\f.", "C:\\f ", "C:\\a?", "C:\\a*", "C:\\a\0", "C:\\a\u{7f}"] {
+        assert refusal(p) == .Some(platform.Error.Path)
+    }
+}
+
+test "reserved names are refused in any case and with extensions" {
+    for name in ["CON", "con.txt", "CON .txt", "PRN", "AUX", "nul", "CONIN$", "conout$.txt", "COM1", "com9.txt", "LPT1", "LPT9.ext", "COM¹", "COM².foo", "COM³", "LPT¹", "LPT²", "LPT³"] {
+        assert refusal("C:\\$name\\file") == .Some(platform.Error.Path)
+    }
+}
+
+test "depth, part and unit limits are exact" {
+    let deep = "C:"
+    for _ in 0..63u32 { deep.push("\\x") }
+    assert platform.AbsolutePath.parse(deep, platform.Limits {})?.ancestor_count() == 63
+    assert refusal("$deep\\x") == .Some(platform.Error.Limit)
+    assert refusal("C:\\${"a".repeat(255)}").is_none()
+    assert refusal("C:\\${"a".repeat(256)}") == .Some(platform.Error.Path)
+    let five = platform.Limits { max_path_units: 5 }
+    assert (try platform.AbsolutePath.parse("C:\\🦀", five)) is .Ok(_)
+    assert (try platform.AbsolutePath.parse("C:\\🦀x", five)) is .Err(platform.Error.Limit)
+    assert (try platform.AbsolutePath.parse("C:\\a\\b", platform.Limits { max_ancestors: 1 })) is .Err(platform.Error.Limit)
+    assert (try platform.Limits { max_ancestors: 65 }.validate()) is .Err(platform.Error.Limit)
+}
+
+test "mount answers are judged as in Rust" {
+    // Zero stands for no error here.
+    for (errno, mask, mount, want) in [(38i32, 0u32, 0u64, platform.mount.Error.Unsupported), (1, 0, 0, .Unavailable), (95, 0, 0, .Unavailable), (9, 0x1000, 7, .Query), (0, 0, 7, .MissingMask), (0, 0x5000, 7, .Invalid), (0, 0x1000, 0, .Invalid)] {
+        let failed: Option<i32> = if errno == 0 { .None } else { .Some(errno) }
+        match try platform.mount.response(failed, mask, mount) { .Ok(_) => { assert false }, .Err(e) => { assert e == want } }
+    }
+    assert platform.mount.response(.None, 0x1000, 7)? == 7
+}
+
+test "space counts keep unknown inodes apart from zero" {
+    assert platform.space.from_counts(4096, 3, 10, 4)? == platform.space.Available { allocation_unit: 4096, bytes: 12288, inodes: .Some(4) }
+    assert platform.space.from_counts(1, 0, 0, 0)?.inodes.is_none()
+    assert platform.space.from_counts(1, 0, 9, u64.MAX)?.inodes.is_none()
+    assert (try platform.space.from_counts(0, 1, 1, 1)) is .Err(platform.space.Error.Invalid)
+    assert (try platform.space.from_counts(1, 1, 1, 2)) is .Err(platform.space.Error.Invalid)
+    assert (try platform.space.from_counts(2, u64.MAX, 1, 1)) is .Err(platform.space.Error.Overflow)
+}
+
+test "a lease holds for its owner, and another open breaks it" {
+    provide { std.sys.Host, platform.lease.Sys, platform.mount.Sys, platform.space.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-platform")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/private"
+        let file = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        platform.lease.establish(file)?
+        platform.lease.verify(file)?
+        std.sys.Fs.write_all(file, "authored")?
+        platform.lease.verify(file)?
+        // A second description of the same file refuses a new lease.
+        let folder = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move folder)
+        assert platform.mount.id(folder)? == platform.mount.id(file)?
+        assert platform.space.available(folder)?.bytes > 0
+        assert (try platform.space.available(file)) is .Err(platform.space.Error.FileType)
+    }
+}

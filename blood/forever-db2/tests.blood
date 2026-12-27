@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace db2.tests
+
+/// `WMOMinimapTexture` for build 70450 with `count` zeroed rows numbered from 1.
+priv fn numeric(count: u32) -> std.bytes.Bytes {
+    let .Some(t) = db2.catalog.table(.Build70450, "WMOMinimapTexture") else { return std.bytes.Bytes.new() }
+    let b = std.bytes.Bytes.zeroed(204 + 40 + 16 + 96)
+    let data_at = b.len().to_u32()
+    for (at, value) in [(0u64, 0x3543_4457u32), (4, 5), (136, count), (140, 4), (144, 16), (152, t.table_hash ?? 0), (156, t.layout_hash), (160, 1), (164, count), (176, 4), (188, 96), (200, 1), (212, data_at), (216, count), (228, count * 4)] {
+        b.put_u32_le(at, value)
+    }
+    for i in 0..4u32 { b.put_u16_le(260 + (i * 24).to_u64(), (i * 32).to_u16()) }
+    b.resize(b.len() + count.to_u64() * 16, 0)
+    for id in 1..=count { b.push_u32_le(id) }
+    b
+}
+
+priv fn texture() -> db2.catalog.Table fails { std.NotFound } {
+    let .Some(t) = db2.catalog.table(.Build70450, "WMOMinimapTexture") else { fail std.NotFound {} }
+    t
+}
+
+test "every catalog row parses and is found by name" {
+    for (catalog, count) in [(db2.catalog.Catalog.Pinned, 1126u64), (.Build70205, 1161), (.Build70862, 1161)] {
+        let names = db2.catalog.names(catalog)
+        assert names.len() == count
+        for name in names {
+            let .Some(t) = db2.catalog.declared(catalog, name) else { assert false; return }
+            assert t.name == name && t.physical > 0 && t.physical <= t.fields.len()
+        }
+    }
+    assert db2.catalog.table(.Pinned, "NoSuchTable").is_none() && db2.catalog.table(.Pinned, "").is_none()
+}
+
+test "build 70862 replaces only SpellDuration" {
+    let .Some(old) = db2.catalog.table(.Build70450, "SpellDuration") else { assert false; return }
+    let .Some(new) = db2.catalog.table(.Build70862, "SpellDuration") else { assert false; return }
+    assert old.physical == 3 && new.physical == 4 && new.layout_hash == 0x4FDF0951
+}
+
+test "high volume limits stay with their tables" {
+    let big = numeric(100_001)
+    assert (try db2.read(big, texture()?)) is .Err(db2.RecordError.Limit)
+    let .Some(t) = db2.read_high_volume(big, .Build70450, "WMOMinimapTexture")? else { assert false; return }
+    assert t.rows.len() == 100_001
+    assert db2.high_volume(.Build70862, "WMOMinimapTexture").is_none()
+}
+
+test "a cut or longer file is refused" {
+    let b = numeric(3)
+    assert db2.read(b, texture()?)?.rows.len() == 3
+    assert (try db2.read(b.view_range(0, b.len() - 1), texture()?)) is .Err(db2.RecordError.Bounds)
+    b.push_byte(0)
+    assert (try db2.read(b, texture()?)) is .Err(db2.RecordError.Bounds)
+}
+
+test "a later build must carry the pinned schema" {
+    let b = numeric(2)
+    db2.available.require_schema_70862(b, "WMOMinimapTexture")?
+    assert (try db2.available.require_schema_70862(b, "Map")) is .Err(db2.RecordError.Schema)
+    assert db2.available.read_structure_schema_bound(db2.available.Whole { bytes: b }, "WMOMinimapTexture")?.sections.len() == 1
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-platform` (linux/lease).
+/// An exclusive kernel write lease on a fresh descriptor. The caller keeps the
+/// same descriptor open and still checks names, metadata and bytes itself.
+///
+/// The Rust crate sets the lease up in a short-lived helper thread, so a pending
+/// signal dies with it. Here the calling thread blocks SIGIO, drains whatever
+/// arrived during the setup and restores its own mask.
+namespace platform.lease
+
+pub const PROFILE: str = "linux-gnu-x64-exclusive-file-lease-v1"
+/// What callers reserve for setup work, kept equal to the Rust crate's budget.
+pub const HELPER_RESERVATION_BYTES: u64 = 262_144
+
+@derive(Copy, Eq)
+pub enum Error { Unsupported, Unavailable, Allocation, Changed }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Unsupported => "linux_lease_unsupported"
+        .Unavailable => "linux_lease_unavailable"
+        .Allocation => "linux_lease_allocation"
+        .Changed => "linux_lease_changed"
+    }
+}
+
+const F_SETOWN: i32 = 8
+const F_GETOWN: i32 = 9
+const F_SETOWN_EX: i32 = 15
+const F_SETLEASE: i32 = 1024
+const F_GETLEASE: i32 = 1025
+const F_WRLCK: i32 = 1
+const F_UNLCK: i32 = 2
+const SIG_BLOCK: i32 = 0
+const SIG_SETMASK: i32 = 2
+/// Signal 29 is bit 28 of the first word.
+const SIGIO_BIT: u64 = 0x1000_0000
+
+@derive(Copy)
+@repr(C)
+struct Owner { kind: i32, tid: i32 }
+
+@derive(Copy)
+@repr(C)
+struct SigSet { words: [u64; 16] }
+
+@derive(Copy)
+@repr(C)
+struct Timespec { seconds: i64, nanoseconds: i64 }
+
+pub extern service Sys {
+    priv fn command(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    priv fn set_owner(fd: i32, cmd: i32, ...owner: Owner) -> i32 = "fcntl"
+    priv fn gettid() -> i32 = "gettid"
+    priv fn sigmask(how: i32, set: SigSet, mut old: SigSet) -> i32 = "pthread_sigmask"
+    priv fn sigpending(mut set: SigSet) -> i32 = "sigpending"
+    priv fn sigtimedwait(set: SigSet, info: u64, timeout: Timespec) -> i32 = "sigtimedwait"
+}
+
+fn signals(first: u64) -> SigSet {
+    let words: [u64; 16] = [0; 16]
+    words[0] = first
+    SigSet { words }
+}
+
+fn exclusive_without_owner(fd: i32) -> bool needs { Sys } {
+    Sys.command(fd, F_GETLEASE, 0) == F_WRLCK && Sys.command(fd, F_GETOWN, 0) == 0
+}
+
+/// Takes the lease, or fails without falling back to an advisory lock.
+pub fn establish(file: std.os.Fd) needs { Sys } fails { Error } {
+    establish_with_hook(file, || {})?
+}
+
+pub fn establish_with_hook(file: std.os.Fd, hook: || -> ()) needs { Sys } fails { Error } {
+    let fd = file.borrow().raw_fd()
+    let io = signals(SIGIO_BIT)
+    let before = signals(0)
+    if Sys.sigmask(SIG_BLOCK, io, mut before) != 0 { fail .Unavailable }
+    let done = take(fd, hook)
+    // Ownership is already cleared, so nothing new can arrive while draining.
+    while pending() {
+        if Sys.sigtimedwait(io, 0, Timespec { seconds: 0, nanoseconds: 0 }) < 0 { break }
+    }
+    let ignored = signals(0)
+    if Sys.sigmask(SIG_SETMASK, before, mut ignored) != 0 { fail .Unavailable }
+    if !done { fail .Unavailable }
+    verify(file)?
+}
+
+fn pending() -> bool needs { Sys } {
+    let set = signals(0)
+    Sys.sigpending(mut set) != 0 || set.words[0] & SIGIO_BIT != 0
+}
+
+fn take(fd: i32, hook: || -> ()) -> bool needs { Sys } {
+    if Sys.command(fd, F_GETOWN, 0) != 0 || Sys.command(fd, F_GETLEASE, 0) != F_UNLCK { return false }
+    let owner = Owner { kind: 0, tid: Sys.gettid() }
+    if owner.tid <= 0 || Sys.set_owner(fd, F_SETOWN_EX, owner) != 0 { return false }
+    if Sys.command(fd, F_SETLEASE, F_WRLCK) != 0 {
+        let _ = Sys.command(fd, F_SETOWN, 0)
+        return false
+    }
+    hook()
+    let kept = !pending() && Sys.command(fd, F_SETOWN, 0) == 0 && exclusive_without_owner(fd)
+    if !kept { let _ = Sys.command(fd, F_SETLEASE, F_UNLCK) }
+    let _ = Sys.command(fd, F_SETOWN, 0)
+    kept
+}
+
+/// Requires the exact exclusive state and no signal recipient. A pending break
+/// already fails, even while the other open is still blocked.
+pub fn verify(file: std.os.Fd) needs { Sys } fails { Error } {
+    if !exclusive_without_owner(file.borrow().raw_fd()) { fail .Changed }
+}

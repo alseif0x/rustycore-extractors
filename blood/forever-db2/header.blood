@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2
+
+pub const HEADER_SIZE: u64 = 204
+pub const SECTION_SIZE: u64 = 40
+/// Reader policy, not a format limit.
+pub const MAX_SECTIONS: u32 = 1024
+pub const SPARSE_FLAG: u16 = 1
+
+@derive(Copy, Eq)
+pub enum Error {
+    Io
+    Truncated
+    UnsupportedSignature
+    UnsupportedVersion
+    ParentLookupCount
+    SectionLimit
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Io => "input_io"
+        .Truncated => "metadata_truncated"
+        .UnsupportedSignature => "unsupported_signature"
+        .UnsupportedVersion => "unsupported_version"
+        .ParentLookupCount => "invalid_parent_lookup_count"
+        .SectionLimit => "section_policy_limit"
+    }
+}
+
+pub fn Error.exit_code(e: Error) -> u8 {
+    match e {
+        .UnsupportedSignature | .UnsupportedVersion => 3
+        .SectionLimit => 6
+        _ => 4
+    }
+}
+
+@inline
+pub fn half(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+@inline
+pub fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+@derive(Copy, Eq)
+pub struct Header {
+    pub record_count: u32
+    pub field_count: u32
+    pub record_size: u32
+    pub string_table_size: u32
+    pub table_hash: u32
+    pub layout_hash: u32
+    pub min_id: u32
+    pub max_id: u32
+    pub locale_mask: u32
+    pub flags: u16
+    /// The signed header word, which is not the schema's index field.
+    pub index_field: i16
+    pub total_field_count: u32
+    pub packed_data_offset: u32
+    pub parent_lookup_count: u32
+    pub column_meta_size: u32
+    pub common_data_size: u32
+    pub pallet_data_size: u32
+    pub section_count: u32
+}
+
+pub fn Header.sparse(h: Header) -> bool { (h.flags & SPARSE_FLAG) != 0 }
+
+/// Reads the first 204 bytes.
+pub fn Header.parse(b: [u8]) -> Header fails { Error } {
+    if b.len() < HEADER_SIZE { fail .Truncated }
+    if b[..4] != b"WDC5" { fail .UnsupportedSignature }
+    if word(b, 4) != 5 { fail .UnsupportedVersion }
+    if word(b, 184) > 1 { fail .ParentLookupCount }
+    if word(b, 200) > MAX_SECTIONS { fail .SectionLimit }
+    Header {
+        record_count: word(b, 136)
+        field_count: word(b, 140)
+        record_size: word(b, 144)
+        string_table_size: word(b, 148)
+        table_hash: word(b, 152)
+        layout_hash: word(b, 156)
+        min_id: word(b, 160)
+        max_id: word(b, 164)
+        locale_mask: word(b, 168)
+        flags: half(b, 172)
+        index_field: half(b, 174).to_i16()
+        total_field_count: word(b, 176)
+        packed_data_offset: word(b, 180)
+        parent_lookup_count: word(b, 184)
+        column_meta_size: word(b, 188)
+        common_data_size: word(b, 192)
+        pallet_data_size: word(b, 196)
+        section_count: word(b, 200)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Section {
+    /// A nonzero TACT id. It says nothing about key availability.
+    pub tact_declared: bool
+    pub file_offset: u32
+    pub record_count: u32
+    pub string_table_size: u32
+    pub catalog_data_offset: u32
+    pub id_table_size: u32
+    pub parent_lookup_data_size: u32
+    pub catalog_data_count: u32
+    pub copy_table_count: u32
+}
+
+pub struct Metadata {
+    pub header: Header
+    pub sections: Vec<Section>
+}
+
+/// Reads the header and section entries at the start of `b`.
+pub fn Metadata.parse(b: [u8]) -> Metadata fails { Error } {
+    let header = Header.parse(b)?
+    let count = header.section_count.to_u64()
+    if b.len() < HEADER_SIZE + count * SECTION_SIZE { fail .Truncated }
+    let sections = Vec.with_capacity<Section>(count)
+    for i in 0..count {
+        let at = HEADER_SIZE + i * SECTION_SIZE
+        sections.push(Section {
+            tact_declared: (word(b, at) | word(b, at + 4)) != 0
+            file_offset: word(b, at + 8)
+            record_count: word(b, at + 12)
+            string_table_size: word(b, at + 16)
+            catalog_data_offset: word(b, at + 20)
+            id_table_size: word(b, at + 24)
+            parent_lookup_data_size: word(b, at + 28)
+            catalog_data_count: word(b, at + 32)
+            copy_table_count: word(b, at + 36)
+        })
+    }
+    Metadata { header, sections: move sections }
+}

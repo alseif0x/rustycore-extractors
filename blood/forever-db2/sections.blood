@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2
+
+/// Decodes 2 to 16 plain sections with external ids and no parents. `max_sections`
+/// can only lower the limit. `text` states whether the schema must contain text.
+pub fn read_sections(data: [u8], table: db2.catalog.Table, max_sections: u32, text: bool, limits: Limits) -> DecodedTable fails { RecordError } {
+    if max_sections < 2 || max_sections > MAX_REGULAR_SECTIONS || data.len() > MAX_FILE_BYTES { fail .Limit }
+    let meta = Metadata.parse(data) catch { _ => fail .Metadata }
+    let h = meta.header
+    if h.section_count > max_sections { fail .Limit }
+    if h.section_count < 2 { fail .Unsupported }
+    if !table.matches(h) { fail .Schema }
+    if table.has_text() != text || h.sparse() || table.index >= 0 || h.parent_lookup_count != 0 || table.parent >= 0 { fail .Unsupported }
+    if !text && h.string_table_size != 0 { fail .Unsupported }
+    if h.record_size == 0 || h.min_id > h.max_id { fail .Bounds }
+    let row_values = table.values()
+    let count = h.record_count.to_u64()
+    if count * row_values > limits.values || h.record_count > limits.records { fail .Limit }
+    let columns = Columns.parse(data, h, HEADER_SIZE + meta.sections.len() * SECTION_SIZE)?
+    for i in 0..table.physical {
+        if table.fields[i].kind == db2.catalog.Kind.Text && columns.all[i].compression != 0 { fail .Column }
+    }
+    let size = h.record_size.to_u64()
+    let end = columns.end
+    let starts: Vec<u64> = []
+    let records: u64 = 0
+    let copy_count: u64 = 0
+    let strings = std.bytes.Bytes.new()
+    // The complete layout is checked before any row is decoded.
+    for s in meta.sections {
+        if s.tact_declared || s.catalog_data_count != 0 || s.catalog_data_offset != 0 || s.parent_lookup_data_size != 0 { fail .Unsupported }
+        if !text && s.string_table_size != 0 { fail .Unsupported }
+        records += s.record_count.to_u64()
+        if records > limits.records.to_u64() { fail .Limit }
+        copy_count += s.copy_table_count.to_u64()
+        if copy_count > limits.copies.to_u64() { fail .Limit }
+        if s.file_offset.to_u64() != end { fail .Bounds }
+        starts.push(end)
+        let text_at = end + s.record_count.to_u64() * size
+        let ids = text_at + s.string_table_size.to_u64()
+        if ids > data.len() { fail .Bounds }
+        if s.id_table_size.to_u64() != s.record_count.to_u64() * 4 { fail .Id }
+        end = ids + s.record_count.to_u64() * 4 + s.copy_table_count.to_u64() * 8
+        if end > data.len() { fail .Bounds }
+        strings.push_bytes(data[text_at..ids])
+    }
+    if records != count || strings.len() != h.string_table_size.to_u64() || end != data.len() { fail .Bounds }
+    let frame = Frame { header: h, table: table.clone(), columns: move columns.all, rows: count }
+    let budget = Budget { used: 0, limit: limits.text }
+    let pool = Flat { bytes: strings.view_of() }
+    let out = DecodedTable.new()
+    let copies = Vec.with_capacity<RecordCopy>(copy_count)
+    let ordinal: u64 = 0
+    for n in 0..meta.sections.len() {
+        let s = meta.sections[n]
+        let rows = s.record_count.to_u64()
+        let ids = starts[n] + rows * size + s.string_table_size.to_u64()
+        for i in 0..rows {
+            let at = starts[n] + i * size
+            let id = repaired_id(word(data, ids + i * 4), h.min_id, ordinal)?
+            if id > h.max_id || out.rows.contains(id) { fail .Id }
+            let row = frame.row(data[at..at + size], id, ordinal, pool, NoSink {}, .Strict, mut budget)?
+            out.rows.insert(id, move row)
+            ordinal += 1
+        }
+        copies.append_move(read_copies(data, ids + rows * 4, s.copy_table_count.to_u64()))
+    }
+    let extent = copy_extent(out.rows, copies, h.max_id)?
+    replay(mut out.rows, copies, extent, table, count * row_values, row_values, limits.values, mut budget)?
+    out
+}
+
+/// The numeric profile, for hand-reviewed schemas only.
+pub fn read_numeric_sections(data: [u8], table: db2.catalog.Table, max_sections: u32) -> DecodedTable fails { RecordError } {
+    read_reviewed(data, table, max_sections, false)?
+}
+
+/// The text profile, for hand-reviewed schemas only.
+pub fn read_text_sections(data: [u8], table: db2.catalog.Table, max_sections: u32) -> DecodedTable fails { RecordError } {
+    read_reviewed(data, table, max_sections, true)?
+}
+
+priv fn read_reviewed(data: [u8], table: db2.catalog.Table, max_sections: u32, text: bool) -> DecodedTable fails { RecordError } {
+    if table.catalog.is_none() { return read_sections(data, table, max_sections, text, Limits {})? }
+    // Report an earlier framing error first; a catalog schema then never passes.
+    if max_sections < 2 || max_sections > MAX_REGULAR_SECTIONS || data.len() > MAX_FILE_BYTES { fail .Limit }
+    let meta = Metadata.parse(data) catch { _ => fail .Metadata }
+    if meta.header.section_count > max_sections { fail .Limit }
+    if meta.header.section_count >= 2 && !table.matches(meta.header) { fail .Schema }
+    fail .Unsupported
+}
+
+/// Any catalog table whose shape this reader supports.
+pub fn read_catalog_sections(data: [u8], catalog: db2.catalog.Catalog, name: str, max_sections: u32) -> DecodedTable fails { RecordError } {
+    let .Some(table) = db2.catalog.table(catalog, name) else { fail .Schema }
+    read_sections(data, table, max_sections, table.has_text(), Limits {})?
+}

@@ -1,0 +1,8 @@
+/// Runs `forever-vmap` over a case file, for a byte comparison with the Rust crate.
+Package {
+    name: "vmap-parity"
+    src: "."
+    entry: "vmap_parity.main"
+    caps: [.Fs, .Env]
+    deps: [Dep { name: "forever-vmap", caps: [] }]
+}

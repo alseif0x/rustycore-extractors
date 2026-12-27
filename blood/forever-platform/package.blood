@@ -1,0 +1,9 @@
+/// Linux file leases, mount numbers and free space, plus the drive-path rules. No client data is read here.
+Package {
+    name: "forever-platform"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Net, .Process]
+    ffi: Ffi { symbols: ["fcntl", "gettid", "pthread_sigmask", "sigpending", "sigtimedwait", "syscall", "fstatvfs"] }
+}

@@ -11,9 +11,9 @@ a new comparison run.
 | Rust crate | Blood package | State |
 |---|---|---|
 | `forever-terrain` | `forever-terrain` | ported; synthetic comparison identical |
-| `forever-db2` | | pending |
-| `forever-platform` | | pending |
-| `forever-vmap` | | pending |
+| `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
+| `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
+| `forever-vmap` | `forever-vmap` | in progress: M2, WMO, trees and model files are ported and compared |
 | `forever-casc` | | pending |
 | `forever-navigation` | | pending |
 | `forever-extractor` | | pending |
@@ -21,6 +21,8 @@ a new comparison run.
 ```bash
 cd blood && blood check && blood test && blood lint
 terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
+db2-parity/run.sh NEW_WORK_DIR
+vmap-parity/run.sh NEW_WORK_DIR
 ```
 
 The comparison uses synthetic cases only. It does not establish extraction of

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (wmo/raw).
+/// The raw `VMAP04E` intermediate of a whole WMO.
+namespace vmap.wmo
+
+pub const MAX_RAW_BYTES: u64 = 67_108_864
+pub const MAX_MEMORY_BYTES: u64 = 268_435_456
+/// What one planned group costs in the Rust structure `Plan`.
+const PLAN_BYTES: u64 = 104
+
+@derive(Copy, Eq)
+pub struct ConversionLimits {
+    source: Limits = Limits {}
+    max_raw_bytes: u64 = MAX_RAW_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+}
+
+pub fn ConversionLimits.validate(l: ConversionLimits) fails { Error } {
+    l.source.validate()?
+    if l.max_raw_bytes > MAX_RAW_BYTES || l.max_memory_bytes > MAX_MEMORY_BYTES { fail .InvalidLimits }
+}
+
+/// The projection budget once `resident` bytes are in use.
+fn ConversionLimits.projection(l: ConversionLimits, resident: u64) -> Limits fails { Error } {
+    if resident > l.max_memory_bytes { fail .Limit }
+    let out = l.source
+    out.max_projection_bytes = std.num.min(l.source.max_projection_bytes, l.max_memory_bytes - resident)
+    out
+}
+
+pub struct ConvertedWmo { bytes: std.bytes.Bytes, groups: u32, triangles: u32 }
+
+@derive(Copy)
+struct Plan { liquid: Liquid, geometry_bytes: u64, emitted: bool }
+
+/// Converts the complete detailed inventory. None means that no group has a
+/// collision triangle, so the original writes no file.
+pub fn convert<L: LiquidLookup>(root: Root, groups: [GroupInput], lookup: L, limits: ConversionLimits) -> Option<ConvertedWmo> fails { Error } {
+    limits.validate()?
+    if groups.len() > limits.source.max_groups { fail .Limit }
+    Root.parse(root.bytes, limits.source)?
+    for input in groups { Group.parse(input.group.bytes, limits.source)? }
+    let contexts = resolve_contexts(root, groups, limits.projection(0)?)?
+    let resident = contexts.len() * CONTEXT_BYTES
+    if resident + contexts.len() * PLAN_BYTES > limits.max_memory_bytes { fail .Limit }
+    resident += contexts.len() * PLAN_BYTES
+    let plans = Vec.with_capacity<Plan>(contexts.len())
+    let triangles: u64 = 0
+    let emitted: u32 = 0
+    let subtotal: u64 = 24
+    for c in contexts {
+        let liquid = project_liquid<L>(root, c.group, lookup)
+        let geometry = c.project_geometry(limits.projection(resident)?)?
+        let bytes: u64 = 0
+        if geometry is .Some(g) {
+            triangles += g.indices.len() / 3
+            if triangles > 0xFFFF_FFFF { fail .Bounds }
+            emitted += 1
+            // A 36-byte group header and three 12-byte array headers.
+            bytes = 72 + g.batches.len() * 4 + g.indices.len() * 4 + g.vertices.len()
+        }
+        subtotal += bytes
+        // Stop as soon as geometry alone passes the size limit.
+        if triangles != 0 && subtotal > limits.max_raw_bytes { fail .Limit }
+        plans.push(Plan { liquid, geometry_bytes: bytes, emitted: geometry.is_some() })
+    }
+    if triangles == 0 { return .None }
+    let size: u64 = 24
+    for p in plans {
+        if !p.emitted { continue }
+        size += p.geometry_bytes + liquid_bytes(p.liquid)?
+        if size > limits.max_raw_bytes { fail .Limit }
+    }
+    if resident + size > limits.max_memory_bytes { fail .Limit }
+    resident += size
+    let o = std.bytes.Bytes.with_capacity(size)
+    o.push_bytes(vmap.RAW_MAGIC)
+    for v in [triangles.to_u32(), emitted, root.root_wmo_id, 0] { o.push_u32_le(v) }
+    for i in 0..contexts.len() {
+        let p = plans[i]
+        if !p.emitted { continue }
+        let .Some(g) = contexts[i].project_geometry(limits.projection(resident)?)? else { fail .Shape }
+        o.push_u32_le(g.flags)
+        o.push_u32_le(g.group_wmo_id)
+        for v in g.bounds { o.push_u32_le(v) }
+        o.push_u32_le(p.liquid.flags)
+        array_header(mut o, b"GRP ", g.batches.len(), 4)
+        for v in g.batches { o.push_u32_le(v) }
+        // The format declares two-byte indices and stores four-byte ones.
+        array_header(mut o, b"INDX", g.indices.len(), 2)
+        for v in g.indices { o.push_u32_le(v) }
+        array_header(mut o, b"VERT", g.vertices.len() / 12, 12)
+        o.push_bytes(g.vertices)
+        write_liquid(mut o, p.liquid)?
+    }
+    if o.len() != size { fail .Shape }
+    RawWmo.parse(o, limits)?
+    .Some(ConvertedWmo { bytes: move o, groups: emitted, triangles: triangles.to_u32() })
+}
+
+fn array_header(mut o: std.bytes.Bytes, tag: [u8], count: u64, width: u64) {
+    o.push_bytes(tag)
+    o.push_u32_le((4 + count * width).to_u32())
+    o.push_u32_le(count.to_u32())
+}
+
+/// The server reads heights into space sized from the tiles, so both must agree.
+fn consumer_shape(d: [u32; 4], limits: Limits) -> (u64, u64) fails { Error } {
+    for v in d { if v > 0x7FFF_FFFF { fail .Shape } }
+    let heights = d[0].to_u64() * d[1].to_u64()
+    let tiles = d[2].to_u64() * d[3].to_u64()
+    if tiles == 0 || heights != (d[2].to_u64() + 1) * (d[3].to_u64() + 1) { fail .Shape }
+    if heights > limits.max_vertices || tiles > limits.max_metadata_records { fail .Limit }
+    (heights, tiles)
+}
+
+fn liquid_bytes(l: Liquid) -> u64 fails { Error } {
+    if l.flags == 0 { return 0 }
+    let .Some(view) = l.view else { return 12 }
+    let (heights, tiles) = consumer_shape(view.dimensions, Limits {})?
+    42 + heights * 4 + tiles
+}
+
+fn write_liquid(mut o: std.bytes.Bytes, l: Liquid) fails { Error } {
+    let size = liquid_bytes(l)?
+    if size == 0 { return }
+    o.push_bytes(b"LIQU")
+    o.push_u32_le((size - 8).to_u32())
+    o.push_u32_le(l.type_id)
+    if l.view is .Some(v) {
+        o.push_bytes(v.bytes[0..30])
+        for i in 0..v.vertices.len() / 8 { o.push_bytes(v.vertices[i * 8 + 4..i * 8 + 8]) }
+        o.push_bytes(v.tiles)
+    }
+}
+
+/// A raw WMO, checked in full.
+@derive(Copy)
+pub struct RawWmo { bytes: [u8], groups: u32, triangles: u32, root_id: u32, limits: Limits }
+
+@derive(Copy)
+pub struct RawGroup {
+    flags: u32
+    id: u32
+    bounds: [u32; 6]
+    liquid_flags: u32
+    batches: [u8]
+    /// Four-byte indices.
+    indices: [u8]
+    vertices: [u8]
+    liquid: Option<RawLiquid>
+}
+
+@derive(Copy)
+pub struct RawLiquid { type_id: u32, header: Option<[u8]>, heights: [u8], tiles: [u8] }
+
+pub fn RawWmo.parse(b: [u8], limits: ConversionLimits) -> RawWmo fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_raw_bytes { fail .Limit }
+    let at: u64 = 0
+    if take(b, mut at, 8)? != vmap.RAW_MAGIC { fail .Shape }
+    let triangles = take_word(b, mut at)?
+    let groups = take_word(b, mut at)?
+    let root_id = take_word(b, mut at)?
+    if take_word(b, mut at)? != 0 || triangles == 0 || groups == 0 { fail .Shape }
+    if groups.to_u64() > limits.source.max_groups { fail .Limit }
+    let observed: u64 = 0
+    for _ in 0..groups {
+        let g = read_group(b, mut at, limits.source)?
+        observed += g.indices.len() / 12
+        if observed > 0xFFFF_FFFF { fail .Bounds }
+    }
+    if observed != triangles.to_u64() || at != b.len() { fail .Shape }
+    RawWmo { bytes: b, groups, triangles, root_id, limits: limits.source }
+}
+
+/// The next group; the file was already checked, so a None means the end.
+pub fn RawWmo.group_at(w: RawWmo, mut at: u64) -> Option<RawGroup> {
+    if at == 0 { at = 24 }
+    if at >= w.bytes.len() { return .None }
+    match try read_group(w.bytes, mut at, w.limits) { .Ok(g) => .Some(g), .Err(_) => .None }
+}
+
+fn take(b: [u8], mut at: u64, size: u64) -> [u8] fails { Error } {
+    if at + size > b.len() { fail .Bounds }
+    let start = at
+    at += size
+    b[start..start + size]
+}
+
+fn take_word(b: [u8], mut at: u64) -> u32 fails { Error } { vmap.word(take(b, mut at, 4)?, 0) }
+
+fn take_array(b: [u8], mut at: u64, tag: [u8], declared_width: u64, width: u64, cap: u64) -> [u8] fails { Error } {
+    if take(b, mut at, 4)? != tag { fail .Shape }
+    let declared = take_word(b, mut at)?.to_u64()
+    let count = take_word(b, mut at)?.to_u64()
+    if count > cap { fail .Limit }
+    if declared != 4 + count * declared_width { fail .Shape }
+    take(b, mut at, count * width)?
+}
+
+fn read_group(b: [u8], mut at: u64, limits: Limits) -> RawGroup fails { Error } {
+    let flags = take_word(b, mut at)?
+    let id = take_word(b, mut at)?
+    let box = bounds(take(b, mut at, 24)?, 0)?
+    let liquid_flags = take_word(b, mut at)?
+    if liquid_flags > 3 { fail .Shape }
+    let batches = take_array(b, mut at, b"GRP ", 4, 4, limits.max_metadata_records)?
+    for i in 0..batches.len() / 4 { if vmap.word(batches, i * 4) > 0xFFFF { fail .Shape } }
+    let indices = take_array(b, mut at, b"INDX", 2, 4, limits.max_indices)?
+    if indices.len() % 12 != 0 { fail .Shape }
+    let vertices = take_array(b, mut at, b"VERT", 12, 12, limits.max_vertices)?
+    if indices.is_empty() != vertices.is_empty() { fail .Shape }
+    if !vmap.all_finite(vertices) { fail .NonFinite }
+    let count = vertices.len() / 12
+    for i in 0..indices.len() / 4 { if vmap.word(indices, i * 4).to_u64() >= count { fail .Index } }
+    let liquid: Option<RawLiquid> = if liquid_flags == 0 { .None } else { .Some(read_liquid(b, mut at, liquid_flags, limits)?) }
+    RawGroup { flags, id, bounds: box, liquid_flags, batches, indices, vertices, liquid }
+}
+
+fn read_liquid(b: [u8], mut at: u64, flags: u32, limits: Limits) -> RawLiquid fails { Error } {
+    if take(b, mut at, 4)? != b"LIQU" { fail .Shape }
+    let declared = take_word(b, mut at)?.to_u64()
+    let start = at
+    let out = RawLiquid { type_id: take_word(b, mut at)?, header: .None, heights: empty(), tiles: empty() }
+    if flags & 1 != 0 {
+        let header = take(b, mut at, 30)?
+        let (heights, tiles) = consumer_shape([vmap.word(header, 0), vmap.word(header, 4), vmap.word(header, 8), vmap.word(header, 12)], limits)?
+        finite3(header, 16)?
+        let height_bytes = take(b, mut at, heights * 4)?
+        if !vmap.all_finite(height_bytes) { fail .NonFinite }
+        out = RawLiquid { type_id: out.type_id, header: .Some(header), heights: height_bytes, tiles: take(b, mut at, tiles)? }
+    }
+    if at - start != declared { fail .Shape }
+    out
+}

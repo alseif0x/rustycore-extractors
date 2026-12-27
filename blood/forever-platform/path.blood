@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-platform` (lib, path).
+namespace platform
+
+pub const MAX_ANCESTORS: u64 = 63
+pub const MAX_PATH_UNITS: u64 = 32_760
+pub const MAX_READ_BYTES: u64 = 67_108_864
+
+/// A fixed diagnostic without file names or system messages.
+@derive(Copy, Eq)
+pub enum Error { Path, Limit, Open, Missing, FileType, Reparse, HardLinks, Identity, Changed, Read, Allocation }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Path => "platform_path"
+        .Limit => "platform_limit"
+        .Open => "platform_open"
+        .Missing => "platform_missing"
+        .FileType => "platform_file_type"
+        .Reparse => "platform_reparse"
+        .HardLinks => "platform_hardlinks"
+        .Identity => "platform_identity"
+        .Changed => "platform_changed"
+        .Read => "platform_read"
+        .Allocation => "platform_allocation"
+    }
+}
+
+/// Limits a caller can only lower.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_ancestors: u64 = MAX_ANCESTORS
+    max_path_units: u64 = MAX_PATH_UNITS
+    max_read_bytes: u64 = MAX_READ_BYTES
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_ancestors == 0 || l.max_ancestors > MAX_ANCESTORS || l.max_path_units < 4 || l.max_path_units > MAX_PATH_UNITS
+        || l.max_read_bytes == 0 || l.max_read_bytes > MAX_READ_BYTES { fail .Limit }
+}
+
+/// A checked absolute drive path whose last part names a file.
+pub struct AbsolutePath { priv text: str, priv ends: Vec<u64> }
+
+pub fn AbsolutePath.parse(text: str, limits: Limits) -> AbsolutePath fails { Error } {
+    limits.validate()?
+    let b: [u8] = text
+    if b.len() < 4 || !letter(b[0]) || b[1] != ':' || b[2] != '\\' { fail .Path }
+    if b.len() > limits.max_path_units * 3 || units(b) > limits.max_path_units { fail .Limit }
+    let count: u64 = 1
+    for i in 3..b.len() { if b[i] == '\\' { count += 1 } }
+    if count > limits.max_ancestors { fail .Limit }
+    let ends = Vec.with_capacity<u64>(count)
+    let at: u64 = 3
+    while at <= b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\\')
+        component(b[at..end])?
+        ends.push(end)
+        at = end + 1
+    }
+    AbsolutePath { text: text.clone(), ends: move ends }
+}
+
+pub fn AbsolutePath.text(p: AbsolutePath) -> view str { p.text }
+pub fn AbsolutePath.ancestor_count(p: AbsolutePath) -> u64 { p.ends.len() }
+
+/// The drive root, each parent and then the file itself.
+pub fn AbsolutePath.prefixes(p: AbsolutePath) -> Vec<str> {
+    let out: Vec<str> = [p.text[0..3].clone()]
+    for end in p.ends { out.push(p.text[0..end].clone()) }
+    out
+}
+
+fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// UTF-16 units of well-formed UTF-8.
+fn units(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b {
+        if c & 0xC0 != 0x80 { n += 1 }
+        if c >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+const RESERVED: [[u8]; 6] = [b"con", b"prn", b"aux", b"nul", b"conin$", b"conout$"]
+
+fn component(v: [u8]) fails { Error } {
+    if v.is_empty() || units(v) > 255 { fail .Path }
+    let last = v[v.len() - 1]
+    if last == '.' || last == ' ' { fail .Path }
+    for c in v {
+        if c <= 0x1f || c == 0x7f || std.bytes.find_byte(b"<>:\"/|?*", 0, 8, c) < 8 { fail .Path }
+    }
+    // Windows reserves the stem even with an extension or spaces before it.
+    let end = std.bytes.find_byte(v, 0, v.len(), '.')
+    while end > 0 && v[end - 1] == ' ' { end -= 1 }
+    let stem = v[0..end]
+    for name in RESERVED { if folded(stem, name) { fail .Path } }
+    if stem.len() >= 4 && (folded(stem[0..3], b"com") || folded(stem[0..3], b"lpt")) {
+        let rest = stem[3..]
+        if rest.len() == 1 && rest[0] >= '1' && rest[0] <= '9' { fail .Path }
+        // The superscript digits one, two and three.
+        if rest.len() == 2 && rest[0] == 0xC2 && (rest[1] == 0xB9 || rest[1] == 0xB2 || rest[1] == 0xB3) { fail .Path }
+    }
+}
+
+fn folded(a: [u8], lower: [u8]) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        if c != lower[i] { return false }
+    }
+    true
+}

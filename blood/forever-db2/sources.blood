@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2.sources
+
+pub struct DirectRecord<T> {
+    pub id: u32
+    pub fields: T
+}
+
+pub struct MapFields {
+    pub wdt_file_data_id: i32
+    pub name: str
+    pub directory: str
+}
+
+/// Map as the collision loader reads it.
+pub struct VMapFields {
+    pub wdt_file_data_id: i32
+    /// The parent map, or the cosmetic parent when that is negative.
+    pub parent_map_id: i16
+    pub name: str
+    pub directory: str
+}
+
+/// Map as the navigation loader reads it. Both parents stay visible.
+@derive(Copy, Eq)
+pub struct NavigationMapFields {
+    pub map_type: u8
+    pub instance_type: i8
+    pub parent_map_id: i16
+    pub cosmetic_parent_map_id: i16
+    pub flags: i32
+}
+
+pub fn NavigationMapFields.effective_parent(f: NavigationMapFields) -> i16 {
+    if f.parent_map_id < 0 { f.cosmetic_parent_map_id } else { f.parent_map_id }
+}
+
+@derive(Copy, Eq)
+pub struct GameObjectFields { pub file_data_id: u32 }
+
+@derive(Copy, Eq)
+pub struct LiquidTypeFields {
+    pub sound_bank: u8 = 0
+    pub material_id: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub struct LiquidMaterialFields {
+    pub flags_bits: u32 = 0
+    pub lvf: i8 = 0
+}
+
+@derive(Copy, Eq)
+pub struct LiquidObjectFields { pub liquid_type_id: u16 = 0 }
+
+/// The fields one consumer takes from a fully decoded row.
+pub trait Project {
+    fn table_name() -> str
+    fn requires_text(field: u64) -> bool
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError }
+}
+
+impl Project for MapFields {
+    fn table_name() -> str { "Map" }
+    /// The reference assigns Name and Directory without a null check.
+    fn requires_text(field: u64) -> bool { field < 2 }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        let wdt_file_data_id = signed(row, 21)?
+        let directory = text(row, 0)?
+        MapFields { wdt_file_data_id, name: text(row, 1)?, directory: move directory }
+    }
+}
+
+impl Project for VMapFields {
+    fn table_name() -> str { "Map" }
+    fn requires_text(field: u64) -> bool { field < 2 }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        let wdt_file_data_id = signed(row, 21)?
+        let parent_map_id = short(row, 13)?
+        if parent_map_id < 0 { parent_map_id = short(row, 14)? }
+        let directory = text(row, 0)?
+        VMapFields { wdt_file_data_id, parent_map_id, name: text(row, 1)?, directory: move directory }
+    }
+}
+
+impl Project for NavigationMapFields {
+    fn table_name() -> str { "Map" }
+    fn requires_text(field: u64) -> bool { false }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        if row.fields.len() <= 25 || row.fields[25].len() != 3 { fail .Schema }
+        let .Signed(flags) = row.fields[25][0] else { fail .Schema }
+        let instance = signed(row, 8)?
+        if instance < -128 || instance > 127 { fail .Schema }
+        NavigationMapFields {
+            map_type: byte(row, 7)?
+            instance_type: instance.to_i8()
+            parent_map_id: short(row, 13)?
+            cosmetic_parent_map_id: short(row, 14)?
+            flags
+        }
+    }
+}
+
+impl Project for GameObjectFields {
+    fn table_name() -> str { "GameObjectDisplayInfo" }
+    fn requires_text(field: u64) -> bool { false }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        GameObjectFields { file_data_id: signed(row, 1)?.to_u32() }
+    }
+}
+
+impl Project for LiquidTypeFields {
+    fn table_name() -> str { "LiquidType" }
+    fn requires_text(field: u64) -> bool { false }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        LiquidTypeFields { sound_bank: byte(row, 3)?, material_id: byte(row, 14)? }
+    }
+}
+
+impl Project for LiquidMaterialFields {
+    fn table_name() -> str { "LiquidMaterial" }
+    fn requires_text(field: u64) -> bool { false }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        let lvf = signed(row, 1)?
+        if lvf < -128 || lvf > 127 { fail .Schema }
+        LiquidMaterialFields { flags_bits: signed(row, 0)?.to_u32(), lvf: lvf.to_i8() }
+    }
+}
+
+impl Project for LiquidObjectFields {
+    fn table_name() -> str { "LiquidObject" }
+    fn requires_text(field: u64) -> bool { false }
+    fn project(move row: db2.Row) -> Self fails { db2.RecordError } {
+        LiquidObjectFields { liquid_type_id: short(row, 2)?.to_u16() }
+    }
+}
+
+priv fn signed(row: db2.Row, i: u64) -> i32 fails { db2.RecordError } {
+    if i >= row.fields.len() || row.fields[i].len() != 1 { fail .Schema }
+    match row.fields[i][0] {
+        .Signed(v) => v
+        _ => fail .Schema
+    }
+}
+
+priv fn byte(row: db2.Row, i: u64) -> u8 fails { db2.RecordError } {
+    if i >= row.fields.len() || row.fields[i].len() != 1 { fail .Schema }
+    match row.fields[i][0] {
+        .Unsigned(v) if v < 256 => v.to_u8()
+        _ => fail .Schema
+    }
+}
+
+priv fn short(row: db2.Row, i: u64) -> i16 fails { db2.RecordError } {
+    let v = signed(row, i)?
+    if v < -32768 || v > 32767 { fail .Schema }
+    v.to_i16()
+}
+
+priv fn text(row: db2.Row, i: u64) -> str fails { db2.RecordError } {
+    if i >= row.fields.len() || row.fields[i].len() != 1 { fail .Schema }
+    match row.fields[i][0] {
+        .Text(v) => v.clone()
+        _ => fail .Schema
+    }
+}
+
+/// Collects projected rows in file order, duplicates included.
+pub struct Collector<T> { pub rows: Vec<DirectRecord<T>> }
+
+impl<T: Project> db2.Sink for Collector<T> {
+    fn physical(s: Self) -> bool { true }
+    fn requires_text(s: Self, field: u64) -> bool { T.requires_text(field) }
+    fn push(mut s: Self, id: u32, move row: db2.Row) fails { db2.RecordError } {
+        s.rows.push(DirectRecord<T> { id, fields: T.project(move row)? })
+    }
+}
+
+/// Validated rows and their unapplied copies.
+pub struct SourceRecords<T> {
+    pub direct: Vec<DirectRecord<T>>
+    pub copies: Vec<db2.RecordCopy>
+    /// Text bytes decoded so far, unselected fields included.
+    pub text_used: u64
+}
+
+/// Reads a complete file with the schema that `catalog` pins for this projection.
+pub fn read<T: Project>(data: [u8], catalog: db2.catalog.Catalog) -> SourceRecords<T> fails { db2.RecordError } {
+    let .Some(table) = db2.catalog.table(catalog, T.table_name()) else { fail .Schema }
+    let sink = Collector<T> { rows: [] }
+    let scan = db2.scan(data, table, .None, db2.Limits {}, .Strict, mut sink)?
+    let db2.Scan { copies, text_used, .. } = move scan
+    let Collector { rows } = move sink
+    SourceRecords<T> { direct: move rows, copies: move copies, text_used }
+}
+
+pub const MAP_ROW_LIMIT: u64 = 200_000
+pub const LIQUID_ROW_LIMIT: u64 = 300_000
+
+/// The text that copying a map row duplicates.
+pub trait CopiedText { fn copied_text(r: Self) -> u64 }
+
+impl CopiedText for MapFields { fn copied_text(r: Self) -> u64 { r.name.len() + r.directory.len() } }
+impl CopiedText for VMapFields { fn copied_text(r: Self) -> u64 { r.name.len() + r.directory.len() } }
+
+/// Appends copies of direct rows. A copied row never becomes a source, and of
+/// several direct rows with one id the last is copied.
+pub fn append_copies<T: CopiedText + std.Clone>(move source: SourceRecords<T>, limit: u64) -> Vec<DirectRecord<T>> fails { db2.RecordError } {
+    let SourceRecords { direct, copies, text_used } = move source
+    if direct.len() > limit { fail .Limit }
+    let budget = db2.Budget { used: text_used, limit: db2.TEXT_LIMIT }
+    let index: Map<u32, u64> = Map.new()
+    for i in 0..direct.len() { index.insert(direct[i].id, i) }
+    for c in copies {
+        let .Some(at) = index.lookup(c.source_id) else { continue }
+        if direct.len() >= limit { fail .Limit }
+        budget.charge(direct[at].fields.copied_text())?
+        let fields = direct[at].fields.clone()
+        direct.push(DirectRecord<T> { id: c.new_id, fields: move fields })
+    }
+    direct
+}
+
+/// The terrain list: copies applied, then rows without a WDT dropped.
+pub fn terrain_maps(move source: SourceRecords<MapFields>) -> Vec<DirectRecord<MapFields>> fails { db2.RecordError } {
+    let rows = append_copies(move source, MAP_ROW_LIMIT)?
+    rows.retain { r => r.fields.wdt_file_data_id != 0 }
+    rows
+}
+
+/// The collision list. Rows without a WDT stay, because they can be parents.
+pub fn vmap_maps(move source: SourceRecords<VMapFields>) -> Vec<DirectRecord<VMapFields>> fails { db2.RecordError } {
+    append_copies(move source, MAP_ROW_LIMIT)?
+}
+
+/// Liquid rows by id. As in the reference, copying a missing source first
+/// creates it with zero values.
+pub fn liquid_rows<T: std.Clone>(source: SourceRecords<T>, zero: T, limit: u64) -> std.BTreeMap<u32, T> fails { db2.RecordError } {
+    let rows = std.BTreeMap.new<u32, T>()
+    for r in source.direct { insert_bounded(mut rows, r.id, r.fields.clone(), limit)? }
+    for c in source.copies {
+        let value = rows.get_cloned(c.source_id) ?? zero.clone()
+        insert_bounded(mut rows, c.source_id, value.clone(), limit)?
+        insert_bounded(mut rows, c.new_id, move value, limit)?
+    }
+    rows
+}
+
+priv fn insert_bounded<T>(mut rows: std.BTreeMap<u32, T>, id: u32, move value: T, limit: u64) fails { db2.RecordError } {
+    if !rows.contains(id) && rows.len() >= limit { fail .Limit }
+    rows.insert(id, move value)
+}
+
+pub fn liquid_types(source: SourceRecords<LiquidTypeFields>) -> std.BTreeMap<u32, LiquidTypeFields> fails { db2.RecordError } {
+    liquid_rows(source, LiquidTypeFields {}, LIQUID_ROW_LIMIT)?
+}
+pub fn liquid_materials(source: SourceRecords<LiquidMaterialFields>) -> std.BTreeMap<u32, LiquidMaterialFields> fails { db2.RecordError } {
+    liquid_rows(source, LiquidMaterialFields {}, LIQUID_ROW_LIMIT)?
+}
+pub fn liquid_objects(source: SourceRecords<LiquidObjectFields>) -> std.BTreeMap<u32, LiquidObjectFields> fails { db2.RecordError } {
+    liquid_rows(source, LiquidObjectFields {}, LIQUID_ROW_LIMIT)?
+}

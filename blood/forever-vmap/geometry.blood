@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (wmo/geometry, wmo/liquid, wmo/doodads).
+namespace vmap.wmo
+
+/// What one group record costs in the Rust structure `GroupContext`.
+const CONTEXT_BYTES: u64 = 32
+
+@derive(Copy, Eq)
+pub enum SkipReason { Unreachable, AntiportalFlag, AntiportalName }
+
+@derive(Copy)
+pub struct GroupInput { file_data_id: u32, group: Group }
+
+@derive(Copy)
+pub struct GroupContext { group: Group, file_data_id: u32, group_wmo_id: u32, skip: Option<SkipReason> }
+
+/// Resolves the whole ordered inventory. Split groups inherit in one forward
+/// pass: an earlier parent's changed number is seen, a later one's is not.
+pub fn resolve_contexts(root: Root, groups: [GroupInput], limits: Limits) -> Vec<GroupContext> fails { Error } {
+    limits.validate()?
+    if root.bytes.len() > limits.max_input_bytes || root.chunk_count > limits.max_chunks || root.groups > limits.max_groups || groups.len() > limits.max_groups { fail .Limit }
+    let expected = root.detailed_group_ids()
+    if expected.len() != groups.len() { fail .Inventory }
+    for i in 0..groups.len() {
+        if groups[i].file_data_id != expected[i] { fail .Inventory }
+        if groups[i].group.bytes.len() > limits.max_input_bytes || groups[i].group.chunk_count > limits.max_chunks { fail .Limit }
+    }
+    let remaining = limits.max_projection_bytes
+    charge(groups.len(), CONTEXT_BYTES, mut remaining)?
+    let out = Vec.with_capacity<GroupContext>(groups.len())
+    for input in groups {
+        let g = input.group
+        let skip: Option<SkipReason> = if g.flags() & 0x80 != 0 {
+            .Some(.Unreachable)
+        } else if g.flags() & 0x0400_0000 != 0 {
+            .Some(.AntiportalFlag)
+        } else {
+            if g.name_offset() < 0 { fail .Name }
+            let at = g.name_offset().to_u64()
+            if at < root.names.len() && cstring(root.names, at)? == b"antiportal" { .Some(.AntiportalName) } else { .None }
+        }
+        out.push(GroupContext { group: g, file_data_id: input.file_data_id, group_wmo_id: g.group_wmo_id(), skip })
+    }
+    for i in 0..out.len() {
+        let g = out[i].group
+        if out[i].skip.is_some() || g.flags2() & 0x80 == 0 || g.parent() < 0 { continue }
+        let parent = g.parent().to_u64()
+        if parent < out.len() {
+            let id = out[parent].group_wmo_id
+            out[i].group_wmo_id = id
+        }
+    }
+    out
+}
+
+/// The collision part of a group: vertices renumbered in their own order, exact bits kept.
+pub struct Geometry { flags: u32, group_wmo_id: u32, bounds: [u32; 6], vertices: std.bytes.Bytes, indices: Vec<u32>, batches: Vec<u32> }
+
+const DROPPED: u32 = 0xFFFF_FFFF
+
+/// None when the group is skipped.
+pub fn GroupContext.project_geometry(c: GroupContext, limits: Limits) -> Option<Geometry> fails { Error } {
+    let g = c.group
+    limits.input(g.bytes)?
+    if g.vertex_count() > limits.max_vertices || g.index_count() > limits.max_indices || g.batch_count() > limits.max_metadata_records || g.chunk_count > limits.max_chunks { fail .Limit }
+    if c.skip.is_some() { return .None }
+    let selected: u64 = 0
+    for i in 0..g.triangle_count() { if g.keeps(i) { selected += 3 } }
+    let remaining = limits.max_projection_bytes
+    charge(g.vertex_count(), 4, mut remaining)?
+    let renumber = Vec.filled<u32>(g.vertex_count(), DROPPED)
+    for i in 0..g.triangle_count() {
+        if g.keeps(i) { for j in 0..3u64 { renumber[g.source_index(i * 3 + j).to_u64()] = 0 } }
+    }
+    let kept: u32 = 0
+    for i in 0..renumber.len() {
+        if renumber[i] != DROPPED { renumber[i] = kept; kept += 1 }
+    }
+    charge(kept.to_u64(), 12, mut remaining)?
+    charge(selected, 4, mut remaining)?
+    charge(g.batch_count(), 4, mut remaining)?
+    let vertices = std.bytes.Bytes.with_capacity(kept.to_u64() * 12)
+    let indices = Vec.with_capacity<u32>(selected)
+    let batches = Vec.with_capacity<u32>(g.batch_count())
+    for i in 0..g.batch_count() { batches.push(g.batch_value(i)) }
+    for i in 0..renumber.len() { if renumber[i] != DROPPED { vertices.push_bytes(g.vertices[i * 12..i * 12 + 12]) } }
+    for i in 0..g.triangle_count() {
+        if g.keeps(i) { for j in 0..3u64 { indices.push(renumber[g.source_index(i * 3 + j).to_u64()]) } }
+    }
+    .Some(Geometry { flags: g.flags(), group_wmo_id: c.group_wmo_id, bounds: vmap.six(g.header, 12), vertices: move vertices, indices: move indices, batches: move batches })
+}
+
+/// LiquidType and LiquidMaterial facts; a missing entry never hides a liquid.
+pub trait LiquidLookup {
+    fn material_id(s: Self, type_id: u32) -> Option<u8>
+    fn material_flags(s: Self, material_id: u8) -> Option<u32>
+}
+
+/// Flag 1 marks surface data and 2 an admitted group type.
+@derive(Copy)
+pub struct Liquid { flags: u32, type_id: u32, view: Option<LiquidView> }
+
+pub fn project_liquid<L: LiquidLookup>(root: Root, group: Group, lookup: L) -> Liquid {
+    let source = group.source_liquid_type()
+    let type_id = if root.flags & 4 != 0 {
+        legacy_type(source, group.flags())
+    } else if source == 15 {
+        0
+    } else {
+        legacy_type(source.wrapping_add(1), group.flags())
+    }
+    let flags: u32 = if type_id != 0 && !hidden<L>(type_id, lookup) { 2 } else { 0 }
+    let view = group.liquid
+    if view is .Some(v) {
+        flags |= 1
+        if type_id == 0 {
+            for tile in v.tiles {
+                if tile & 0x0F != 15 { type_id = legacy_type((tile & 0x0F).to_u32() + 1, group.flags()); break }
+            }
+        }
+        // Type zero is looked up too: an entry for it may still hide the surface.
+        if hidden<L>(type_id, lookup) { flags = 0 }
+    }
+    Liquid { flags, type_id, view: if flags & 1 != 0 { view } else { .None } }
+}
+
+fn hidden<L: LiquidLookup>(type_id: u32, lookup: L) -> bool {
+    let .Some(material) = lookup.material_id(type_id) else { return false }
+    let .Some(flags) = lookup.material_flags(material) else { return false }
+    flags & 2 != 0
+}
+
+fn legacy_type(type_id: u32, flags: u32) -> u32 {
+    if type_id < 1 || type_id >= 21 { return type_id }
+    match (type_id - 1) & 3 {
+        0 => if flags & 0x80000 != 0 { 14 } else { 13 }
+        1 => 14
+        2 => 19
+        _ => 20
+    }
+}
+
+@derive(Copy)
+pub enum Target { FileDataId(u32), Name([u8]) }
+
+/// One model the root asks for, with its `MODN` byte offset or `MODI` position.
+@derive(Copy)
+pub struct Request { name_index: u32, target: Target }
+
+/// Every request in file order, used or not. Only zero `MODI` entries are left out.
+pub fn requests(root: Root) -> Vec<Request> {
+    let out: Vec<Request> = []
+    if root.doodad_names is .Some(names) {
+        let at: u64 = 0
+        while at < names.len() {
+            let end = std.bytes.find_byte(names, at, names.len(), 0)
+            out.push(Request { name_index: at.to_u32(), target: .Name(names[at..end]) })
+            at = end + 1
+        }
+    } else if root.doodad_ids is .Some(ids) {
+        for i in 0..ids.len() / 4 {
+            let id = vmap.word(ids, i * 4)
+            if id != 0 { out.push(Request { name_index: i.to_u32(), target: .FileDataId(id) }) }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { Ok, OkNoCollision, FailedNoCollision }
+
+@derive(Copy, Eq)
+pub struct SetReference { set_index: u64, reference: u16 }
+
+/// The admitted doodads: sorted unique spawn numbers and each set's range.
+pub struct Selection { references: Vec<u16>, sets: Vec<(u32, u32)> }
+
+/// What the Rust structure keeps in memory; used by callers' budgets.
+pub fn Selection.resident_bytes(s: Selection) -> u64 { s.references.len() * 2 + s.sets.len() * 8 }
+
+pub fn Selection.outcome(s: Selection, has_geometry: bool) -> Outcome {
+    if has_geometry { .Ok } else if !s.sets.is_empty() && !s.references.is_empty() { .OkNoCollision } else { .FailedNoCollision }
+}
+
+/// Set zero, then the requested one when it is another and exists.
+pub fn Selection.set_references(s: Selection, requested: u16) -> Vec<SetReference> {
+    let out: Vec<SetReference> = []
+    if s.sets.is_empty() { return out }
+    s.append_set(0, mut out)
+    if requested != 0 && requested.to_u64() < s.sets.len() { s.append_set(requested.to_u64(), mut out) }
+    out
+}
+
+fn Selection.append_set(s: Selection, index: u64, mut out: Vec<SetReference>) {
+    let (start, end) = s.sets[index]
+    for r in s.references {
+        if r.to_u32() >= end { break }
+        if r.to_u32() >= start { out.push(SetReference { set_index: index, reference: r }) }
+    }
+}
+
+/// Selects the doodads whose model has collision. `valid_names` holds the
+/// request numbers that succeeded; an unknown one is an error.
+pub fn resolve_doodads(root: Root, groups: [GroupInput], valid_names: [u32], limits: Limits) -> Selection fails { Error } {
+    Root.parse(root.bytes, limits)?
+    for input in groups { Group.parse(input.group.bytes, limits)? }
+    if valid_names.len() > limits.max_metadata_records { fail .Limit }
+    let contexts = resolve_contexts(root, groups, limits)?
+    let remaining = limits.max_projection_bytes - contexts.len() * CONTEXT_BYTES
+    charge(valid_names.len(), 4, mut remaining)?
+    let valid: std.BTreeSet<u32> = std.BTreeSet.new()
+    for name in valid_names { valid.insert(name) }
+    let known: u64 = 0
+    for request in requests(root) { if valid.contains(request.name_index) { known += 1 } }
+    if known != valid.len() { fail .Name }
+    let seen_count = if root.doodad_spawn_count() > 65536 { 65536 } else { root.doodad_spawn_count() }
+    charge(seen_count, 1, mut remaining)?
+    let seen = Vec.filled<bool>(seen_count, false)
+    let count: u64 = 0
+    for c in contexts {
+        if c.skip.is_some() { continue }
+        for i in 0..c.group.reference_count() {
+            let reference = c.group.reference(i).to_u64()
+            // References past the spawn table are ignored, as in the original.
+            if reference >= seen_count || seen[reference] { continue }
+            if valid.contains(vmap.word(root.spawns, reference * 40) & 0x00FF_FFFF) { seen[reference] = true; count += 1 }
+        }
+    }
+    charge(count, 2, mut remaining)?
+    let references = Vec.with_capacity<u16>(count)
+    for i in 0..seen_count { if seen[i] { references.push(i.to_u16()) } }
+    charge(root.doodad_set_count(), 8, mut remaining)?
+    let sets = Vec.with_capacity<(u32, u32)>(root.doodad_set_count())
+    for i in 0..root.doodad_set_count() {
+        let start = vmap.word(root.sets, i * 32 + 20)
+        sets.push((start, start + vmap.word(root.sets, i * 32 + 24)))
+    }
+    Selection { references: move references, sets: move sets }
+}

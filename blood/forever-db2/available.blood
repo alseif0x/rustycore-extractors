@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-db2`; same formats and error codes.
+namespace db2.available
+
+/// Readers for files with missing parts. The caller supplies an authenticated
+/// source that never makes up bytes for a hole.
+pub const PROFILE_70374: str = "wowdbdefs-70374-available-sections-disabled-v1"
+pub const PROFILE_70425: str = "wowdbdefs-70425-available-sections-disabled-v1"
+pub const PROFILE_70450: str = "wowdbdefs-70450-available-sections-disabled-v1"
+pub const PROFILE_70862: str = "wowdbdefs-70862-available-sections-disabled-v1"
+pub const PROFILE_NAVIGATION_70450: str = "wowdbdefs-70450-available-navigation-v1"
+
+@derive(Copy, Eq)
+pub struct Unavailable {}
+
+/// Every requested byte must be available, or the call fails.
+pub trait Source {
+    fn declared_bytes(s: Self) -> u64
+    fn range(s: Self, offset: u64, size: u64) -> [u8] fails { Unavailable }
+}
+
+/// A source with no missing parts.
+@derive(Copy)
+pub struct Whole { pub bytes: [u8] }
+
+impl Source for Whole {
+    fn declared_bytes(s: Self) -> u64 { s.bytes.len() }
+    fn range(s: Self, offset: u64, size: u64) -> [u8] fails { Unavailable } {
+        if offset > s.bytes.len() || size > s.bytes.len() - offset { fail Unavailable {} }
+        s.bytes[offset..offset + size]
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SectionState {
+    Admitted
+    /// Any nonzero TACT id. The section is omitted.
+    UnknownTact
+}
+
+@derive(Copy, Eq)
+pub struct SectionCoverage {
+    pub ordinal: u32
+    pub declared_records: u32
+    pub declared_copies: u32
+    pub state: SectionState
+}
+
+pub struct StructuralFacts {
+    /// Payload sizes of the TACT sections, in file order.
+    pub tact_payload_sizes: Vec<u64>
+    pub tact_payload_offsets: Vec<u64>
+    pub sections: Vec<SectionCoverage>
+}
+
+pub struct AvailableRecords<T> {
+    pub records: db2.sources.SourceRecords<T>
+    pub sections: Vec<SectionCoverage>
+}
+
+pub fn all_admitted(sections: [SectionCoverage]) -> bool {
+    for s in sections { if s.state != SectionState.Admitted { return false } }
+    true
+}
+
+const MAX_BYTES: u64 = 16_777_216
+const MAX_ROWS: u64 = 100_000
+const MAX_VALUES: u64 = 1_000_000
+
+@derive(Copy)
+priv struct Extent {
+    records: u64
+    strings: u64
+    ids: u64
+    copies: u64
+    end: u64
+    ordinal: u64
+    /// Where this section's text starts in the joined tables, omitted ones included.
+    logical: u64
+    admitted: bool
+}
+
+/// The text tables of the available sections.
+@derive(Copy)
+priv struct Pools<S> {
+    source: view S
+    extents: [Extent]
+}
+
+impl<S: Source> db2.Pool for Pools<S> {
+    /// Text can continue into the next table, but never into an omitted one.
+    fn text(p: Self, at: u64, mode: db2.TextMode, mut budget: db2.Budget) -> str fails { db2.RecordError } {
+        let next = at
+        let out = std.bytes.Bytes.new()
+        while true {
+            let i: u64 = 0
+            while i < p.extents.len() && !(next >= p.extents[i].logical && next - p.extents[i].logical < p.extents[i].ids - p.extents[i].strings) { i += 1 }
+            if i == p.extents.len() { fail .String }
+            if !p.extents[i].admitted { fail .Bounds }
+            let offset = next - p.extents[i].logical
+            let tail = bytes<S>(p.source, p.extents[i].strings + offset, p.extents[i].ids - p.extents[i].strings - offset)?
+            let count = std.bytes.find_byte(tail, 0, tail.len(), 0)
+            budget.charge(count)?
+            out.push_bytes(tail[..count])
+            if count < tail.len() { return db2.text_of(out, mode)? }
+            next += count
+        }
+        fail .String
+    }
+}
+
+/// Reads the rows of every section that is not TACT-declared.
+pub fn read<T: db2.sources.Project, S: Source>(input: S, catalog: db2.catalog.Catalog) -> AvailableRecords<T> fails { db2.RecordError } {
+    let size = input.declared_bytes()
+    if size > MAX_BYTES { fail .Limit }
+    let raw_header = bytes(input, 0, db2.HEADER_SIZE)?
+    let h = db2.Header.parse(raw_header) catch { _ => fail .Metadata }
+    let .Some(table) = db2.catalog.table(catalog, T.table_name()) else { fail .Schema }
+    if !table.matches(h) { fail .Schema }
+    if h.sparse() || h.parent_lookup_count != 0 || table.parent >= 0 || table.index >= 0 { fail .Unsupported }
+    if h.section_count > 16 || h.record_count.to_u64() > MAX_ROWS || h.record_count.to_u64() * table.values() > MAX_VALUES { fail .Limit }
+    if h.record_size == 0 { fail .Bounds }
+    let prefix = db2.HEADER_SIZE + h.section_count.to_u64() * db2.SECTION_SIZE
+    let framing = bytes(input, 0, prefix)?
+    let meta = db2.Metadata.parse(framing) catch { _ => fail .Metadata }
+    let global = prefix + h.field_count.to_u64() * 4 + h.column_meta_size.to_u64() + h.pallet_data_size.to_u64() + h.common_data_size.to_u64()
+    let columns = db2.Columns.parse(bytes(input, 0, global)?, h, prefix)?
+    if columns.end != global { fail .Column }
+    for i in 0..table.physical {
+        if table.fields[i].kind == db2.catalog.Kind.Text && columns.all[i].compression != 0 { fail .Column }
+    }
+    let end = skip_encrypted_ids(input, meta.sections, global)?
+    let extents: Vec<Extent> = []
+    let coverage: Vec<SectionCoverage> = []
+    let rows: u64 = 0
+    let copy_count: u64 = 0
+    let strings: u64 = 0
+    let record_size = h.record_size.to_u64()
+    for s in meta.sections {
+        if s.catalog_data_count != 0 || s.catalog_data_offset != 0 || s.parent_lookup_data_size != 0 { fail .Unsupported }
+        if s.file_offset.to_u64() != end { fail .Bounds }
+        let ordinal = rows
+        let count = s.record_count.to_u64()
+        rows += count
+        copy_count += s.copy_table_count.to_u64()
+        if rows > MAX_ROWS || copy_count > MAX_ROWS { fail .Limit }
+        let text_at = end + count * record_size
+        let ids = text_at + s.string_table_size.to_u64()
+        if s.id_table_size.to_u64() != count * 4 { fail .Id }
+        let extent = Extent {
+            records: end
+            strings: text_at
+            ids
+            copies: ids + count * 4
+            end: ids + count * 4 + s.copy_table_count.to_u64() * 8
+            ordinal
+            logical: strings
+            admitted: !s.tact_declared
+        }
+        end = extent.end
+        if end > size { fail .Bounds }
+        strings += s.string_table_size.to_u64()
+        extents.push(extent)
+        coverage.push(cover(coverage.len(), s))
+    }
+    if end != size || rows != h.record_count.to_u64() || strings != h.string_table_size.to_u64() { fail .Bounds }
+    // Every known payload must be available before any row is decoded.
+    for e in extents { if e.admitted { let _ = bytes(input, e.records, e.end - e.records)? } }
+    let frame = db2.Frame { header: h, table: move table, columns: move columns.all, rows }
+    let budget = db2.Budget { used: 0, limit: db2.TEXT_LIMIT }
+    let sink = db2.sources.Collector<T> { rows: [] }
+    let copies: Vec<db2.RecordCopy> = []
+    for n in 0..extents.len() {
+        let e = extents[n]
+        if !e.admitted { continue }
+        for i in 0..meta.sections[n].record_count.to_u64() {
+            let raw = bytes(input, e.records + i * record_size, record_size)?
+            let id = db2.repaired_id(db2.word(bytes(input, e.ids + i * 4, 4)?, 0), h.min_id, e.ordinal + i)?
+            let pools = Pools<S> { source: input, extents: extents }
+            sink.push(id, frame.row(raw, id, e.ordinal + i, pools, sink, .Strict, mut budget)?)?
+        }
+        let count = meta.sections[n].copy_table_count.to_u64()
+        copies.append_move(db2.read_copies(bytes(input, e.copies, count * 8)?, 0, count))
+    }
+    let db2.sources.Collector { rows: direct } = move sink
+    AvailableRecords<T> {
+        records: db2.sources.SourceRecords<T> { direct: move direct, copies: move copies, text_used: budget.used }
+        sections: move coverage
+    }
+}
+
+priv fn cover(ordinal: u64, s: db2.Section) -> SectionCoverage {
+    SectionCoverage {
+        ordinal: ordinal.to_u32()
+        declared_records: s.record_count
+        declared_copies: s.copy_table_count
+        state: if s.tact_declared { .UnknownTact } else { .Admitted }
+    }
+}
+
+/// The id lists of encrypted sections come before every payload.
+priv fn skip_encrypted_ids<S: Source>(input: S, sections: [db2.Section], start: u64) -> u64 fails { db2.RecordError } {
+    let end = start
+    let total: u64 = 0
+    for s in sections {
+        if !s.tact_declared { continue }
+        let count = db2.word(bytes(input, end, 4)?, 0).to_u64()
+        total += count
+        if total > MAX_ROWS { fail .Limit }
+        let _ = bytes(input, end, 4 + count * 4)?
+        end += 4 + count * 4
+    }
+    end
+}
+
+priv fn bytes<S: Source>(input: S, at: u64, size: u64) -> [u8] fails { db2.RecordError } {
+    if at > input.declared_bytes() || size > input.declared_bytes() - at { fail .Bounds }
+    if size == 0 { return b"" }
+    let found = input.range(at, size) catch { _ => fail .Bounds }
+    if found.len() != size { fail .Bounds }
+    found
+}
+
+/// Limits for a table's section count and declared values.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub sections: u64 = 16
+    pub values: u64 = 1_000_000
+}
+
+/// Fixed limits for any later build whose schema matches build 70862.
+pub const SCHEMA_BOUND_SHAPE: Shape = Shape { sections: 64, values: 4_000_000 }
+
+/// Wider shapes that recorded real attempts of these two builds needed.
+pub fn shape(catalog: db2.catalog.Catalog, name: str) -> Shape {
+    let later = catalog == db2.catalog.Catalog.Build70862
+    match name {
+        "Item" => Shape { sections: 17 }
+        "ItemSparse" => Shape { values: if later { 1_314_440 } else { 1_309_884 } }
+        "SpellEffect" => Shape { values: if later { 1_286_759 } else { 1_276_783 } }
+        _ => Shape {}
+    }
+}
+
+/// Checks framing for a later build, and that the header is this 70862 table.
+pub fn read_structure_schema_bound<S: Source>(input: S, name: str) -> StructuralFacts fails { db2.RecordError } {
+    let header = input.range(0, db2.HEADER_SIZE) catch { _ => fail .Bounds }
+    if header.len() != db2.HEADER_SIZE { fail .Bounds }
+    require_schema_70862(header, name)?
+    read_structure(input, SCHEMA_BOUND_SHAPE)?
+}
+
+pub fn require_schema_70862(header: [u8], name: str) fails { db2.RecordError } {
+    let h = db2.Header.parse(header) catch { _ => fail .Metadata }
+    let .Some(table) = db2.catalog.table(.Build70862, name) else { fail .Schema }
+    if !table.matches(h) { fail .Schema }
+}
+
+/// Checks framing without a schema. A TACT section must be entirely zero-filled.
+pub fn read_structure<S: Source>(input: S, limits: Shape) -> StructuralFacts fails { db2.RecordError } {
+    let size = input.declared_bytes()
+    if size > MAX_BYTES { fail .Limit }
+    let raw_header = bytes(input, 0, db2.HEADER_SIZE)?
+    let h = db2.Header.parse(raw_header) catch { _ => fail .Metadata }
+    if h.section_count.to_u64() > limits.sections || h.record_count.to_u64() > MAX_ROWS { fail .Limit }
+    if h.record_size == 0 { fail .Bounds }
+    if h.record_count.to_u64() * std.num.max(h.total_field_count, h.field_count).to_u64() > limits.values { fail .Limit }
+    let prefix = db2.HEADER_SIZE + h.section_count.to_u64() * db2.SECTION_SIZE
+    let framing = bytes(input, 0, prefix)?
+    let meta = db2.Metadata.parse(framing) catch { _ => fail .Metadata }
+    let global = prefix + h.field_count.to_u64() * 4 + h.column_meta_size.to_u64() + h.pallet_data_size.to_u64() + h.common_data_size.to_u64()
+    let _ = bytes(input, 0, global)?
+    let end = skip_encrypted_ids(input, meta.sections, global)?
+    let out = StructuralFacts { tact_payload_sizes: [], tact_payload_offsets: [], sections: [] }
+    let rows: u64 = 0
+    let copies: u64 = 0
+    let strings: u64 = 0
+    let catalog_rows: u64 = 0
+    let parents: u64 = 0
+    for s in meta.sections {
+        if !h.sparse() && (s.catalog_data_count != 0 || s.catalog_data_offset != 0) { fail .Unsupported }
+        if s.file_offset.to_u64() != end { fail .Bounds }
+        rows += s.record_count.to_u64()
+        copies += s.copy_table_count.to_u64()
+        if rows > MAX_ROWS || copies > MAX_ROWS { fail .Limit }
+        strings += s.string_table_size.to_u64()
+        let payload = end
+        if h.sparse() {
+            catalog_rows += s.catalog_data_count.to_u64()
+            if catalog_rows > MAX_ROWS { fail .Limit }
+            end = sparse_catalog(input, s, payload, size)?
+            let ids = id_table_size(s)?
+            let _ = bytes(input, end, ids)?
+            end += ids
+        } else {
+            let ids = id_table_size(s)?
+            end += s.record_count.to_u64() * h.record_size.to_u64() + s.string_table_size.to_u64() + ids + s.copy_table_count.to_u64() * 8
+            if end > size { fail .Bounds }
+        }
+        end = skip_parents(input, end, h.parent_lookup_count, s, mut parents)?
+        if s.tact_declared {
+            for b in bytes(input, payload, end - payload)? { if b != 0 { fail .PartialZerofill } }
+            out.tact_payload_offsets.push(payload)
+            out.tact_payload_sizes.push(end - payload)
+        }
+        out.sections.push(cover(out.sections.len(), s))
+    }
+    if end != size || rows != h.record_count.to_u64() || strings != h.string_table_size.to_u64() { fail .Bounds }
+    out
+}
+
+/// Checks a sparse section's records and catalog, and returns where the catalog ends.
+priv fn sparse_catalog<S: Source>(input: S, s: db2.Section, payload: u64, size: u64) -> u64 fails { db2.RecordError } {
+    let start = s.catalog_data_offset.to_u64()
+    if start < payload || start > size { fail .Bounds }
+    if !s.tact_declared { let _ = bytes(input, payload, start - payload)? }
+    let count = s.catalog_data_count.to_u64()
+    let entries = count * 4 + s.copy_table_count.to_u64() * 8
+    let catalog = bytes(input, start, entries + count * 6)?
+    if !s.tact_declared {
+        for i in 0..count {
+            let at = db2.word(catalog, entries + i * 6).to_u64()
+            let length = db2.half(catalog, entries + i * 6 + 4).to_u64()
+            if at < payload || length == 0 || at + length > start { fail .Bounds }
+        }
+    }
+    start + entries + count * 6
+}
+
+priv fn id_table_size(s: db2.Section) -> u64 fails { db2.RecordError } {
+    let size = s.id_table_size.to_u64()
+    if size != 0 && size != s.record_count.to_u64() * 4 && size != s.catalog_data_count.to_u64() * 4 { fail .Id }
+    size
+}
+
+priv fn skip_parents<S: Source>(input: S, at: u64, lookups: u32, s: db2.Section, mut total: u64) -> u64 fails { db2.RecordError } {
+    let declared = s.parent_lookup_data_size.to_u64()
+    if lookups == 0 {
+        if declared != 0 { fail .Bounds }
+        return at
+    }
+    if s.tact_declared {
+        if declared < 12 || (declared - 12) % 8 != 0 { fail .Bounds }
+    } else if declared != 12 + db2.word(bytes(input, at, 4)?, 0).to_u64() * 8 {
+        fail .Bounds
+    }
+    total += (declared - 12) / 8
+    if total > MAX_ROWS { fail .Limit }
+    let _ = bytes(input, at, declared)?
+    at + declared
+}
