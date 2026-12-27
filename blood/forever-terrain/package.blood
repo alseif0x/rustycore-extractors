@@ -1,0 +1,7 @@
+/// Bounded WDT/ADT readers and the MAPS v10 writer. No I/O and no native code.
+Package {
+    name: "forever-terrain"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace terrain.tests
+
+priv fn frame(mut out: std.bytes.Bytes, tag: u32, payload: [u8]) {
+    out.push_u32_le(tag)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+/// One cell at (0, 0) with a flat base height and no MCVT.
+priv fn small_adt(version: u32, base: f32) -> std.bytes.Bytes {
+    let v = std.bytes.Bytes.new()
+    v.push_u32_le(version)
+    let cell = std.bytes.Bytes.zeroed(128)
+    cell.put_u32_le(52, 77)
+    cell.put_u32_le(112, base.to_bits())
+    let out = std.bytes.Bytes.new()
+    frame(mut out, terrain.MVER, v)
+    frame(mut out, terrain.MCNK, cell)
+    out
+}
+
+@derive(Copy)
+struct NoLiquid {}
+
+impl terrain.liquid.Lookup for NoLiquid {
+    fn liquid_type(l: Self, id: u32) -> Option<terrain.liquid.LiquidType> { .None }
+    fn material(l: Self, id: u32) -> Option<terrain.liquid.LiquidMaterial> { .None }
+}
+
+priv fn context(build: u32) -> terrain.conversion.Context {
+    terrain.conversion.Context { map_id: 0, tile_y: 1, tile_x: 2, build, pack: true }
+}
+
+test "tags are reversed on disk" {
+    let c = terrain.Chunks.parse(b"REVM\x04\x00\x00\x00\x12\x00\x00\x00", terrain.Limits {})?
+    assert c.all.len() == 1 && c.all[0].fourcc == terrain.MVER
+    assert terrain.word(c.all[0].payload, 0) == 18
+}
+
+test "a cut frame rejects the whole input" {
+    let whole = small_adt(18, 1.0)
+    for size in 1..12u64 {
+        let r = try terrain.Chunks.parse(whole.view_range(0, size), terrain.Limits {})
+        assert r is .Err(terrain.Error.Truncated)
+    }
+}
+
+test "the unique lookup refuses a repeated tag" {
+    let b = std.bytes.Bytes.new()
+    frame(mut b, terrain.MCVT, b"")
+    frame(mut b, terrain.MCVT, b"")
+    let c = terrain.Chunks.parse(b, terrain.Limits {})?
+    assert (try c.unique(terrain.MCVT)) is .Err(terrain.Error.DuplicateChunk)
+    assert c.unique(terrain.MAIN)?.is_none()
+}
+
+test "a later build converts and verifies only as itself" {
+    let adt = small_adt(18, 25.0)
+    let gate = terrain.maps.Gate.SchemaBound
+    let tile = terrain.conversion.convert(adt, NoLiquid {}, context(71619), terrain.conversion.Limits {}, gate)?
+    terrain.maps.verify(gate, tile.bytes, 71619, terrain.maps.MAX_MAP_BYTES)?
+    assert terrain.word(tile.bytes, 8) == 71619 && tile.stats.unique_cells == 1 && tile.stats.missing_mcvt == 1
+    assert (try terrain.maps.verify(gate, tile.bytes, 71620, terrain.maps.MAX_MAP_BYTES)) is .Err(terrain.maps.Error.UnsupportedBuild)
+    assert (try terrain.maps.verify(.Build70450, tile.bytes, 70450, terrain.maps.MAX_MAP_BYTES)) is .Err(terrain.maps.Error.UnsupportedBuild)
+}
+
+test "errors keep the Rust codes" {
+    let r = try terrain.conversion.convert(small_adt(17, 0.0), NoLiquid {}, context(71619), terrain.conversion.Limits {}, .SchemaBound)
+    let .Err(e) = r else { assert false; return }
+    assert e.code() == "terrain_unsupported_version"
+    let old = try terrain.conversion.convert(small_adt(18, 0.0), NoLiquid {}, context(70862), terrain.conversion.Limits {}, .SchemaBound)
+    let .Err(f) = old else { assert false; return }
+    assert f.code() == "maps_unsupported_build"
+}

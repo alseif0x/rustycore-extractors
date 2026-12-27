@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.liquid_section
+
+pub const HEADER_BYTES: u64 = 16
+pub const TYPE_BYTES: u64 = 768
+pub const MAX_SECTION_BYTES: u64 = 67_348
+pub const NO_TYPE: u8 = 1
+pub const NO_HEIGHT: u8 = 2
+pub const INVISIBLE_HEIGHT: f32 = -2000.0
+pub const INVISIBLE_BITS: u32 = 0xC4FA_0000
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidShape
+    InvalidVisibility
+    NonFiniteHeight
+    Limit
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidShape => "liquid_section_invalid_shape"
+        .InvalidVisibility => "liquid_section_invalid_visibility"
+        .NonFiniteHeight => "liquid_section_nonfinite_height"
+        .Limit => "liquid_section_policy_limit"
+    }
+}
+
+/// The MLIQ section bytes, or none when the tile has no liquid.
+pub fn build(show: [u8], entries: [u16], liquid_flags: [u8], height_bits: [u32], pack: bool, max_bytes: u64) -> Option<Vec<u8>> fails { Error } {
+    if show.len() != 16_384 || entries.len() != 256 || liquid_flags.len() != 256 || height_bits.len() != 16_641 {
+        fail .InvalidShape
+    }
+    for value in show { if value > 1 { fail .InvalidVisibility } }
+    for bits in height_bits { if !terrain.finite_bits(bits) { fail .NonFiniteHeight } }
+    let full_type = false
+    for i in 1..256u64 {
+        if entries[i] != entries[0] || liquid_flags[i] != liquid_flags[0] { full_type = true }
+    }
+    if !full_type && liquid_flags[0] == 0 { return .None }
+    let min_x: u64 = 128
+    let min_y: u64 = 128
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let minimum: f32 = 20000.0
+    let maximum: f32 = -20000.0
+    // Only the 128x128 samples set the extrema; hidden ones count as -2000.
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            if show[y * 128 + x] != 0 {
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+                let height = std.f32.from_bits(height_bits[y * 129 + x])
+                if height > maximum { maximum = height }
+                if height < minimum { minimum = height }
+            } else if minimum > INVISIBLE_HEIGHT {
+                minimum = INVISIBLE_HEIGHT
+            }
+        }
+    }
+    let empty = min_x > max_x || min_y > max_y
+    let no_height = empty || maximum == minimum || (pack && maximum - minimum < 0.001)
+    // An empty crop stores 0 - 128 + 2 as a byte, 130, like the reference.
+    let width = (max_x + 258 - min_x).to_u8()
+    let height = (max_y + 258 - min_y).to_u8()
+    let size = HEADER_BYTES
+    if full_type { size += TYPE_BYTES }
+    if !no_height { size += width.to_u64() * height.to_u64() * 4 }
+    if size > max_bytes || size > MAX_SECTION_BYTES { fail .Limit }
+    let flags: u8 = 0
+    if !full_type { flags = flags | NO_TYPE }
+    if no_height { flags = flags | NO_HEIGHT }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b"MLIQ")
+    out.push_byte(flags)
+    out.push_byte(if full_type { 0 } else { liquid_flags[0] })
+    out.push_u16_le(if full_type { 0 } else { entries[0] })
+    out.push_byte(min_x.to_u8())
+    out.push_byte(min_y.to_u8())
+    out.push_byte(width)
+    out.push_byte(height)
+    out.push_u32_le(minimum.to_bits())
+    if full_type {
+        for entry in entries { out.push_u16_le(entry) }
+        out.push_bytes(liquid_flags)
+    }
+    if !no_height {
+        for y in min_y..max_y + 2 {
+            for x in min_x..max_x + 2 {
+                let hidden = x < 128 && y < 128 && show[y * 128 + x] == 0
+                out.push_u32_le(if hidden { INVISIBLE_BITS } else { height_bits[y * 129 + x] })
+            }
+        }
+    }
+    .Some(out.into_vec())
+}

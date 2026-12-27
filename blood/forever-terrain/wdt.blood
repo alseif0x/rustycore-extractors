@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.wdt
+
+pub const MAP_SIZE: u64 = 64
+pub const TILE_COUNT: u64 = 4096
+pub const FILE_VERSION: u32 = 18
+pub const FILE_ID_REFERENCES: u32 = 0x200
+pub const TILE_PRESENT: u32 = 1
+
+@derive(Copy, Eq)
+pub struct Mphd {
+    pub flags: u32
+    pub lgt_file_data_id: u32
+    pub occ_file_data_id: u32
+    pub fogs_file_data_id: u32
+    pub mpv_file_data_id: u32
+    pub tex_file_data_id: u32
+    pub wdl_file_data_id: u32
+    pub pd4_file_data_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct TileFileIds {
+    pub root_adt: u32
+    pub obj0_adt: u32
+    pub obj1_adt: u32
+    pub tex0_adt: u32
+    pub lod_adt: u32
+    pub map_texture: u32
+    pub map_texture_n: u32
+    pub minimap_texture: u32
+}
+
+/// `x` and `y` are the WDT array position [y][x], not the MAPS grid name.
+@derive(Copy, Eq)
+pub struct Tile {
+    pub x: u8
+    pub y: u8
+    pub flags: u32
+    pub data1: u32
+    pub file_ids: Option<TileFileIds>
+}
+
+pub fn Tile.present(t: Tile) -> bool { (t.flags & TILE_PRESENT) != 0 }
+
+@derive(Copy, Eq)
+pub struct TileReference {
+    pub x: u8
+    pub y: u8
+    pub file_data_id: u32
+}
+
+pub struct Wdt {
+    pub chunks: terrain.Chunks
+    pub mphd: Option<Mphd>
+    priv main: [u8]
+    priv maid: Option<[u8]>
+}
+
+pub fn Wdt.parse(bytes: [u8], limits: terrain.Limits) -> Wdt fails { terrain.Error } {
+    let chunks = terrain.Chunks.parse(bytes, limits)?
+    let version = required(chunks, terrain.MVER, 4)?
+    if terrain.word(version, 0) != FILE_VERSION { fail .UnsupportedVersion }
+    let main = required(chunks, terrain.MAIN, TILE_COUNT * 8)?
+    let header = optional(chunks, terrain.MPHD, 32)?
+    let mphd: Option<Mphd> = .None
+    if header is .Some(p) {
+        mphd = .Some(Mphd {
+            flags: terrain.word(p, 0)
+            lgt_file_data_id: terrain.word(p, 4)
+            occ_file_data_id: terrain.word(p, 8)
+            fogs_file_data_id: terrain.word(p, 12)
+            mpv_file_data_id: terrain.word(p, 16)
+            tex_file_data_id: terrain.word(p, 20)
+            wdl_file_data_id: terrain.word(p, 24)
+            pd4_file_data_id: terrain.word(p, 28)
+        })
+    }
+    let maid = optional(chunks, terrain.MAID, TILE_COUNT * 32)?
+    if uses_file_ids(mphd) && maid.is_none() {
+        for i in 0..TILE_COUNT {
+            if (terrain.word(main, i * 8) & TILE_PRESENT) != 0 { fail .MissingTileFileIds }
+        }
+    }
+    Wdt { chunks: move chunks, mphd, main, maid }
+}
+
+pub fn Wdt.has_maid(w: Wdt) -> bool { w.maid.is_some() }
+
+pub fn Wdt.tile(w: Wdt, x: u64, y: u64) -> Option<Tile> {
+    if x >= MAP_SIZE || y >= MAP_SIZE { return .None }
+    .Some(w.tile_at(y * MAP_SIZE + x))
+}
+
+/// Physical order: y outer, x inner.
+pub fn Wdt.tile_at(w: Wdt, index: u64) -> Tile {
+    let file_ids: Option<TileFileIds> = .None
+    if w.maid is .Some(maid) {
+        let at = index * 32
+        file_ids = .Some(TileFileIds {
+            root_adt: terrain.word(maid, at)
+            obj0_adt: terrain.word(maid, at + 4)
+            obj1_adt: terrain.word(maid, at + 8)
+            tex0_adt: terrain.word(maid, at + 12)
+            lod_adt: terrain.word(maid, at + 16)
+            map_texture: terrain.word(maid, at + 20)
+            map_texture_n: terrain.word(maid, at + 24)
+            minimap_texture: terrain.word(maid, at + 28)
+        })
+    }
+    Tile {
+        x: (index % MAP_SIZE).to_u8()
+        y: (index / MAP_SIZE).to_u8()
+        flags: terrain.word(w.main, index * 8)
+        data1: terrain.word(w.main, index * 8 + 4)
+        file_ids
+    }
+}
+
+/// Each present tile with its root ADT, keeping duplicate and zero IDs.
+pub fn Wdt.modern_root_adts(w: Wdt) -> Vec<TileReference> fails { terrain.Error } {
+    if !uses_file_ids(w.mphd) { fail .UnsupportedReferenceMode }
+    let out: Vec<TileReference> = []
+    for i in 0..TILE_COUNT {
+        let tile = w.tile_at(i)
+        if tile.present() {
+            if tile.file_ids is .Some(ids) {
+                out.push(TileReference { x: tile.x, y: tile.y, file_data_id: ids.root_adt })
+            }
+        }
+    }
+    out
+}
+
+priv fn uses_file_ids(mphd: Option<Mphd>) -> bool {
+    if mphd is .Some(h) { (h.flags & FILE_ID_REFERENCES) != 0 } else { false }
+}
+
+priv fn required(chunks: terrain.Chunks, tag: u32, size: u64) -> [u8] fails { terrain.Error } {
+    let .Some(payload) = optional(chunks, tag, size)? else { fail .MissingChunk }
+    payload
+}
+
+priv fn optional(chunks: terrain.Chunks, tag: u32, size: u64) -> Option<[u8]> fails { terrain.Error } {
+    let .Some(chunk) = chunks.unique(tag)? else { return .None }
+    if chunk.payload.len() != size { fail .InvalidChunkSize }
+    .Some(chunk.payload)
+}

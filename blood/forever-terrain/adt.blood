@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.adt
+
+pub const CELLS_PER_AXIS: u64 = 16
+pub const CELL_COUNT: u64 = 256
+pub const CELL_SIZE: u64 = 8
+pub const GRID_SIZE: u64 = 128
+pub const MCNK_PREFIX_BYTES: u64 = 128
+pub const MCVT_VALUES: u64 = 145
+pub const HIGH_RESOLUTION_HOLES: u32 = 0x10000
+
+/// The 128-byte MCNK prefix. The accessors read only reviewed fields.
+@derive(Copy)
+pub struct Header { pub raw: [u8] }
+
+pub fn Header.flags(h: Header) -> u32 { terrain.word(h.raw, 0) }
+pub fn Header.ix(h: Header) -> u32 { terrain.word(h.raw, 4) }
+pub fn Header.iy(h: Header) -> u32 { terrain.word(h.raw, 8) }
+pub fn Header.n_layers(h: Header) -> u32 { terrain.word(h.raw, 12) }
+pub fn Header.n_doodad_refs(h: Header) -> u32 { terrain.word(h.raw, 16) }
+pub fn Header.area_id(h: Header) -> u32 { terrain.word(h.raw, 52) }
+pub fn Header.low_resolution_holes(h: Header) -> u16 { terrain.word(h.raw, 60).to_u16() }
+pub fn Header.mclq_offset(h: Header) -> u32 { terrain.word(h.raw, 96) }
+pub fn Header.mclq_size(h: Header) -> u32 { terrain.word(h.raw, 100) }
+pub fn Header.height_base_bits(h: Header) -> u32 { terrain.word(h.raw, 112) }
+pub fn Header.has_high_resolution_holes(h: Header) -> bool { (h.flags() & HIGH_RESOLUTION_HOLES) != 0 }
+
+pub struct Cell {
+    /// Offset of the MCNK frame in the ADT.
+    pub offset: u64
+    pub header: Header
+    pub children: terrain.Chunks
+    pub mcvt: Option<[u8]>
+}
+
+pub struct Adt {
+    pub chunks: terrain.Chunks
+    /// Physical order, including repeated coordinates.
+    pub cells: Vec<Cell>
+    pub total_chunks: u64
+}
+
+pub fn Adt.parse(bytes: [u8], limits: terrain.Limits) -> Adt fails { terrain.Error } {
+    let chunks = terrain.Chunks.parse(bytes, limits)?
+    let .Some(version) = chunks.unique(terrain.MVER)? else { fail .MissingChunk }
+    if version.payload.len() != 4 { fail .InvalidChunkSize }
+    if terrain.word(version.payload, 0) != terrain.wdt.FILE_VERSION { fail .UnsupportedVersion }
+    let remaining = limits.max_chunks - chunks.all.len()
+    let cells: Vec<Cell> = []
+    for i in 0..chunks.all.len() {
+        if chunks.all[i].fourcc != terrain.MCNK { continue }
+        // Borrow from the input, not from `chunks`, which moves into the result.
+        let offset = chunks.all[i].offset
+        let payload = bytes[offset + 8..offset + 8 + chunks.all[i].payload.len()]
+        if payload.len() < MCNK_PREFIX_BYTES { fail .InvalidChunkSize }
+        let header = Header { raw: payload[..MCNK_PREFIX_BYTES] }
+        if header.ix() >= CELLS_PER_AXIS || header.iy() >= CELLS_PER_AXIS { fail .InvalidCellCoordinates }
+        let nested = terrain.Limits { max_chunks: remaining, ..limits }
+        let children = terrain.Chunks.parse(payload[MCNK_PREFIX_BYTES..], nested) catch {
+            terrain.Error.Limit => fail .Limit
+            _ => fail .UnsupportedNestedLayout
+        }
+        remaining -= children.all.len()
+        let mcvt: Option<[u8]> = .None
+        if children.unique(terrain.MCVT)? is .Some(found) {
+            if found.payload.len() != MCVT_VALUES * 4 { fail .InvalidChunkSize }
+            mcvt = .Some(found.payload)
+        }
+        cells.push(Cell { offset, header, children: move children, mcvt })
+    }
+    Adt { chunks: move chunks, cells: move cells, total_chunks: limits.max_chunks - remaining }
+}
+
+/// Arrays in source [y][x] order. Unvisited cells stay zero.
+pub struct Projection {
+    pub v9_bits: Vec<u32>
+    pub v8_bits: Vec<u32>
+    pub area_ids: Vec<u16>
+    pub holes: Vec<u8>
+    pub has_holes: bool
+    pub coverage: Vec<bool>
+    pub visited_cells: u64
+}
+
+pub fn Projection.unique_cells(p: Projection) -> u64 {
+    let n: u64 = 0
+    for seen in p.coverage { if seen { n += 1 } }
+    n
+}
+
+pub fn Adt.project_heights(a: Adt) -> Projection fails { terrain.Error } {
+    let v9 = Vec.filled<u32>((GRID_SIZE + 1) * (GRID_SIZE + 1), 0)
+    let v8 = Vec.filled<u32>(GRID_SIZE * GRID_SIZE, 0)
+    let area_ids = Vec.filled<u16>(CELL_COUNT, 0)
+    let holes = Vec.filled<u8>(CELL_COUNT * 8, 0)
+    let coverage = Vec.filled<bool>(CELL_COUNT, false)
+    let has_holes = false
+    for cell in a.cells {
+        let header = cell.header
+        let ix = header.ix().to_u64()
+        let iy = header.iy().to_u64()
+        let index = iy * CELLS_PER_AXIS + ix
+        let base_bits = header.height_base_bits()
+        if !terrain.finite_bits(base_bits) { fail .NonFiniteHeight }
+        coverage[index] = true
+        area_ids[index] = header.area_id().to_u16()
+        for y in 0..CELL_SIZE + 1 {
+            for x in 0..CELL_SIZE + 1 {
+                let at = (iy * CELL_SIZE + y) * (GRID_SIZE + 1) + ix * CELL_SIZE + x
+                v9[at] = sample(cell.mcvt, base_bits, 17 * y + x)?
+            }
+        }
+        for y in 0..CELL_SIZE {
+            for x in 0..CELL_SIZE {
+                let at = (iy * CELL_SIZE + y) * GRID_SIZE + ix * CELL_SIZE + x
+                v8[at] = sample(cell.mcvt, base_bits, 17 * y + 9 + x)?
+            }
+        }
+        // Presence is sticky: a later cell that clears the rows keeps it.
+        let low = header.low_resolution_holes()
+        for y in 0..8u64 {
+            let at = index * 8 + y
+            if header.has_high_resolution_holes() {
+                holes[at] = header.raw[20 + y]
+            } else {
+                for x in 0..8u64 {
+                    if ((low.to_u32() >> ((y / 2) * 4 + x / 2).to_u32()) & 1) != 0 {
+                        holes[at] = holes[at] | (1u8 << x.to_u8())
+                    }
+                }
+            }
+            if holes[at] != 0 { has_holes = true }
+        }
+    }
+    Projection {
+        v9_bits: move v9
+        v8_bits: move v8
+        area_ids: move area_ids
+        holes: move holes
+        has_holes
+        coverage: move coverage
+        visited_cells: a.cells.len()
+    }
+}
+
+/// Without MCVT the sample is the cell base, bit for bit.
+@inline
+priv fn sample(mcvt: Option<[u8]>, base_bits: u32, index: u64) -> u32 fails { terrain.Error } {
+    let .Some(raw) = mcvt else { return base_bits }
+    let relative = terrain.word(raw, index * 4)
+    if !terrain.finite_bits(relative) { fail .NonFiniteHeight }
+    let sum = (std.f32.from_bits(base_bits) + std.f32.from_bits(relative)).to_bits()
+    if !terrain.finite_bits(sum) { fail .NonFiniteHeight }
+    sum
+}

@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace terrain_parity
+
+/// Synthetic liquid tables; the Rust harness uses the same rules.
+@derive(Copy)
+struct Tables {}
+
+impl terrain.liquid.Lookup for Tables {
+    fn liquid_type(l: Self, id: u32) -> Option<terrain.liquid.LiquidType> {
+        if id % 11 == 10 { return .None }
+        .Some(terrain.liquid.LiquidType { sound_bank: (id % 6).to_u8(), material_id: id.wrapping_mul(7).to_u8() })
+    }
+    fn material(l: Self, id: u32) -> Option<terrain.liquid.LiquidMaterial> {
+        if id % 13 == 12 { return .None }
+        let flags: u32 = if id % 5 == 0 { 2 } else { 0 }
+        .Some(terrain.liquid.LiquidMaterial { flags, vertex_format: (id % 9).to_i8() - 1 })
+    }
+}
+
+fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+fn push_error(mut out: std.bytes.Bytes, e: terrain.Error) {
+    out.push_str(e.code())
+    out.push_byte('\n')
+}
+
+fn dump_wdt(input: [u8], limits: terrain.Limits, mut out: std.bytes.Bytes) {
+    match try terrain.wdt.Wdt.parse(input, limits) {
+        .Ok(w) => {
+            if w.mphd is .Some(h) {
+                push_words(mut out, [
+                    h.flags, h.lgt_file_data_id, h.occ_file_data_id, h.fogs_file_data_id,
+                    h.mpv_file_data_id, h.tex_file_data_id, h.wdl_file_data_id, h.pd4_file_data_id,
+                ])
+            }
+            for i in 0..terrain.wdt.TILE_COUNT {
+                let t = w.tile_at(i)
+                out.push_byte(t.x)
+                out.push_byte(t.y)
+                out.push_byte(flag(t.present()))
+                push_words(mut out, [t.flags, t.data1])
+                if t.file_ids is .Some(d) {
+                    push_words(mut out, [
+                        d.root_adt, d.obj0_adt, d.obj1_adt, d.tex0_adt,
+                        d.lod_adt, d.map_texture, d.map_texture_n, d.minimap_texture,
+                    ])
+                }
+            }
+            match try w.modern_root_adts() {
+                .Ok(rows) => {
+                    for t in rows {
+                        out.push_byte(t.x)
+                        out.push_byte(t.y)
+                        out.push_u32_le(t.file_data_id)
+                    }
+                }
+                .Err(e) => push_error(mut out, e)
+            }
+        }
+        .Err(e) => push_error(mut out, e)
+    }
+}
+
+fn push_words(mut out: std.bytes.Bytes, words: [u32]) { for w in words { out.push_u32_le(w) } }
+
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[0])?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let size = terrain.word(data, at).to_u64()
+        let kind = terrain.word(data, at + 4)
+        if kind == 9 {
+            let limits = terrain.Limits {
+                max_file_bytes: terrain.word(data, at + 20).to_u64()
+                max_chunks: terrain.word(data, at + 24).to_u64()
+            }
+            dump_wdt(data.view_of()[at + 32..at + 32 + size], limits, mut out)
+            at += 32 + size
+            continue
+        }
+        let gate: terrain.maps.Gate = match kind {
+            0 => .Legacy
+            1 => .Build70374
+            2 => .Build70450
+            _ => .SchemaBound
+        }
+        let context = terrain.conversion.Context {
+            map_id: terrain.word(data, at + 8)
+            tile_y: data[at + 12]
+            tile_x: data[at + 13]
+            pack: data[at + 14] != 0
+            build: terrain.word(data, at + 16)
+        }
+        let limits = terrain.conversion.Limits {
+            max_input_bytes: terrain.word(data, at + 20).to_u64()
+            max_chunks: terrain.word(data, at + 24).to_u64()
+            max_output_bytes: terrain.word(data, at + 28).to_u64()
+        }
+        let input = data.view_of()[at + 32..at + 32 + size]
+        match try terrain.conversion.convert(input, Tables {}, context, limits, gate) {
+            .Ok(tile) => {
+                let s = tile.stats
+                out.push_u32_le(tile.bytes.len().to_u32())
+                out.push_bytes(tile.bytes)
+                out.push_u32_le(s.visited_cells.to_u32())
+                out.push_u32_le(s.unique_cells.to_u32())
+                out.push_u32_le(s.missing_mcvt.to_u32())
+                for seen in s.coverage { out.push_byte(flag(seen)) }
+                out.push_byte(flag(s.has_flight_bounds))
+                out.push_byte(flag(s.has_liquid))
+                out.push_byte(flag(s.has_holes))
+                out.push_byte(flag(s.ignore_deep_water))
+            }
+            .Err(e) => {
+                out.push_str(e.code())
+                out.push_byte('\n')
+            }
+        }
+        at += 32 + size
+    }
+    std.sys.Fs.write(args[1], out.into_vec())?
+}

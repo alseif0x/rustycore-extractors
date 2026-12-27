@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.conversion
+
+@derive(Copy, Eq)
+pub struct Context {
+    pub map_id: u32
+    /// WDT row.
+    pub tile_y: u8
+    /// WDT column.
+    pub tile_x: u8
+    pub build: u32
+    /// One switch controls integer heights and near-flat liquids.
+    pub pack: bool
+}
+
+/// Callers can lower these limits, not raise them.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_input_bytes: u64 = 16_777_216
+    pub max_chunks: u64 = 4096
+    pub max_output_bytes: u64 = 202_112
+}
+
+pub struct Stats {
+    pub coverage: Vec<bool>
+    pub visited_cells: u64
+    pub unique_cells: u64
+    pub missing_mcvt: u64
+    pub has_flight_bounds: bool
+    pub has_liquid: bool
+    pub has_holes: bool
+    pub ignore_deep_water: bool
+}
+
+pub struct Tile {
+    pub bytes: Vec<u8>
+    pub stats: Stats
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidCoordinates
+    InvalidLimits
+    Adt(terrain.Error)
+    Height(terrain.height.Error)
+    Liquid(terrain.liquid.Error)
+    LiquidSection(terrain.liquid_section.Error)
+    Maps(terrain.maps.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidCoordinates => "conversion_invalid_coordinates"
+        .InvalidLimits => "conversion_invalid_limits"
+        .Adt(inner) => inner.code()
+        .Height(inner) => inner.code()
+        .Liquid(inner) => inner.code()
+        .LiquidSection(inner) => inner.code()
+        .Maps(inner) => inner.code()
+    }
+}
+
+/// Converts one complete ADT into a verified MAPS v10 file.
+pub fn convert<L: terrain.liquid.Lookup>(bytes: [u8], lookup: L, context: Context, limits: Limits, gate: terrain.maps.Gate) -> Tile fails { Error } {
+    let ceiling = Limits {}
+    // The later-build gate is checked first, as in the Rust entry point.
+    if gate == terrain.maps.Gate.SchemaBound && !gate.admits(context.build) { fail .Maps(.UnsupportedBuild) }
+    if limits.max_input_bytes > ceiling.max_input_bytes || limits.max_chunks > ceiling.max_chunks || limits.max_output_bytes > ceiling.max_output_bytes {
+        fail .InvalidLimits
+    }
+    if context.tile_x >= 64 || context.tile_y >= 64 { fail .InvalidCoordinates }
+    if !gate.admits(context.build) { fail .Maps(.UnsupportedBuild) }
+    let input = terrain.Limits { max_file_bytes: limits.max_input_bytes, max_chunks: limits.max_chunks }
+    let adt = terrain.adt.Adt.parse(bytes, input) catch { e => fail .Adt(e) }
+    let flight: Option<[u8]> = .None
+    let frame = adt.chunks.unique(terrain.MFBO) catch { e => fail .Adt(e) }
+    if frame is .Some(chunk) {
+        flight = .Some(terrain.height.flight_bounds(chunk.payload) catch { e => fail .Height(e) })
+    }
+    let ground = adt.project_heights() catch { e => fail .Adt(e) }
+    let area = terrain.maps.area_section(ground.area_ids) catch { e => fail .Maps(e) }
+    let height = terrain.height.Section.from_bits(
+        ground.v9_bits, ground.v8_bits, context.pack, flight,
+        std.num.min(limits.max_output_bytes, terrain.height.MAX_SECTION_BYTES),
+    ) catch { e => fail .Height(e) }
+    let ignore_deep = terrain.liquid.ignore_deep_water(context.map_id, context.tile_y.to_u32(), context.tile_x.to_u32())
+    let water = terrain.liquid.project(adt, lookup, ignore_deep) catch { e => fail .Liquid(e) }
+    let liquid = terrain.liquid_section.build(
+        water.show, water.entries, water.flags, water.height_bits, context.pack,
+        std.num.min(limits.max_output_bytes, terrain.liquid_section.MAX_SECTION_BYTES),
+    ) catch { e => fail .LiquidSection(e) }
+    let liquid_view: Option<[u8]> = .None
+    if liquid is .Some(raw) { liquid_view = .Some(raw.view_of()) }
+    let holes: Option<[u8]> = if ground.has_holes { .Some(ground.holes.view_of()) } else { .None }
+    let output = terrain.maps.assemble(
+        gate, context.build, area, height.bytes, liquid_view, holes, limits.max_output_bytes,
+    ) catch { e => fail .Maps(e) }
+    let missing: u64 = 0
+    for cell in adt.cells { if cell.mcvt.is_none() { missing += 1 } }
+    Tile {
+        bytes: move output
+        stats: Stats {
+            coverage: ground.coverage.clone()
+            visited_cells: ground.visited_cells
+            unique_cells: ground.unique_cells()
+            missing_mcvt: missing
+            has_flight_bounds: flight.is_some()
+            has_liquid: liquid.is_some()
+            has_holes: ground.has_holes
+            ignore_deep_water: ignore_deep
+        }
+    }
+}

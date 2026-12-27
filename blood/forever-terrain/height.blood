@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.height
+
+pub const V9_COUNT: u64 = 16_641
+pub const V8_COUNT: u64 = 16_384
+pub const HEADER_BYTES: u64 = 16
+pub const FLIGHT_BOUNDS_BYTES: u64 = 36
+pub const MAX_SECTION_BYTES: u64 = 132_152
+pub const NO_HEIGHT: u32 = 0x1
+pub const HEIGHT_AS_INT16: u32 = 0x2
+pub const HEIGHT_AS_INT8: u32 = 0x4
+pub const HAS_FLIGHT_BOUNDS: u32 = 0x8
+pub const MIN_HEIGHT: f32 = -2000.0
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidSampleCount
+    NonFiniteHeight
+    InvalidFlightBounds
+    QuantizationOutOfRange
+    Limit
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidSampleCount => "height_invalid_sample_count"
+        .NonFiniteHeight => "height_nonfinite_sample"
+        .InvalidFlightBounds => "height_invalid_flight_bounds"
+        .QuantizationOutOfRange => "height_quantization_out_of_range"
+        .Limit => "height_policy_limit"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Flat
+    Uint8
+    Uint16
+    Float32
+}
+
+pub fn Encoding.width(e: Encoding) -> u64 {
+    match e { .Flat => 0, .Uint8 => 1, .Uint16 => 2, .Float32 => 4 }
+}
+
+pub fn Encoding.flag(e: Encoding) -> u32 {
+    match e { .Flat => NO_HEIGHT, .Uint8 => HEIGHT_AS_INT8, .Uint16 => HEIGHT_AS_INT16, .Float32 => 0 }
+}
+
+/// Checks an MFBO payload: nine maxima, then nine minima, as signed 16-bit values.
+/// The section stores the same bytes, so the payload itself is the parsed form.
+pub fn flight_bounds(payload: [u8]) -> [u8] fails { Error } {
+    if payload.len() != FLIGHT_BOUNDS_BYTES { fail .InvalidFlightBounds }
+    payload
+}
+
+pub struct Section {
+    pub bytes: Vec<u8>
+    pub encoding: Encoding
+    pub flags: u32
+    pub min_height_bits: u32
+    pub max_height_bits: u32
+}
+
+pub fn Section.from_bits(v9: [u32], v8: [u32], pack: bool, flight: Option<[u8]>, max_bytes: u64) -> Section fails { Error } {
+    if v9.len() != V9_COUNT || v8.len() != V8_COUNT { fail .InvalidSampleCount }
+    // The start values and the scan order (V8, then V9) are observable.
+    let minimum: f32 = 20000.0
+    let maximum: f32 = -20000.0
+    for bits in v8 { widen(bits, mut minimum, mut maximum)? }
+    for bits in v9 { widen(bits, mut minimum, mut maximum)? }
+    minimum = clamped(minimum)
+    maximum = clamped(maximum)
+    let difference = maximum - minimum
+    let encoding: Encoding = if minimum == maximum || (pack && difference < 0.005) {
+        .Flat
+    } else if pack && difference < 2.0 {
+        .Uint8
+    } else if pack && difference < 2048.0 {
+        .Uint16
+    } else {
+        .Float32
+    }
+    let size = HEADER_BYTES + (V9_COUNT + V8_COUNT) * encoding.width()
+    if flight.is_some() { size += FLIGHT_BOUNDS_BYTES }
+    if size > max_bytes { fail .Limit }
+    let flags = encoding.flag()
+    if flight.is_some() { flags = flags | HAS_FLIGHT_BOUNDS }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b"MHGT")
+    out.push_u32_le(flags)
+    out.push_u32_le(minimum.to_bits())
+    out.push_u32_le(maximum.to_bits())
+    // Serialized order is V9, then V8.
+    push_samples(mut out, v9, encoding, minimum, difference)?
+    push_samples(mut out, v8, encoding, minimum, difference)?
+    if flight is .Some(raw) { out.push_bytes(raw) }
+    Section {
+        bytes: out.into_vec()
+        encoding
+        flags
+        min_height_bits: minimum.to_bits()
+        max_height_bits: maximum.to_bits()
+    }
+}
+
+priv fn widen(bits: u32, mut minimum: f32, mut maximum: f32) fails { Error } {
+    if !terrain.finite_bits(bits) { fail .NonFiniteHeight }
+    let height = std.f32.from_bits(bits)
+    if height < minimum { minimum = height }
+    if height > maximum { maximum = height }
+}
+
+priv fn push_samples(mut out: std.bytes.Bytes, samples: [u32], encoding: Encoding, minimum: f32, difference: f32) fails { Error } {
+    match encoding {
+        .Flat => {}
+        .Float32 => {
+            for bits in samples { out.push_u32_le(clamped(std.f32.from_bits(bits)).to_bits()) }
+        }
+        .Uint8 | .Uint16 => {
+            let bytes = encoding == Encoding.Uint8
+            let top: f32 = if bytes { 255.0 } else { 65535.0 }
+            let upper: f32 = if bytes { 256.0 } else { 65536.0 }
+            let step = top / difference
+            for bits in samples {
+                // One f32 rounding per operation, as in the reference.
+                let shifted = clamped(std.f32.from_bits(bits)) - minimum
+                let scaled = shifted * step
+                let rounded = scaled + 0.5
+                if !(rounded >= 0.0 && rounded < upper) { fail .QuantizationOutOfRange }
+                if bytes { out.push_byte(rounded.to_u8()) } else { out.push_u16_le(rounded.to_u16()) }
+            }
+        }
+    }
+}
+
+@inline
+priv fn clamped(value: f32) -> f32 { if value < MIN_HEIGHT { MIN_HEIGHT } else { value } }

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.maps
+
+pub const HEADER_BYTES: u64 = 44
+pub const VERSION: u32 = 10
+pub const AREA_HEADER_BYTES: u64 = 8
+pub const AREA_FULL_BYTES: u64 = 520
+pub const HOLE_BYTES: u64 = 2048
+pub const MAX_MAP_BYTES: u64 = 202_112
+pub const NO_AREA: u16 = 1
+
+@derive(Copy, Eq)
+pub enum Error {
+    UnsupportedBuild
+    BuildMismatch
+    Limit
+    Header
+    Layout
+    Area
+    Height
+    Liquid
+    Holes
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .UnsupportedBuild => "maps_unsupported_build"
+        .BuildMismatch => "maps_build_mismatch"
+        .Limit => "maps_policy_limit"
+        .Header => "maps_invalid_header"
+        .Layout => "maps_invalid_layout"
+        .Area => "maps_invalid_area"
+        .Height => "maps_invalid_height"
+        .Liquid => "maps_invalid_liquid"
+        .Holes => "maps_invalid_holes"
+    }
+}
+
+/// Which builds a call admits. Each gate names its builds exactly.
+@derive(Copy, Eq)
+pub enum Gate {
+    /// 70170 and 70205.
+    Legacy
+    Build70374
+    Build70450
+    /// Any build after 70862, assuming the 70374 wire layouts.
+    SchemaBound
+}
+
+pub fn is_schema_bound_build(build: u32) -> bool { build > 70862 }
+
+pub fn Gate.admits(g: Gate, build: u32) -> bool {
+    match g {
+        .Legacy => build == 70170 || build == 70205
+        .Build70374 => build == 70374
+        .Build70450 => build == 70450
+        .SchemaBound => is_schema_bound_build(build)
+    }
+}
+
+pub fn area_section(ids: [u16]) -> Vec<u8> fails { Error } {
+    if ids.len() != 256 { fail .Area }
+    let uniform = true
+    for id in ids { if id != ids[0] { uniform = false } }
+    let out = std.bytes.Bytes.with_capacity(AREA_FULL_BYTES)
+    out.push_bytes(b"AREA")
+    if uniform {
+        out.push_u16_le(NO_AREA)
+        out.push_u16_le(ids[0])
+    } else {
+        out.push_u32_le(0)
+        for id in ids { out.push_u16_le(id) }
+    }
+    out.into_vec()
+}
+
+/// Joins the sections and checks the whole result before returning it.
+pub fn assemble(gate: Gate, build: u32, area: [u8], height: [u8], liquid: Option<[u8]>, holes: Option<[u8]>, max_bytes: u64) -> Vec<u8> fails { Error } {
+    if !gate.admits(build) { fail .UnsupportedBuild }
+    let none: [u8] = area[0..0]
+    let liquid_bytes = liquid ?? none
+    let hole_bytes = holes ?? none
+    let size = HEADER_BYTES + area.len() + height.len() + liquid_bytes.len() + hole_bytes.len()
+    if size > max_bytes || size > MAX_MAP_BYTES { fail .Limit }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b"MAPS")
+    out.push_u32_le(VERSION)
+    out.push_u32_le(build)
+    let at = HEADER_BYTES
+    push_pair(mut out, mut at, area.len())
+    push_pair(mut out, mut at, height.len())
+    push_pair(mut out, mut at, liquid_bytes.len())
+    push_pair(mut out, mut at, hole_bytes.len())
+    out.push_bytes(area)
+    out.push_bytes(height)
+    out.push_bytes(liquid_bytes)
+    out.push_bytes(hole_bytes)
+    verify(gate, out.view_of(), build, max_bytes)?
+    out.into_vec()
+}
+
+priv fn push_pair(mut out: std.bytes.Bytes, mut at: u64, size: u64) {
+    out.push_u32_le(if size == 0 { 0 } else { at.to_u32() })
+    out.push_u32_le(size.to_u32())
+    at += size
+}
+
+/// Checks one complete, contiguous MAPS v10 file.
+pub fn verify(gate: Gate, bytes: [u8], expected_build: u32, max_bytes: u64) fails { Error } {
+    if !gate.admits(expected_build) { fail .UnsupportedBuild }
+    if bytes.len() > max_bytes || bytes.len() > MAX_MAP_BYTES { fail .Limit }
+    if bytes.len() < HEADER_BYTES || !tagged(bytes, b"MAPS") || terrain.word(bytes, 4) != VERSION { fail .Header }
+    let build = terrain.word(bytes, 8)
+    if build != expected_build {
+        // A tag the gate does not name is unsupported. The later-build gate names one build.
+        if gate == Gate.SchemaBound || !gate.admits(build) { fail .UnsupportedBuild }
+        fail .BuildMismatch
+    }
+    let cursor = HEADER_BYTES
+    let .Some(area) = next(bytes, mut cursor, 12, false)? else { fail .Layout }
+    let .Some(height) = next(bytes, mut cursor, 20, false)? else { fail .Layout }
+    let liquid = next(bytes, mut cursor, 28, true)?
+    let holes = next(bytes, mut cursor, 36, true)?
+    if cursor != bytes.len() { fail .Layout }
+    verify_area(area)?
+    verify_height(height)?
+    if liquid is .Some(raw) { verify_liquid(raw)? }
+    if holes is .Some(raw) { if raw.len() != HOLE_BYTES { fail .Holes } }
+}
+
+priv fn next(bytes: [u8], mut cursor: u64, header: u64, optional: bool) -> Option<[u8]> fails { Error } {
+    let offset = terrain.word(bytes, header).to_u64()
+    let size = terrain.word(bytes, header + 4).to_u64()
+    if offset == 0 && size == 0 && optional { return .None }
+    if offset != cursor || size == 0 { fail .Layout }
+    if size > bytes.len() - offset { fail .Layout }
+    cursor = offset + size
+    .Some(bytes[offset..offset + size])
+}
+
+priv fn tagged(raw: [u8], tag: [u8]) -> bool { raw[..4] == tag }
+
+priv fn verify_area(raw: [u8]) fails { Error } {
+    if raw.len() < AREA_HEADER_BYTES || !tagged(raw, b"AREA") { fail .Area }
+    let flags = terrain.short(raw, 4)
+    if flags == NO_AREA && raw.len() == AREA_HEADER_BYTES { return }
+    if flags != 0 || raw.len() != AREA_FULL_BYTES || terrain.short(raw, 6) != 0 { fail .Area }
+    // Equal IDs must use the short form.
+    for i in 1..256u64 { if terrain.short(raw, 8 + i * 2) != terrain.short(raw, 8) { return } }
+    fail .Area
+}
+
+priv fn verify_height(raw: [u8]) fails { Error } {
+    if raw.len() < terrain.height.HEADER_BYTES || !tagged(raw, b"MHGT") { fail .Height }
+    let flags = terrain.word(raw, 4)
+    let width: u64 = match flags & ~terrain.height.HAS_FLIGHT_BOUNDS {
+        0 => 4
+        1 => 0
+        2 => 2
+        4 => 1
+        _ => fail .Height
+    }
+    let samples = (terrain.height.V9_COUNT + terrain.height.V8_COUNT) * width
+    let size = terrain.height.HEADER_BYTES + samples
+    if (flags & terrain.height.HAS_FLIGHT_BOUNDS) != 0 { size += terrain.height.FLIGHT_BOUNDS_BYTES }
+    if raw.len() != size { fail .Height }
+    let low = terrain.word(raw, 8)
+    let high = terrain.word(raw, 12)
+    if !terrain.finite_bits(low) || !terrain.finite_bits(high) { fail .Height }
+    if std.f32.from_bits(low) > std.f32.from_bits(high) { fail .Height }
+    if width == 4 && !finite_words(raw[16..16 + samples]) { fail .Height }
+}
+
+priv fn verify_liquid(raw: [u8]) fails { Error } {
+    if raw.len() < terrain.liquid_section.HEADER_BYTES || !tagged(raw, b"MLIQ") { fail .Liquid }
+    let flags = raw[4]
+    if flags > 3 || !terrain.finite_bits(terrain.word(raw, 12)) { fail .Liquid }
+    let no_type = (flags & terrain.liquid_section.NO_TYPE) != 0
+    let no_height = (flags & terrain.liquid_section.NO_HEIGHT) != 0
+    let x = raw[8].to_u64()
+    let y = raw[9].to_u64()
+    let width = raw[10].to_u64()
+    let height = raw[11].to_u64()
+    let empty = x == 128 && y == 128 && width == 130 && height == 130
+    let ordinary = x < 128 && y < 128 && width >= 2 && height >= 2 && x + width <= 129 && y + height <= 129
+    if !(ordinary || (empty && no_height)) { fail .Liquid }
+    if empty && terrain.word(raw, 12) != terrain.liquid_section.INVISIBLE_BITS { fail .Liquid }
+    let types: u64 = if no_type { 0 } else { terrain.liquid_section.TYPE_BYTES }
+    let samples: u64 = if no_height { 0 } else { width * height * 4 }
+    if raw.len() != terrain.liquid_section.HEADER_BYTES + types + samples { fail .Liquid }
+    if no_type {
+        // A uniform zero flag would have omitted the section.
+        if raw[5] == 0 { fail .Liquid }
+    } else {
+        if raw[5] != 0 || terrain.short(raw, 6) != 0 { fail .Liquid }
+        let uniform = true
+        for i in 1..256u64 {
+            if terrain.short(raw, 16 + i * 2) != terrain.short(raw, 16) || raw[528 + i] != raw[528] { uniform = false }
+        }
+        if uniform { fail .Liquid }
+    }
+    if !finite_words(raw[16 + types..]) { fail .Liquid }
+}
+
+priv fn finite_words(raw: [u8]) -> bool {
+    for i in 0..raw.len() / 4 { if !terrain.finite_bits(terrain.word(raw, i * 4)) { return false } }
+    true
+}

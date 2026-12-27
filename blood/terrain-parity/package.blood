@@ -1,0 +1,8 @@
+/// Runs `forever-terrain` over a case file, for a byte comparison with the Rust crate.
+Package {
+    name: "terrain-parity"
+    src: "."
+    entry: "terrain_parity.main"
+    caps: [.Fs, .Env]
+    deps: [Dep { name: "forever-terrain", caps: [] }]
+}

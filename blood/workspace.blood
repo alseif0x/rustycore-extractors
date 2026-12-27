@@ -1,0 +1,2 @@
+/// The Blood port of the extractor, one package per Rust crate.
+Workspace { members: ["forever-terrain", "terrain-parity"], toolchain: "0.0.24" }

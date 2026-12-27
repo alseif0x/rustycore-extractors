@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain
+
+@derive(Copy, Eq)
+pub enum Error {
+    Limit
+    Truncated
+    DuplicateChunk
+    MissingChunk
+    InvalidChunkSize
+    UnsupportedVersion
+    UnsupportedReferenceMode
+    MissingTileFileIds
+    InvalidCellCoordinates
+    UnsupportedNestedLayout
+    NonFiniteHeight
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "terrain_policy_limit"
+        .Truncated => "terrain_chunk_truncated"
+        .DuplicateChunk => "terrain_duplicate_chunk"
+        .MissingChunk => "terrain_missing_chunk"
+        .InvalidChunkSize => "terrain_invalid_chunk_size"
+        .UnsupportedVersion => "terrain_unsupported_version"
+        .UnsupportedReferenceMode => "terrain_unsupported_reference_mode"
+        .MissingTileFileIds => "terrain_missing_tile_file_ids"
+        .InvalidCellCoordinates => "terrain_invalid_cell_coordinates"
+        .UnsupportedNestedLayout => "terrain_unsupported_nested_layout"
+        .NonFiniteHeight => "terrain_nonfinite_height"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_file_bytes: u64 = 16_777_216
+    pub max_chunks: u64 = 4096
+}
+
+/// Little-endian reads. Callers have already checked the range.
+@inline
+pub fn short(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+@inline
+pub fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+@inline
+pub fn long(b: [u8], at: u64) -> u64 {
+    word(b, at).to_u64() | (word(b, at + 4).to_u64() << 32)
+}
+
+@inline
+pub fn finite_bits(bits: u32) -> bool { (bits & 0x7F80_0000) != 0x7F80_0000 }
+
+// Logical tags, big-endian. On disk the four bytes are reversed.
+pub const MVER: u32 = 0x4D56_4552
+pub const MPHD: u32 = 0x4D50_4844
+pub const MAIN: u32 = 0x4D41_494E
+pub const MAID: u32 = 0x4D41_4944
+pub const MCNK: u32 = 0x4D43_4E4B
+pub const MCVT: u32 = 0x4D43_5654
+pub const MCLQ: u32 = 0x4D43_4C51
+pub const MH2O: u32 = 0x4D48_324F
+pub const MFBO: u32 = 0x4D46_424F
+
+/// A borrowed frame.
+@derive(Copy)
+pub struct Chunk {
+    pub fourcc: u32
+    pub offset: u64
+    pub payload: [u8]
+}
+
+pub struct Chunks {
+    pub bytes: [u8]
+    pub all: Vec<Chunk>
+}
+
+/// Parses consecutive complete frames; a bad frame rejects the whole input.
+pub fn Chunks.parse(bytes: [u8], limits: Limits) -> Chunks fails { Error } {
+    let size = bytes.len()
+    if size > limits.max_file_bytes { fail .Limit }
+    let all: Vec<Chunk> = []
+    let offset: u64 = 0
+    while offset < size {
+        if all.len() >= limits.max_chunks { fail .Limit }
+        if size - offset < 8 { fail .Truncated }
+        let body = offset + 8
+        let length = word(bytes, offset + 4).to_u64()
+        if length > size - body { fail .Truncated }
+        all.push(Chunk { fourcc: word(bytes, offset), offset, payload: bytes[body..body + length] })
+        offset = body + length
+    }
+    Chunks { bytes, all }
+}
+
+/// The only chunk with this tag, or none.
+pub fn Chunks.unique(c: Chunks, fourcc: u32) -> Option<Chunk> fails { Error } {
+    let found: Option<Chunk> = .None
+    for chunk in c.all {
+        if chunk.fourcc == fourcc {
+            if found.is_some() { fail .DuplicateChunk }
+            found = .Some(chunk)
+        }
+    }
+    found
+}

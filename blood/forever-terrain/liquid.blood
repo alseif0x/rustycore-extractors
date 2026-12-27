@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-terrain`; same formats and error codes.
+namespace terrain.liquid
+
+pub const MCLQ_PREFIX_BYTES: u64 = 804
+pub const MH2O_HEADER_BYTES: u64 = 3072
+pub const INSTANCE_BYTES: u64 = 24
+pub const SHOW_COUNT: u64 = 16_384
+pub const HEIGHT_COUNT: u64 = 16_641
+pub const WATER: u8 = 0x01
+pub const OCEAN: u8 = 0x02
+pub const MAGMA: u8 = 0x04
+pub const SLIME: u8 = 0x08
+pub const DARK_WATER: u8 = 0x10
+pub const MATERIAL_VISUAL_ONLY: u32 = 0x02
+
+@derive(Copy, Eq)
+pub enum Error {
+    Limit
+    Bounds
+    DuplicateChunk
+    InvalidRectangle
+    UnsupportedVertexFormat
+    NonFiniteHeight
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "liquid_policy_limit"
+        .Bounds => "liquid_bounds"
+        .DuplicateChunk => "liquid_duplicate_chunk"
+        .InvalidRectangle => "liquid_invalid_rectangle"
+        .UnsupportedVertexFormat => "liquid_unsupported_vertex_format"
+        .NonFiniteHeight => "liquid_nonfinite_height"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LiquidType {
+    pub sound_bank: u8 = 0
+    pub material_id: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub struct LiquidMaterial {
+    pub flags: u32 = 0
+    /// Read as unsigned and reinterpreted as signed, as in the reference.
+    pub vertex_format: i8 = 0
+}
+
+/// A checked lookup of the DB2 liquid tables.
+pub trait Lookup {
+    fn liquid_type(l: Self, id: u32) -> Option<LiquidType>
+    fn material(l: Self, id: u32) -> Option<LiquidMaterial>
+}
+
+@derive(Copy, Eq)
+pub struct Rectangle {
+    pub x: u8
+    pub y: u8
+    pub width: u8
+    pub height: u8
+}
+
+/// The first declared instance of an MH2O cell; further layers are not read.
+@derive(Copy)
+pub struct Instance {
+    priv container: [u8]
+    priv raw: [u8]
+}
+
+pub fn Instance.liquid_type(i: Instance) -> u16 { terrain.short(i.raw, 0) }
+pub fn Instance.vertex_format(i: Instance) -> u16 { terrain.short(i.raw, 2) }
+pub fn Instance.bitmap_offset(i: Instance) -> u32 { terrain.word(i.raw, 16) }
+pub fn Instance.vertex_offset(i: Instance) -> u32 { terrain.word(i.raw, 20) }
+
+pub fn Instance.rectangle(i: Instance) -> Rectangle fails { Error } {
+    if i.vertex_format() >= 42 { return Rectangle { x: 0, y: 0, width: 8, height: 8 } }
+    let r = Rectangle { x: i.raw[12], y: i.raw[13], width: i.raw[14], height: i.raw[15] }
+    if r.x.to_u16() + r.width.to_u16() > 8 || r.y.to_u16() + r.height.to_u16() > 8 { fail .InvalidRectangle }
+    r
+}
+
+pub fn Instance.exists_bitmap(i: Instance) -> u64 fails { Error } {
+    if i.bitmap_offset() == 0 { return std.u64.MAX }
+    terrain.long(span(i.container, i.bitmap_offset().to_u64(), 8)?, 0)
+}
+
+/// Instance of the cell at column `x`, row `y`, or none for an inactive cell.
+pub fn first_instance(mh2o: [u8], x: u64, y: u64) -> Option<Instance> fails { Error } {
+    let at = (y * 16 + x) * 12
+    let offset = terrain.word(mh2o, at)
+    if offset == 0 || terrain.word(mh2o, at + 4) == 0 { return .None }
+    .Some(Instance { container: mh2o, raw: span(mh2o, offset.to_u64(), INSTANCE_BYTES)? })
+}
+
+/// The deep-water mask of a cell with at least one layer.
+priv fn deep_mask(mh2o: [u8], x: u64, y: u64) -> u64 fails { Error } {
+    let offset = terrain.word(mh2o, (y * 16 + x) * 12 + 8)
+    if offset == 0 { return std.u64.MAX }
+    terrain.long(span(mh2o, offset.to_u64(), 16)?, 8)
+}
+
+/// All arrays are [y][x] row-major; `show` holds only zero or one.
+pub struct Projection {
+    pub show: Vec<u8>
+    pub entries: Vec<u16>
+    pub flags: Vec<u8>
+    pub height_bits: Vec<u32>
+}
+
+pub fn project<L: Lookup>(adt: terrain.adt.Adt, lookup: L, ignore_deep: bool) -> Projection fails { Error } {
+    let out = Projection {
+        show: Vec.filled<u8>(SHOW_COUNT, 0)
+        entries: Vec.filled<u16>(256, 0)
+        flags: Vec.filled<u8>(256, 0)
+        height_bits: Vec.filled<u32>(HEIGHT_COUNT, 0)
+    }
+    // Physical MCNK order. Repeated cells add to show and flags and replace the rest.
+    for cell in adt.cells {
+        let header = cell.header
+        if header.mclq_size() <= 8 { continue }
+        let found = cell.children.unique(terrain.MCLQ) catch { _ => fail .DuplicateChunk }
+        let .Some(chunk) = found else { continue }
+        let raw = span(chunk.payload, 0, MCLQ_PREFIX_BYTES)?
+        let ix = header.ix().to_u64()
+        let iy = header.iy().to_u64()
+        let index = iy * 16 + ix
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let flags = raw[656 + y * 8 + x]
+                if flags != 0x0F {
+                    out.show[(iy * 8 + y) * 128 + ix * 8 + x] = 1
+                    if !ignore_deep && (flags & 0x80) != 0 { out.flags[index] = out.flags[index] | DARK_WATER }
+                }
+            }
+        }
+        let kinds = header.flags()
+        if (kinds & 4) != 0 { mark(mut out, index, 1, WATER) }
+        if (kinds & 8) != 0 { mark(mut out, index, 2, OCEAN) }
+        if (kinds & 16) != 0 { mark(mut out, index, 3, MAGMA) }
+        for y in 0..9u64 {
+            for x in 0..9u64 {
+                out.height_bits[(iy * 8 + y) * 129 + ix * 8 + x] = finite(terrain.word(raw, 12 + (y * 9 + x) * 8))?
+            }
+        }
+    }
+    let found = adt.chunks.unique(terrain.MH2O) catch { _ => fail .DuplicateChunk }
+    if found is .Some(chunk) {
+        let _ = span(chunk.payload, 0, MH2O_HEADER_BYTES)?
+        for iy in 0..16u64 {
+            for ix in 0..16u64 { project_cell(mut out, chunk.payload, lookup, ignore_deep, ix, iy)? }
+        }
+    }
+    out
+}
+
+priv fn mark(mut out: Projection, index: u64, id: u16, flag: u8) {
+    out.entries[index] = id
+    out.flags[index] = out.flags[index] | flag
+}
+
+priv fn project_cell<L: Lookup>(mut out: Projection, mh2o: [u8], lookup: L, ignore_deep: bool, ix: u64, iy: u64) fails { Error } {
+    let .Some(instance) = first_instance(mh2o, ix, iy)? else { return }
+    let format = resolve_format(instance, lookup)
+    let id: u16 = if format == 2 { 2 } else { instance.liquid_type() }
+    let index = iy * 16 + ix
+    // Written before the filters below, and never clears earlier MCLQ data.
+    out.entries[index] = id
+    let .Some(kind) = lookup.liquid_type(id.to_u32()) else { return }
+    if lookup.material(kind.material_id.to_u32()) is .Some(material) {
+        if (material.flags & MATERIAL_VISUAL_ONLY) != 0 { return }
+    }
+    let deep = deep_mask(mh2o, ix, iy)?
+    let r = instance.rectangle()?
+    let mask = instance.exists_bitmap()?
+    let x0 = ix * 8 + r.x.to_u64()
+    let y0 = iy * 8 + r.y.to_u64()
+    for y in 0..r.height.to_u64() {
+        for x in 0..r.width.to_u64() {
+            if (mask & 1) != 0 { out.show[(y0 + y) * 128 + x0 + x] = 1 }
+            mask = mask >> 1
+        }
+    }
+    let flag: u8 = match kind.sound_bank {
+        0 => WATER
+        1 => if !ignore_deep && deep != 0 { OCEAN | DARK_WATER } else { OCEAN }
+        2 => MAGMA
+        3 => SLIME
+        _ => 0
+    }
+    out.flags[index] = out.flags[index] | flag
+    let width = r.width.to_u64() + 1
+    let height = r.height.to_u64() + 1
+    if format > 5 { fail .UnsupportedVertexFormat }
+    let zero = instance.vertex_offset() == 0 || format == 2
+    let stride: u64 = if format <= 3 { 4 } else { 8 }
+    let skip: u64 = if stride == 8 { 4 } else { 0 }
+    let data = if zero { mh2o[0..0] } else { span(mh2o, instance.vertex_offset().to_u64(), width * height * stride)? }
+    for y in 0..height {
+        for x in 0..width {
+            let bits: u32 = if zero { 0 } else { terrain.word(data, (y * width + x) * stride + skip) }
+            out.height_bits[(y0 + y) * 129 + x0 + x] = finite(bits)?
+        }
+    }
+}
+
+priv fn resolve_format<L: Lookup>(instance: Instance, lookup: L) -> u16 {
+    let format = instance.vertex_format()
+    if format < 42 { return format }
+    if instance.liquid_type() == 2 { return 2 }
+    let .Some(kind) = lookup.liquid_type(instance.liquid_type().to_u32()) else { return 0xFFFF }
+    let .Some(material) = lookup.material(kind.material_id.to_u32()) else { return 0xFFFF }
+    material.vertex_format.to_u16()
+}
+
+/// The reference passes the tile row first and the column second.
+pub fn ignore_deep_water(map_id: u32, tile_y: u32, tile_x: u32) -> bool {
+    match map_id {
+        0 => (tile_y >= 39 && tile_y <= 40 && tile_x >= 24 && tile_x <= 26) || (tile_y >= 41 && tile_y <= 46 && tile_x >= 18 && tile_x <= 26)
+        1 => tile_y == 43 && (tile_x == 39 || tile_x == 40)
+        _ => false
+    }
+}
+
+@inline
+priv fn finite(bits: u32) -> u32 fails { Error } {
+    if !terrain.finite_bits(bits) { fail .NonFiniteHeight }
+    bits
+}
+
+priv fn span(bytes: [u8], offset: u64, length: u64) -> [u8] fails { Error } {
+    if offset > bytes.len() || length > bytes.len() - offset { fail .Bounds }
+    bytes[offset..offset + length]
+}
