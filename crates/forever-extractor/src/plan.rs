@@ -404,6 +404,31 @@ impl Plan {
         if input.len() > MAX_PLAN_BYTES {
             return Err("product_plan_size");
         }
+        if input.starts_with("forever-product\t63\n") {
+            // The v57 grammar with the exact later build and the 70862 catalog.
+            let mut lines = input.lines().skip(1);
+            let build = lines
+                .next()
+                .and_then(|line| line.strip_prefix("build\t"))
+                .ok_or("product_plan_format")?;
+            let legacy = input
+                .replacen("forever-product\t63\n", "forever-product\t57\n", 1)
+                .replacen(&format!("build\t{build}\n"), "build\t70450\n", 1)
+                .replacen(
+                    "schema-catalog\twowdbdefs-70862-v1\n",
+                    "schema-catalog\twowdbdefs-70450-v1\n",
+                    1,
+                );
+            let mut plan = Self::parse(&legacy)?;
+            plan.publication_profile = PublicationProfile::SchemaBoundAvailableNavigationV1;
+            plan.build = decimal(build)?;
+            plan.schema_catalog = SchemaCatalog::WowDbDefs70862V1;
+            plan.validate()?;
+            if plan.render() != input {
+                return Err("product_plan_noncanonical");
+            }
+            return Ok(plan);
+        }
         if input.starts_with("forever-product\t57\n") {
             let legacy = input
                 .replacen("forever-product\t57\n", "forever-product\t23\n", 1)
@@ -1048,6 +1073,15 @@ impl Plan {
 
     /// Validate manually constructed plans before any source or output I/O.
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.is_v63() {
+            if !forever_casc::is_schema_bound_build(self.build) {
+                return Err("product_plan_build");
+            }
+            if self.schema_catalog != SchemaCatalog::WowDbDefs70862V1 {
+                return Err("product_plan_schema_catalog");
+            }
+            return self.as_v57().validate();
+        }
         if self.is_v52() {
             if self.navigation != Selection::All {
                 return Err("product_plan_component_scope");
@@ -1357,6 +1391,9 @@ impl Plan {
     }
 
     pub const fn version(&self) -> u8 {
+        if self.is_v63() {
+            return 63;
+        }
         if self.is_v62() {
             return 62;
         }
@@ -1621,6 +1658,23 @@ impl Plan {
         )
     }
 
+    /// Navigation built from a sealed v62 package, without a client.
+    pub const fn is_v63(&self) -> bool {
+        matches!(
+            self.publication_profile,
+            PublicationProfile::SchemaBoundAvailableNavigationV1
+        )
+    }
+
+    /// v63 keeps every v57 option; only the build and its catalog differ.
+    fn as_v57(&self) -> Self {
+        let mut plan = self.clone();
+        plan.publication_profile = PublicationProfile::Build70450AvailableNavigationV6;
+        plan.build = 70450;
+        plan.schema_catalog = SchemaCatalog::WowDbDefs70450V1;
+        plan
+    }
+
     /// Later-build revisions that carry terrain.
     pub const fn is_schema_bound_terrain(&self) -> bool {
         self.is_v61() || self.is_v62()
@@ -1639,6 +1693,9 @@ impl Plan {
     }
 
     pub const fn contract(&self) -> &'static str {
+        if self.is_v63() {
+            return "forever-product-v63";
+        }
         if self.is_v62() {
             return "forever-product-v62";
         }
@@ -2204,6 +2261,14 @@ impl Plan {
     /// Emit a canonical plan or return a typed plan error for an incomplete
     /// manually-constructed profile.
     pub fn try_render(&self) -> Result<String, &'static str> {
+        if self.is_v63() {
+            return Ok(self
+                .as_v57()
+                .try_render()?
+                .replacen("forever-product\t57\n", "forever-product\t63\n", 1)
+                .replacen("build\t70450\n", &format!("build\t{}\n", self.build), 1)
+                .replacen("wowdbdefs-70450-v1\n", "wowdbdefs-70862-v1\n", 1));
+        }
         if self.is_v57() {
             if self.navigation != Selection::All {
                 return Err("product_plan_selection");
@@ -2565,6 +2630,8 @@ mod v60_tests;
 mod v61_tests;
 #[cfg(test)]
 mod v62_tests;
+#[cfg(test)]
+mod v63_tests;
 
 #[cfg(test)]
 mod v27_tests;

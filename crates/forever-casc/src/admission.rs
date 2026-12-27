@@ -75,9 +75,10 @@ pub const fn is_schema_bound_build(build: u32) -> bool {
 }
 
 /// Implemented schema-bound component masks: v59 DB2 (1), v60
-/// DB2+GameTables+cameras (7), v61 with terrain (15) and v62 with VMaps (31).
+/// DB2+GameTables+cameras (7), v61 with terrain (15) and v62 with VMaps (31);
+/// v63 navigation (32) is built from a sealed v62 package.
 pub(crate) const fn is_schema_bound_components(components: u8) -> bool {
-    matches!(components, 1 | 7 | 15 | 31)
+    matches!(components, 1 | 7 | 15 | 31 | 32)
 }
 
 /// Exact canonical `1.60.<patch>.<build>` with a later build number.

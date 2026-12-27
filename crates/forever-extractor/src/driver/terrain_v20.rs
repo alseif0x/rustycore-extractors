@@ -2545,6 +2545,84 @@ mod tests {
     }
 
     #[test]
+    fn v63_builds_navigation_from_a_sealed_v62_package() {
+        use super::super::navigation_v23::v57;
+        const PATH: &str = "mmaps/available-navigation-v63.tsv";
+        for hole in [None, Some(20..100)] {
+            let encrypted = hole.is_some();
+            let lab = Lab::new_v61("wowf", 71_619, hole);
+            let (source, _) = package_v62(&lab);
+            let source_plan = lab.root.join("v62.tsv");
+            fs::write(&source_plan, source.render()).unwrap();
+            let text =
+                include_str!("../../../../tests/contracts/fixtures/forever-product-v63/all.tsv")
+                    .replace("locale\tesES", "locale\tenUS");
+            let product = Plan::parse(&text).unwrap();
+            let output = lab.root.join("navigation");
+            let summary =
+                v57::extract(&product, &lab.output, &source_plan, &output, [3; 32], false).unwrap();
+            assert_eq!(summary.context.build, 71_619);
+            assert_eq!(summary.context.components, 32);
+
+            let bytes = fs::read(output.join(PATH)).unwrap();
+            let coverage = v57::Coverage57::parse(&bytes).unwrap();
+            assert_eq!(coverage.source.context.components, 31);
+            assert_eq!(coverage.maps.len(), 1);
+            assert_eq!(
+                (coverage.maps[0].id, coverage.maps[0].state),
+                (
+                    2,
+                    if encrypted {
+                        "wdt-encrypted"
+                    } else {
+                        "planned"
+                    }
+                )
+            );
+            assert_eq!(output.join("mmaps/0002.mmap").exists(), !encrypted);
+            assert_eq!(
+                crate::verify::verify(&product, &output, Some(summary.context)).unwrap(),
+                summary
+            );
+            v57::verify_links(&product, &lab.output, &source_plan, &output, None).unwrap();
+
+            // The document is bound to its build, revision and source.
+            let coverage = String::from_utf8(bytes).unwrap();
+            for (old, new) in [
+                ("navigation-coverage\t63", "navigation-coverage\t57"),
+                ("\"components\":31", "\"components\":25"),
+                ("\"build\":71619", "\"build\":71620"),
+            ] {
+                assert!(coverage.contains(old));
+                assert!(v57::Coverage57::parse(coverage.replacen(old, new, 1).as_bytes()).is_err());
+            }
+
+            // A plan for another build, or an older one, does not match.
+            for plan in [
+                text.replace("build\t71619", "build\t71620"),
+                include_str!("../../../../tests/contracts/fixtures/forever-product-v57/all.tsv")
+                    .to_owned(),
+            ] {
+                let plan = Plan::parse(&plan).unwrap();
+                let rejected = lab.root.join("rejected");
+                let error =
+                    v57::extract(&plan, &lab.output, &source_plan, &rejected, [3; 32], false)
+                        .unwrap_err();
+                assert_eq!(error.code, "product_navigation_input_plan");
+                assert!(!rejected.exists());
+                assert!(crate::verify::verify(&plan, &output, None).is_err());
+            }
+
+            // Any later change of the sealed source is noticed.
+            let tilelist = lab.output.join(list_path(2));
+            let mut changed = fs::read(&tilelist).unwrap();
+            *changed.last_mut().unwrap() ^= 1;
+            fs::write(&tilelist, changed).unwrap();
+            assert!(v57::verify_links(&product, &lab.output, &source_plan, &output, None).is_err());
+        }
+    }
+
+    #[test]
     fn v61_terrain_requires_the_later_build_runner() {
         // The build-70450 runner refuses a later client.
         let lab = Lab::new_v61("wowf", 71_619, None);

@@ -86,15 +86,11 @@ pub(crate) fn read_gameobjects(
         _ => Err(RecordError::Schema),
     }
 }
-pub(crate) fn read_navigation_maps_70450(
+pub(crate) fn read_navigation_maps(
     input: &impl Source,
+    target: Target,
 ) -> Result<AvailableRecords<terrain::NavigationMapFields>, RecordError> {
-    let (rows, sections) = read(
-        input,
-        "Map",
-        Collector::Navigation(Vec::new()),
-        Target::Build70450,
-    )?;
+    let (rows, sections) = read(input, "Map", Collector::Navigation(Vec::new()), target)?;
     match rows {
         Collected::Navigation(records) => Ok(AvailableRecords { records, sections }),
         _ => Err(RecordError::Schema),

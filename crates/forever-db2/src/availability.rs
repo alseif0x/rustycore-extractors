@@ -280,7 +280,13 @@ pub fn read_gameobject_display_info_70862(
 pub fn read_navigation_maps_70450(
     input: &impl Source,
 ) -> Result<AvailableRecords<source::NavigationMapFields>, RecordError> {
-    available_sections::read_navigation_maps_70450(input)
+    available_sections::read_navigation_maps(input, available_sections::Target::Build70450)
+}
+/// The same projection pinned to the independent 70862 catalog.
+pub fn read_navigation_maps_70862(
+    input: &impl Source,
+) -> Result<AvailableRecords<source::NavigationMapFields>, RecordError> {
+    available_sections::read_navigation_maps(input, available_sections::Target::Build70862)
 }
 
 /// Validate only bounded WDC5 structure for the explicit 70450 target. No

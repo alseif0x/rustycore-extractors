@@ -228,6 +228,7 @@ pub fn open(plan: &Plan, client: &Path) -> Result<LocalStore, Error> {
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -281,6 +282,7 @@ pub fn open_with_keys(
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -446,7 +448,9 @@ fn open_inner(
 pub fn admit(plan: &Plan) -> Result<(), Error> {
     plan.validate()?;
     #[cfg(not(target_os = "linux"))]
-    if plan.is_v56()
+    if plan.is_v63()
+        || plan.is_v57()
+        || plan.is_v56()
         || plan.is_v55()
         || plan.is_v54()
         || plan.is_v53()
@@ -495,6 +499,7 @@ pub fn inspect(
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -530,6 +535,7 @@ pub fn context(plan: &Plan, store: &LocalStore, producer: [u8; 32]) -> Result<Co
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -566,6 +572,7 @@ pub fn extract(
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -581,7 +588,7 @@ pub fn extract_available_navigation(
     producer: [u8; 32],
     resume: bool,
 ) -> Result<package::Summary, Error> {
-    if plan.is_v57() {
+    if plan.is_v57() || plan.is_v63() {
         navigation_v23::v57::extract(plan, source, source_plan, output, producer, resume)
     } else if plan.is_v56() {
         navigation_v23::v56::extract(plan, source, source_plan, output, producer, resume)
@@ -639,6 +646,7 @@ pub fn extract_with_keys(
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }
@@ -665,6 +673,7 @@ pub fn extract_disk(
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return Err("product_navigation_inputs_required".into());
     }

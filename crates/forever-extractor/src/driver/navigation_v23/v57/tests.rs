@@ -56,7 +56,7 @@ fn coverage() -> Coverage57 {
         build: 70450,
         locale: forever_casc::Locale::EnUs,
         components: 32,
-        source_sha256: identity(source),
+        source_sha256: identity(source).unwrap(),
         plan_sha256: [5; 32],
         producer_sha256: [6; 32],
     };

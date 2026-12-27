@@ -100,7 +100,11 @@ class ProductV21Contract(unittest.TestCase):
         self.assertIn("plan.terrain != Selection::Map(id)", domain_plan)
         self.assertIn("plan.navigation != Selection::Map(id)", domain_plan)
         self.assertIn("connection.map_id != id", domain_plan)
-        self.assertIn("cfg!(target_os = \"linux\") && build == 70450", inventory)
+        self.assertIn(
+            "&& !(cfg!(target_os = \"linux\")\n"
+            "                && (build == 70450 || forever_terrain::maps::is_schema_bound_build(build)))",
+            inventory,
+        )
         self.assertIn("maps::verify_70450(bytes, build, max_bytes)", load)
         self.assertIn("tilelist::TileList::new_70450(build)", terrain_run)
         self.assertIn("conversion::convert_adt_70450", terrain_run)

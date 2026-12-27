@@ -678,7 +678,8 @@ impl Run {
                     .contains(&self.context.components),
                 70862 => self.context.components == db2,
                 build if crate::is_schema_bound_build(build) => {
-                    crate::admission::is_schema_bound_components(self.context.components)
+                    self.context.components & db2 != 0
+                        && crate::admission::is_schema_bound_components(self.context.components)
                 }
                 _ => false,
             };

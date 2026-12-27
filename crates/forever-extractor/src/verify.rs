@@ -76,7 +76,7 @@ pub fn verify_available_navigation_links(
     output: &Path,
     expected: Option<Context>,
 ) -> Result<package::Summary, Error> {
-    if plan.is_v57() {
+    if plan.is_v57() || plan.is_v63() {
         crate::driver::navigation_v23::v57::verify_links(
             plan,
             source,
@@ -216,7 +216,7 @@ fn verify_inner(
 ) -> Result<package::Summary, Error> {
     plan.validate()?;
     #[cfg(target_os = "linux")]
-    if plan.is_v57() {
+    if plan.is_v57() || plan.is_v63() {
         if matches!(scope, Scope::Links) {
             return Err("product_navigation_inputs_required".into());
         }

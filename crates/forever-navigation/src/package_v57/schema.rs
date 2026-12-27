@@ -10,6 +10,8 @@ use forever_casc::{
 use std::fmt::Write as _;
 
 pub const COVERAGE_PATH: &str = "mmaps/available-navigation-v57.tsv";
+/// v63: the same codec for a build after 70862, from a sealed v62 package.
+pub const COVERAGE_PATH_V63: &str = "mmaps/available-navigation-v63.tsv";
 pub const COVERAGE_MAX: usize = 128 * 1024 * 1024;
 pub const MAPS_MAX: usize = 4096;
 pub const TILES_MAX: usize = 4096 * 4096;
@@ -45,17 +47,51 @@ pub struct Coverage57 {
     pub save: u64,
 }
 
-fn identity(source: &Summary) -> [u8; 32] {
-    integrity::digest(
-        format!("rustycore-navigation-v57-sealed-v51\n{}\n", source.json()).as_bytes(),
-    )
+/// The labels of one product revision, selected by the exact client build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub version: u32,
+    pub coverage_path: &'static str,
+    /// Component mask of the sealed source package.
+    pub source_components: u8,
+    identity_domain: &'static str,
+}
+
+/// v57 for build 70450, v63 for a build after 70862, nothing else.
+pub fn revision(build: u32) -> Result<Revision, Error> {
+    if build == 70450 {
+        Ok(Revision {
+            version: 57,
+            coverage_path: COVERAGE_PATH,
+            source_components: 25,
+            identity_domain: "rustycore-navigation-v57-sealed-v51",
+        })
+    } else if forever_casc::is_schema_bound_build(build) {
+        Ok(Revision {
+            version: 63,
+            coverage_path: COVERAGE_PATH_V63,
+            source_components: 31,
+            identity_domain: "rustycore-navigation-v63-sealed-v62",
+        })
+    } else {
+        Err("product_navigation_coverage".into())
+    }
+}
+
+/// Domain-separated identity of the complete sealed source package.
+pub fn identity(source: &Summary) -> Result<[u8; 32], Error> {
+    let domain = revision(source.context.build)?.identity_domain;
+    Ok(integrity::digest(
+        format!("{domain}\n{}\n", source.json()).as_bytes(),
+    ))
 }
 
 impl Coverage57 {
     pub fn render(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
         let mut text = format!(
-            "navigation-coverage\t57\ncontext\t{}\nsource-context\t{}\nsource\t{}\t{}\t{}\n",
+            "navigation-coverage\t{}\ncontext\t{}\nsource-context\t{}\nsource\t{}\t{}\t{}\n",
+            revision(self.context.build)?.version,
             self.context.json(),
             self.source.context.json(),
             self.source.files,
@@ -133,12 +169,12 @@ impl Coverage57 {
         let _ = (output_bytes, estimated);
         let limits = AvailableLimits::all_available_v57(self.maps.len(), tiles)
             .map_err(|error| Error::from(error.code()))?;
-        if self.context.build != 70450
-            || self.context.components != Component::Navigation.bit()
-            || self.source.context.build != 70450
-            || self.source.context.components != 25
+        let revision = revision(self.context.build)?;
+        if self.context.components != Component::Navigation.bit()
+            || self.source.context.build != self.context.build
+            || self.source.context.components != revision.source_components
             || self.source.context.locale != self.context.locale
-            || self.context.source_sha256 != identity(&self.source)
+            || self.context.source_sha256 != identity(&self.source)?
             || self.source.files == 0
             || self.source.files > 262_144
             || self.maps.len() != self.outputs.len()
@@ -154,6 +190,7 @@ impl Coverage57 {
             if map.id != output.map
                 || map.id > 9999
                 || map.root > 9999
+                || (map.state == "wdt-encrypted" && revision.version != 63)
                 || map.tiles.len() > 4096
                 || map.tiles.len() != output.tiles.len()
                 || map
@@ -196,10 +233,11 @@ impl Coverage57 {
         let text =
             std::str::from_utf8(bytes).map_err(|_| Error::from("product_navigation_coverage"))?;
         let mut lines = text.lines().peekable();
-        if lines.next() != Some("navigation-coverage\t57") {
+        let header = lines.next().ok_or("product_navigation_coverage")?;
+        let context = Context::parse(next(&mut lines, "context", 2)?[1])?;
+        if header != format!("navigation-coverage\t{}", revision(context.build)?.version) {
             return Err("product_navigation_coverage".into());
         }
-        let context = Context::parse(next(&mut lines, "context", 2)?[1])?;
         let source_context = Context::parse(next(&mut lines, "source-context", 2)?[1])?;
         let fields = next(&mut lines, "source", 4)?;
         let source = Summary {
@@ -222,6 +260,7 @@ impl Coverage57 {
                 "planned" => "planned",
                 "empty" => "empty",
                 "root-absent" => "root-absent",
+                "wdt-encrypted" => "wdt-encrypted",
                 _ => return Err("product_navigation_coverage".into()),
             };
             let count: usize = num(fields[4])?;

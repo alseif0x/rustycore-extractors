@@ -9,7 +9,8 @@ mod verify;
 
 pub use crate::package_v23::{Error, ReadLimits};
 pub use schema::{
-    COVERAGE_MAX, COVERAGE_PATH, Coverage57, MAPS_MAX, MapFact, Output, TILES_MAX, TileOutput, sha,
+    COVERAGE_MAX, COVERAGE_PATH, COVERAGE_PATH_V63, Coverage57, MAPS_MAX, MapFact, Output,
+    Revision, TILES_MAX, TileOutput, identity, revision, sha,
 };
 pub use verify::{Expected, ReadBatch, RequestedTile, VerifiedNavigation, read_batch, verify};
 pub type ByteParts = (

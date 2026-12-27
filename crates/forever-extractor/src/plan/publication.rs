@@ -23,6 +23,7 @@ pub enum PublicationProfile {
     SchemaBoundDb2GtCamerasV1,
     SchemaBoundDb2GtCamerasTerrainV1,
     SchemaBoundDb2GtCamerasTerrainVmapV1,
+    SchemaBoundAvailableNavigationV1,
     Build70450Db2ProvidedKeysV1,
     Build70450Db2GtCamerasV1,
     Build70450NavigationV1,
@@ -867,6 +868,10 @@ impl PublicationProfile {
             | Self::Build70450AvailableNavigationV5
             | Self::Build70450AvailableNavigationV6 => {
                 unreachable!("profile returned above")
+            }
+            // The plan validates this profile through its v57 form.
+            Self::SchemaBoundAvailableNavigationV1 => {
+                return Err("product_plan_component_scope");
             }
             Self::Build70450AuthenticatedTerrainV1 => unreachable!("profile returned above"),
             Self::Build70450AuthenticatedTerrainPartialMapV1 => {

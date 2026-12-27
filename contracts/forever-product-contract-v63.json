@@ -1,0 +1,113 @@
+{
+  "contract": "forever-product-v63",
+  "version": 63,
+  "publication_profile": "SchemaBoundAvailableNavigationV1",
+  "builds": {
+    "product": "wowf",
+    "version": "1.60.<patch>.<build>",
+    "minimum_exclusive": 70862,
+    "plan_names_one_exact_build": true,
+    "source_build": "the sealed v62 package and its plan must name the same build"
+  },
+  "platform": "linux",
+  "component": "mmaps",
+  "components": 32,
+  "navigation": "all-available-maps",
+  "source": {
+    "contract": "forever-product-v62",
+    "components": 31,
+    "package_count": 1,
+    "plan_count": 1,
+    "cli_package_option": "--terrain-package",
+    "cli_plan_option": "--terrain-plan",
+    "interface": "v57 options for one combined package",
+    "verification": "complete-v62-verify-links-and-locked-inventory-revalidation",
+    "client_reads": false,
+    "other_packages": "reject"
+  },
+  "execution": {
+    "order": "map-id-ascending-then-tile-row-column",
+    "scheduler": "sequential-selected-available-owner-per-map",
+    "resume": "replay-all-output-with-identical-plan-source-and-producer",
+    "partial_failure": "fatal-no-final-package",
+    "partial_triangulation_policy": "native-negative-ntris-preserved-and-counted; other-errors-fatal",
+    "detail_center_fallback_policy": "native-last-visited-node-on-exhausted-center-walk; counted-per-map; other-detail-errors-fatal",
+    "unset_detail_height_policy": "native-RC_UNSET_HEIGHT-return-preserved-and-counted; other-detail-errors-fatal",
+    "detour_vertical_bounds_policy": "expand-source-bounds-to-include-every-generated-detail-vertex; geometry-unchanged",
+    "empty_map": "coverage-only-no-global",
+    "empty_tile": "coverage-only-no-tile-file",
+    "root_absent_map": "coverage-only-producer-reported-source-omission",
+    "offmesh_connections": 0,
+    "rebuild_maps_vmaps": false,
+    "encrypted_wdt_map": "coverage-only-state-wdt-encrypted"
+  },
+  "resources": {
+    "profile": "all-available-v57",
+    "maps_max": 4096,
+    "tiles_per_map_max": 4096,
+    "tiles_max": 16777216,
+    "vertices_max": 1000000,
+    "triangles_max": 500000,
+    "mesh_heap_bytes_max": 50331648,
+    "builder_work": "planned-tiles-times-existing-per-tile-builder-work",
+    "save_work": "planned-tiles-times-existing-per-tile-save-work",
+    "heap": "unchanged-selected-owner-plus-one-pipeline",
+    "coverage_bytes_max": 134217728,
+    "geometry_v62_budgets": "unchanged"
+  },
+  "output": {
+    "format": "MMap16",
+    "coverage_path": "mmaps/available-navigation-v63.tsv",
+    "coverage_version": 63,
+    "coverage_derivation": "v57 codec with a v63 header, path and source identity",
+    "identity_domain": "rustycore-navigation-v63-sealed-v62",
+    "facts": [
+      "source-context",
+      "source-files",
+      "source-bytes",
+      "source-inventory-sha256",
+      "map-id",
+      "root-map-id",
+      "map-disposition",
+      "planned-tile-coordinates",
+      "written-or-empty-tile",
+      "output-bytes-sha256",
+      "partial-triangulations-per-map",
+      "detail-center-fallbacks-per-map",
+      "unset-height-samples-per-map",
+      "builder-work",
+      "save-work"
+    ],
+    "map_states": [
+      "planned",
+      "empty",
+      "root-absent",
+      "wdt-encrypted"
+    ]
+  },
+  "verification": {
+    "verify": "offline-output-integrity-intrinsic-MMap-and-coverage-inventory",
+    "library_reader": "forever_navigation::package_v57::verify also checks every tile vertex against its vertical bounds",
+    "verify-links": "offline-verify-plus-complete-v62-source-and-rederived-navigation-inventory",
+    "client_reads": false
+  },
+  "claims": {
+    "full_world_complete": false,
+    "runtime_accepted": false,
+    "full_extractor_complete": false,
+    "native_parity": false,
+    "real_acceptance": true
+  },
+  "format_assumption": "builds after 70862 assume the build 70374 MAPS and VMap input layouts and MMap16 output",
+  "real_acceptance": {
+    "build": 71619,
+    "status": "v63-navigation-71619-20261226T212124Z: 3137 files / 1589932221 bytes; inspect, extract, verify, verify-links and the library reader pass",
+    "native_queries": false,
+    "gameplay_accepted": false
+  },
+  "legacy_preservation": {
+    "v57_contract": "forever-product-v57; build 70450",
+    "v57_acceptance_transferred_to_v63": false,
+    "older_revisions_unchanged": true
+  }
+}
