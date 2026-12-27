@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc`.
+/// What every reader here shares. All big-endian and little-endian helpers
+/// expect the caller to have checked the length.
+namespace casc
+
+pub fn le32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+pub fn be32(b: [u8], at: u64) -> u32 { b[at + 3].to_u32() | (b[at + 2].to_u32() << 8) | (b[at + 1].to_u32() << 16) | (b[at].to_u32() << 24) }
+pub fn le64(b: [u8], at: u64) -> u64 { le32(b, at).to_u64() | (le32(b, at + 4).to_u64() << 32) }
+
+/// Sixteen bytes from `at`.
+pub fn key16(b: [u8], at: u64) -> [u8; 16] {
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16u64 { k[i] = b[at + i] }
+    k
+}
+
+pub fn md5(b: [u8]) -> [u8; 16] { std.crypto.md5(b) }
+pub fn sha256(b: [u8]) -> [u8; 32] { std.crypto.sha256(b) }
+
+pub fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b {
+        for n in [x >> 4, x & 15] { out.push_byte(if n < 10 { 48 + n } else { 87 + n }) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+pub fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+/// The value of one hexadecimal digit of either case.
+pub fn nibble(b: u8) -> Option<u8> {
+    let l = lower(b)
+    if is_digit(b) { .Some(b - 48) } else if l >= 97 && l <= 102 { .Some(l - 87) } else { .None }
+}
+
+/// Exactly 32 hexadecimal digits.
+pub fn hash_text(t: [u8]) -> Option<[u8; 16]> {
+    if t.len() != 32 { return .None }
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        let .Some(high) = nibble(t[i * 2]) else { return .None }
+        let .Some(low) = nibble(t[i * 2 + 1]) else { return .None }
+        k[i] = (high << 4) | low
+    }
+    .Some(k)
+}
+
+/// A decimal number of digits only. None when empty, not digits, or too large.
+pub fn number(t: [u8]) -> Option<u32> {
+    if t.is_empty() { return .None }
+    let v: u64 = 0
+    for b in t {
+        if !is_digit(b) { return .None }
+        v = v * 10 + (b - 48).to_u64()
+        if v > u32.MAX.to_u64() { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+pub fn same_ignoring_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+pub fn valid_text(b: [u8]) -> bool { (try std.bytes.validate_utf8(b)) is .Ok(_) }
+
+/// The next line without its ending; `at` moves behind it. A line ends at a line
+/// feed, and one carriage return before that belongs to the ending.
+pub fn next_line(t: [u8], mut at: u64) -> Option<[u8]> {
+    if at >= t.len() { return .None }
+    let start = at
+    let end = std.bytes.find_byte(t, start, t.len(), '\n')
+    if end == t.len() {
+        at = end
+        return .Some(t[start..end])
+    }
+    at = end + 1
+    let stop = if end > start && t[end - 1] == 13 { end - 1 } else { end }
+    .Some(t[start..stop])
+}
+
+/// The next part before `mark`; `at` moves behind it and is one past the end
+/// after the last part.
+pub fn next_part(t: [u8], mark: u8, mut at: u64) -> Option<[u8]> {
+    if at > t.len() { return .None }
+    let start = at
+    let end = std.bytes.find_byte(t, start, t.len(), mark)
+    at = end + 1
+    .Some(t[start..end])
+}
+
+@derive(Copy, Eq)
+pub enum Locale { EnUs, EsEs }
+
+pub fn Locale.parse(t: str) -> Option<Locale> {
+    if t == "enUS" { .Some(.EnUs) } else if t == "esES" { .Some(.EsEs) } else { .None }
+}
+pub fn Locale.name(l: Locale) -> str { match l { .EnUs => "enUS", .EsEs => "esES" } }
+/// Its bit in a table of contents.
+pub fn Locale.mask(l: Locale) -> u32 { match l { .EnUs => 2, .EsEs => 0x80 } }

@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_index, archive_record).
+/// Local index files: where in the archives an encoded file lies.
+namespace casc.index
+
+const HEADER_END: u64 = 32
+const PAGE_START: u64 = 4096
+const PAGE: u64 = 512
+const ENTRY: u64 = 18
+const SLOT: u64 = 24
+
+@derive(Copy)
+pub struct Limits { max_bytes: u64, max_entries: u64, max_pages: u64 }
+
+@derive(Copy, Eq)
+pub enum Layout { Contiguous, Paged }
+
+/// Which of the known checksums the entries matched.
+@derive(Copy, Eq)
+pub enum Checksums { Blizzard, BlizzGet, Paged }
+
+@derive(Copy)
+pub struct Header { bucket: u8, file_offset_bits: u8, segment_size: u64 }
+
+@derive(Copy)
+pub struct Entry { key_prefix: [u8; 9], storage_offset: u64, archive_index: u64, archive_offset: u64, encoded_size: u32 }
+
+pub struct Index { header: Header, checksums: Checksums, entries: Vec<Entry> }
+
+@derive(Copy, Eq)
+pub enum Error { Truncated, Header, Unsupported, Checksum, Trailing, Limit, Filename, Ambiguous }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Truncated => "casc_index_truncated"
+        .Header => "casc_index_invalid_header"
+        .Unsupported => "casc_index_unsupported_layout"
+        .Checksum => "casc_index_checksum_mismatch"
+        .Trailing => "casc_index_nonzero_padding"
+        .Limit => "casc_index_policy_limit"
+        .Filename => "casc_index_invalid_filename"
+        .Ambiguous => "casc_index_ambiguous_generation"
+    }
+}
+
+/// Bob Jenkins' lookup3 `hashlittle2`: both results.
+pub fn hash2(b: [u8], first: u32, second: u32) -> (u32, u32) {
+    let x: u32 = 0xDEAD_BEEFu32.wrapping_add(b.len().to_u32()).wrapping_add(first)
+    let y = x
+    let z = x.wrapping_add(second)
+    let at: u64 = 0
+    while b.len() - at > 12 {
+        x = x.wrapping_add(casc.le32(b, at))
+        y = y.wrapping_add(casc.le32(b, at + 4))
+        z = z.wrapping_add(casc.le32(b, at + 8))
+        x = x.wrapping_sub(z) ^ z.rotate_left(4)
+        z = z.wrapping_add(y)
+        y = y.wrapping_sub(x) ^ x.rotate_left(6)
+        x = x.wrapping_add(z)
+        z = z.wrapping_sub(y) ^ y.rotate_left(8)
+        y = y.wrapping_add(x)
+        x = x.wrapping_sub(z) ^ z.rotate_left(16)
+        z = z.wrapping_add(y)
+        y = y.wrapping_sub(x) ^ x.rotate_left(19)
+        x = x.wrapping_add(z)
+        z = z.wrapping_sub(y) ^ y.rotate_left(4)
+        y = y.wrapping_add(x)
+        at += 12
+    }
+    if at == b.len() { return (z, y) }
+    let tail: [u8; 12] = [0; 12]
+    for i in 0..b.len() - at { tail[i] = b[at + i] }
+    x = x.wrapping_add(casc.le32(tail, 0))
+    y = y.wrapping_add(casc.le32(tail, 4))
+    z = z.wrapping_add(casc.le32(tail, 8))
+    z = (z ^ y).wrapping_sub(y.rotate_left(14))
+    x = (x ^ z).wrapping_sub(z.rotate_left(11))
+    y = (y ^ x).wrapping_sub(x.rotate_left(25))
+    z = (z ^ y).wrapping_sub(y.rotate_left(16))
+    x = (x ^ z).wrapping_sub(z.rotate_left(4))
+    y = (y ^ x).wrapping_sub(x.rotate_left(14))
+    z = (z ^ y).wrapping_sub(y.rotate_left(24))
+    (z, y)
+}
+
+fn hash1(b: [u8], seed: u32) -> u32 {
+    let (a, _): (u32, u32) = hash2(b, seed, 0)
+    a
+}
+
+fn all_zero(b: [u8]) fails { Error } { for x in b { if x != 0 { fail .Trailing } } }
+
+pub fn parse(d: [u8], bucket: u8, layout: Layout, l: Limits) -> Index fails { Error } {
+    if d.len() > l.max_bytes { fail .Limit }
+    let h = header(d, bucket)?
+    if layout == Layout.Contiguous { contiguous(d, h, l)? } else { paged(d, h, l)? }
+}
+
+fn header(d: [u8], bucket: u8) -> Header fails { Error } {
+    if bucket >= 16 { fail .Header }
+    if d.len() < HEADER_END { fail .Truncated }
+    if casc.le32(d, 0) != 16 { fail .Header }
+    let f = d[8..24]
+    if hash1(f, 0) != casc.le32(d, 4) { fail .Checksum }
+    if f[0] != 7 || f[1] != 0 { fail .Unsupported }
+    if f[2] != bucket || f[3] != 0 { fail .Header }
+    if f[4] != 4 || f[5] != 5 || f[6] != 9 || f[7] == 0 || f[7] > 40 { fail .Unsupported }
+    Header { bucket, file_offset_bits: f[7], segment_size: casc.le64(f, 8) }
+}
+
+fn entry(b: [u8], h: Header) -> Entry {
+    let prefix: [u8; 9] = [0; 9]
+    for i in 0..9u64 { prefix[i] = b[i] }
+    let at: u64 = 0
+    for i in 9..14u64 { at = (at << 8) | b[i].to_u64() }
+    let bits = h.file_offset_bits.to_u32()
+    Entry { key_prefix: prefix, storage_offset: at, archive_index: at >> bits, archive_offset: at & ((1u64 << bits) - 1), encoded_size: casc.le32(b, 14) }
+}
+
+fn contiguous(d: [u8], h: Header, l: Limits) -> Index fails { Error } {
+    let first = HEADER_END + 8
+    if d.len() < first { fail .Truncated }
+    let size = casc.le32(d, HEADER_END).to_u64()
+    if size == 0 || size % ENTRY != 0 { fail .Header }
+    let count = size / ENTRY
+    if count > l.max_entries { fail .Limit }
+    if d.len() - first < size { fail .Truncated }
+    all_zero(d[first + size..])?
+    let a: u32 = 0
+    let b: u32 = 0
+    let single: u32 = 0
+    let entries = Vec.with_capacity<Entry>(count)
+    for i in 0..count {
+        let e = d[first + i * ENTRY..first + (i + 1) * ENTRY]
+        let (x, y): (u32, u32) = hash2(e, a, b)
+        a = x
+        b = y
+        single = hash1(e, single)
+        entries.push(entry(e, h))
+    }
+    let want = casc.le32(d, HEADER_END + 4)
+    if want != a && want != single { fail .Checksum }
+    Index { header: h, checksums: if want == a { .Blizzard } else { .BlizzGet }, entries: move entries }
+}
+
+fn paged(d: [u8], h: Header, l: Limits) -> Index fails { Error } {
+    if d.len() < PAGE_START { fail .Truncated }
+    all_zero(d[HEADER_END..PAGE_START])?
+    let size = d.len() - PAGE_START
+    if size == 0 || size % PAGE != 0 { fail .Truncated }
+    if size / PAGE > l.max_pages { fail .Limit }
+    let entries: Vec<Entry> = []
+    for i in 0..size / PAGE {
+        let page = d[PAGE_START + i * PAGE..PAGE_START + (i + 1) * PAGE]
+        let at: u64 = 0
+        while at + SLOT <= PAGE {
+            let want = casc.le32(page, at)
+            if want == 0 { break }
+            if hash1(page[at + 4..at + 5 + ENTRY], 0) | 0x8000_0000 != want { fail .Checksum }
+            if entries.len() + 1 > l.max_entries { fail .Limit }
+            entries.push(entry(page[at + 4..at + 4 + ENTRY], h))
+            at += SLOT
+        }
+        all_zero(page[at..])?
+    }
+    Index { header: h, checksums: .Paged, entries: move entries }
+}
+
+@derive(Copy, Eq)
+pub struct IndexFilename { bucket: u8, generation: u32 }
+
+/// Two digits of bucket and eight of generation, hexadecimal, then `.idx`.
+pub fn parse_filename(name: [u8]) -> IndexFilename fails { Error } {
+    if name.len() != 14 || !casc.same_ignoring_case(name[10..], b".idx") { fail .Filename }
+    let v: u64 = 0
+    for i in 0..10u64 {
+        let .Some(n) = casc.nibble(name[i]) else { fail .Filename }
+        v = (v << 4) | n.to_u64()
+    }
+    if v >> 32 >= 16 { fail .Filename }
+    IndexFilename { bucket: (v >> 32).to_u8(), generation: v.to_u32() }
+}
+
+/// The newest file of each bucket. The same file twice is refused.
+pub fn select_latest(files: [IndexFilename], max_files: u64) -> [Option<IndexFilename>; 16] fails { Error } {
+    if files.len() > max_files { fail .Limit }
+    for f in files { if f.bucket >= 16 { fail .Filename } }
+    let sorted: Vec<u64> = []
+    for f in files { sorted.push((f.bucket.to_u64() << 32) | f.generation.to_u64()) }
+    sorted.sort_unstable()
+    let latest: [Option<IndexFilename>; 16] = [.None; 16]
+    for i in 0..sorted.len() {
+        if i != 0 { if sorted[i - 1] == sorted[i] { fail .Ambiguous } }
+        latest[sorted[i] >> 32] = .Some(IndexFilename { bucket: (sorted[i] >> 32).to_u8(), generation: sorted[i].to_u32() })
+    }
+    latest
+}
+
+// ---------------------------------------------------------------- one record of an archive
+
+const PRELUDE: u64 = 30
+/// Prelude, container header and one mode byte.
+const MIN_RECORD: u64 = 39
+
+/// Where a record lies in its archive, checked against the archive's size.
+@derive(Copy)
+pub struct Span { archive_index: u64, offset: u64, encoded_size: u64, end: u64, key_prefix: [u8; 9] }
+
+@derive(Copy, Eq)
+pub enum SpanError { Extent, Bounds, Size, Limit, KeyPrefix, Blte(casc.blte.Error) }
+
+pub fn SpanError.code(e: SpanError) -> str {
+    match e {
+        .Extent => "archive_span_invalid_extent"
+        .Bounds => "archive_span_out_of_bounds"
+        .Size => "archive_span_size_mismatch"
+        .Limit => "archive_span_policy_limit"
+        .KeyPrefix => "archive_ekey_prefix_mismatch"
+        .Blte(b) => b.code()
+    }
+}
+
+pub fn plan(e: Entry, archive_size: u64, max_span_bytes: u64) -> Span fails { SpanError } {
+    let size = e.encoded_size.to_u64()
+    if size > max_span_bytes { fail .Limit }
+    if size < MIN_RECORD { fail .Extent }
+    // Offsets in an index have at most 40 bits.
+    if e.archive_offset + size > archive_size { fail .Bounds }
+    Span { archive_index: e.archive_index, offset: e.archive_offset, encoded_size: size, end: e.archive_offset + size, key_prefix: e.key_prefix }
+}
+
+/// The container inside a complete record that belongs to `encoded_key`.
+pub fn container(record: [u8], s: Span, encoded_key: [u8; 16]) -> [u8] fails { SpanError } {
+    if record.len() != s.encoded_size { fail .Size }
+    for i in 0..9u64 { if encoded_key[i] != s.key_prefix[i] { fail .KeyPrefix } }
+    record[PRELUDE..]
+}
+
+pub fn decode_span(record: [u8], s: Span, encoded_key: [u8; 16], content_key: [u8; 16], content: u64, l: casc.blte.Limits, keys: Option<view casc.keys.Keyring>) -> Vec<u8> fails { SpanError } {
+    let d = container(record, s, encoded_key)?
+    casc.blte.decode(d, content, .Some(content_key), l, keys) catch { e => fail .Blte(e) }
+}

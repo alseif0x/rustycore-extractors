@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written 2026-12-27. It decides in the same order as miniz_oxide 0.8.9 (MIT, Zlib or
+// Apache-2.0; see THIRD_PARTY_NOTICES.md), whose results the Rust crate reports.
+/// Decompression of one complete zlib stream into an output of known size.
+namespace casc.blte
+
+/// Where decompression ended. `Truncated`: more input was needed. `Full`: more
+/// output was produced than fits.
+@derive(Copy, Eq)
+enum Inflate { Done { read: u64, written: u64 }, Checksum, Truncated, Full, Bad }
+
+const FAST_BITS: u32 = 10
+const FAST_SIZE: u64 = 1024
+/// One bit long and past every valid symbol.
+const INVALID: i32 = 798
+const LENGTH_BASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DISTANCE_BASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const LENGTH_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The input as bits. `bits` holds `held` of them, lowest first.
+struct Bits { input: [u8], at: u64, bits: u64, held: u32 }
+
+fn Bits.fill(mut b: Bits) {
+    if b.held <= 32 && b.at + 4 <= b.input.len() {
+        b.bits = b.bits | (casc.le32(b.input, b.at).to_u64() << b.held)
+        b.held += 32
+        b.at += 4
+        return
+    }
+    while b.held <= 56 && b.at < b.input.len() {
+        b.bits = b.bits | (b.input[b.at].to_u64() << b.held)
+        b.held += 8
+        b.at += 1
+    }
+}
+
+/// The next `n` bits (at most 16), or None when the input ends before.
+fn Bits.take(mut b: Bits, n: u32) -> Option<u32> {
+    if b.held < n {
+        b.fill()
+        if b.held < n { return .None }
+    }
+    let v = (b.bits & ((1u64 << n) - 1)).to_u32()
+    b.bits = b.bits >> n
+    b.held -= n
+    .Some(v)
+}
+
+/// Bytes not used yet, once the current byte is dropped.
+fn Bits.align(mut b: Bits) {
+    let n = b.held & 7
+    b.bits = b.bits >> n
+    b.held -= n
+}
+
+/// A code table. A fast entry is `length << 9 | symbol`, or a negative position in `tree`.
+struct Codes { fast: Vec<i32>, tree: Vec<i32> }
+
+fn Codes.new() -> Codes { Codes { fast: Vec.filled<i32>(FAST_SIZE, INVALID), tree: Vec.filled<i32>(576, 0) } }
+
+fn reversed(code: u32, length: u32) -> u32 {
+    let r: u32 = 0
+    for i in 0..length { r = r | (((code >> i) & 1) << (length - 1 - i)) }
+    r
+}
+
+/// False when the lengths do not describe a code. A single length is allowed
+/// unless `strict`; the codes it leaves open then give an invalid symbol.
+fn Codes.build(mut c: Codes, lengths: [u8], strict: bool) -> bool {
+    for i in 0..FAST_SIZE { c.fast[i] = INVALID }
+    for i in 0..c.tree.len() { c.tree[i] = 0 }
+    let counts: [u32; 16] = [0; 16]
+    for l in lengths { counts[l.to_u64()] += 1 }
+    let next: [u32; 17] = [0; 17]
+    let used: u32 = 0
+    let total: u32 = 0
+    for i in 1..16u64 {
+        used += counts[i]
+        total = (total + counts[i]) << 1
+        next[i + 1] = total
+    }
+    if total != 65536 && (used > 1 || strict) { return false }
+    let free: i32 = -1
+    for s in 0..lengths.len() {
+        let length = lengths[s].to_u32()
+        if length == 0 { continue }
+        let code = next[length.to_u64()]
+        next[length.to_u64()] += 1
+        let r = reversed(code & ((1u32 << length) - 1), length)
+        if length <= FAST_BITS {
+            let entry = (length << 9).to_i32() | s.to_i32()
+            let at = r.to_u64()
+            while at < FAST_SIZE {
+                c.fast[at] = entry
+                at += 1u64 << length
+            }
+            continue
+        }
+        let slot = (r & 1023).to_u64()
+        let here = c.fast[slot]
+        if here == INVALID {
+            c.fast[slot] = free
+            here = free
+            free -= 2
+        }
+        r = r >> (FAST_BITS - 1)
+        for _ in FAST_BITS + 1..length {
+            r = r >> 1
+            here -= (r & 1).to_i32()
+            let at = (-here - 1).to_u64()
+            if at >= c.tree.len() { return false }
+            if c.tree[at] == 0 {
+                c.tree[at] = free
+                here = free
+                free -= 2
+            } else { here = c.tree[at] }
+        }
+        r = r >> 1
+        here -= (r & 1).to_i32()
+        let at = (-here - 1).to_u64()
+        if at >= c.tree.len() { return false }
+        c.tree[at] = s.to_i32()
+    }
+    true
+}
+
+/// The next symbol, or None when the input ends inside its code.
+@inline
+fn Codes.next(c: Codes, mut b: Bits) -> Option<u32> {
+    if b.held < 15 { b.fill() }
+    let entry = c.fast[b.bits & (FAST_SIZE - 1)]
+    let length = (entry >> 9).to_u32()
+    if entry < 0 {
+        length = FAST_BITS
+        while entry < 0 {
+            let at = (-entry - 1).to_u64() + ((b.bits >> length) & 1)
+            entry = if at < c.tree.len() { c.tree[at] } else { 32767 }
+            length += 1
+        }
+    }
+    if length > b.held { return .None }
+    b.bits = b.bits >> length
+    b.held -= length
+    .Some((entry & 511).to_u32())
+}
+
+fn stored(mut b: Bits, mut out: [u8], mut done: u64) -> Option<Inflate> {
+    b.align()
+    let sizes: [u32; 2] = [0, 0]
+    for i in 0..2u64 {
+        let .Some(v) = b.take(16) else { return .Some(.Truncated) }
+        sizes[i] = v
+    }
+    if sizes[0] != (sizes[1] ^ 0xFFFF) { return .Some(.Bad) }
+    // Give whole bytes back, then copy straight from the input.
+    let from = b.at - (b.held / 8).to_u64()
+    b.bits = 0
+    b.held = 0
+    let want = sizes[0].to_u64()
+    let n = std.num.min(std.num.min(want, out.len() - done), b.input.len() - from)
+    if n != 0 { let _ = std.slice.copy_from(mut out[done..done + n], b.input[from..from + n]) }
+    done += n
+    b.at = from + n
+    if n == want { .None } else if done == out.len() { .Some(.Full) } else { .Some(.Truncated) }
+}
+
+/// Reads both code tables of a block.
+fn tables(mut b: Bits, mut literals: Codes, mut distances: Codes) -> Option<Inflate> {
+    let sizes: [u64; 3] = [257, 1, 4]
+    for i in 0..3u64 {
+        let .Some(v) = b.take(if i == 2 { 4 } else { 5 }) else { return .Some(.Truncated) }
+        sizes[i] += v.to_u64()
+    }
+    if sizes[0] > 286 || sizes[1] > 30 { return .Some(.Bad) }
+    let short: [u8; 19] = [0; 19]
+    for i in 0..sizes[2] {
+        let .Some(v) = b.take(3) else { return .Some(.Truncated) }
+        short[LENGTH_ORDER[i]] = v.to_u8()
+    }
+    // The table for lengths is built where the literals go afterwards.
+    if !literals.build(short, true) { return .Some(.Bad) }
+    let lengths: [u8; 512] = [0; 512]
+    let total = sizes[0] + sizes[1]
+    let at: u64 = 0
+    while at < total {
+        let .Some(s) = literals.next(mut b) else { return .Some(.Truncated) }
+        if s < 16 {
+            lengths[at] = s.to_u8()
+            at += 1
+            continue
+        }
+        if s == 16 && at == 0 { return .Some(.Bad) }
+        let .Some(extra) = b.take(if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) else { return .Some(.Truncated) }
+        let value: u8 = if s == 16 { lengths[at - 1] } else { 0 }
+        for _ in 0..extra + (if s == 18 { 11 } else { 3 }) {
+            lengths[at] = value
+            at += 1
+        }
+    }
+    if at != total { return .Some(.Bad) }
+    if !distances.build(lengths[sizes[0]..total], false) || !literals.build(lengths[0..sizes[0]], false) { return .Some(.Bad) }
+    .None
+}
+
+/// Symbols of one block until its end.
+fn block(mut b: Bits, literals: Codes, distances: Codes, mut out: [u8], mut done: u64) -> Option<Inflate> {
+    while true {
+        let .Some(s) = literals.next(mut b) else { return .Some(.Truncated) }
+        if s < 256 {
+            if done == out.len() { return .Some(.Full) }
+            out[done] = s.to_u8()
+            done += 1
+            continue
+        }
+        if s == 256 { return .None }
+        if s > 285 { return .Some(.Bad) }
+        let k = (s - 257).to_u64()
+        let .Some(more) = b.take(LENGTH_EXTRA[k]) else { return .Some(.Truncated) }
+        let length = (LENGTH_BASE[k] + more).to_u64()
+        let .Some(d) = distances.next(mut b) else { return .Some(.Truncated) }
+        if d > 29 { return .Some(.Bad) }
+        let .Some(far) = b.take(if d < 4 { 0 } else { (d >> 1) - 1 }) else { return .Some(.Truncated) }
+        let distance = (DISTANCE_BASE[d.to_u64()] + far).to_u64()
+        if distance > done { return .Some(.Bad) }
+        if length > out.len() - done { return .Some(.Full) }
+        if distance >= length { let _ = std.slice.copy_within(mut out, done, done - distance, length) } else {
+            for i in 0..length { out[done + i] = out[done + i - distance] }
+        }
+        done += length
+    }
+    .None
+}
+
+fn inflate(input: [u8], mut out: [u8]) -> Inflate {
+    if input.len() < 2 { return .Truncated }
+    let cmf = input[0].to_u32()
+    let flg = input[1].to_u32()
+    if (cmf * 256 + flg) % 31 != 0 || flg & 0x20 != 0 || cmf & 15 != 8 || cmf >> 4 > 7 { return .Bad }
+    let b = Bits { input, at: 2, bits: 0, held: 0 }
+    let literals = Codes.new()
+    let distances = Codes.new()
+    let done: u64 = 0
+    while true {
+        let .Some(head) = b.take(3) else { return .Truncated }
+        let stop: Option<Inflate> = .None
+        match head >> 1 {
+            0 => { stop = stored(mut b, mut out, mut done) }
+            1 => {
+                let fixed: [u8; 288] = [8; 288]
+                for i in 144..256u64 { fixed[i] = 9 }
+                for i in 256..280u64 { fixed[i] = 7 }
+                let five: [u8; 32] = [5; 32]
+                if !literals.build(fixed, false) || !distances.build(five, false) { return .Bad }
+            }
+            2 => { stop = tables(mut b, mut literals, mut distances) }
+            _ => return .Bad
+        }
+        if stop is .Some(s) { return s }
+        if head >> 1 != 0 { if block(mut b, literals, distances, mut out, mut done) is .Some(s) { return s } }
+        if head & 1 != 0 { break }
+    }
+    b.align()
+    let sum: u32 = 0
+    for _ in 0..4 {
+        let .Some(v) = b.take(8) else { return .Truncated }
+        sum = (sum << 8) | v
+    }
+    if std.compress.deflate.adler32(out[0..done]) != sum { return .Checksum }
+    .Done { read: b.at - (b.held / 8).to_u64(), written: done }
+}

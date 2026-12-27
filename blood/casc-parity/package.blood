@@ -1,0 +1,8 @@
+/// Runs `forever-casc` over a case file, for a byte comparison with the Rust crate.
+Package {
+    name: "casc-parity"
+    src: "."
+    entry: "casc_parity.main"
+    caps: [.Fs, .Env]
+    deps: [Dep { name: "forever-casc", caps: [.Fs], allow_ffi: true }]
+}

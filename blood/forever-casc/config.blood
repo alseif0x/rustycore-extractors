@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (build_config).
+/// A build's configuration: `name = value` lines that name the tables of contents.
+namespace casc.config
+
+@derive(Copy)
+pub struct Limits { max_bytes: u64, max_lines: u64, max_keys: u64 }
+
+@derive(Copy, Eq)
+pub struct ContentReference { content_key: [u8; 16], encoded_key: Option<[u8; 16]>, content_size: Option<u32>, encoded_size: Option<u32> }
+
+@derive(Copy, Eq)
+pub enum AuxiliaryKind { Download, Install, Patch, Size, VfsRoot, Vfs(u32) }
+
+@derive(Copy)
+pub struct AuxiliaryReference { kind: AuxiliaryKind, content_key: Option<[u8; 16]>, encoded_key: Option<[u8; 16]>, content_size: Option<u32>, encoded_size: Option<u32>, seen: u8 }
+
+pub struct BuildConfig { root: ContentReference, encoding: ContentReference, build_uid: Option<[u8]>, build_name: Option<[u8]>, ignored_keys: u64, auxiliary: Vec<AuxiliaryReference> }
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Checksum, Text, Syntax, Duplicate, Hashes, Sizes, Missing }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "build_config_policy_limit"
+        .Checksum => "build_config_checksum_mismatch"
+        .Text => "build_config_invalid_text"
+        .Syntax => "build_config_invalid_assignment"
+        .Duplicate => "build_config_duplicate_field"
+        .Hashes => "build_config_invalid_hashes"
+        .Sizes => "build_config_invalid_sizes"
+        .Missing => "build_config_missing_field"
+    }
+}
+
+fn is_blank(b: u8) -> bool { b == 32 || b == 9 }
+
+fn trim(t: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end = t.len()
+    while start < end && is_blank(t[start]) { start += 1 }
+    while end > start && is_blank(t[end - 1]) { end -= 1 }
+    t[start..end]
+}
+
+/// The next word; `at` moves behind it.
+fn word(t: [u8], mut at: u64) -> Option<[u8]> {
+    while at < t.len() && is_blank(t[at]) { at += 1 }
+    if at == t.len() { return .None }
+    let start = at
+    while at < t.len() && !is_blank(t[at]) { at += 1 }
+    .Some(t[start..at])
+}
+
+@derive(Copy)
+struct Hashes { content: [u8; 16], encoded: Option<[u8; 16]> }
+
+fn hashes(t: [u8], both: bool) -> Hashes fails { Error } {
+    let at: u64 = 0
+    let .Some(a) = word(t, mut at) else { fail .Hashes }
+    let .Some(content) = casc.hash_text(a) else { fail .Hashes }
+    let encoded: Option<[u8; 16]> = .None
+    if word(t, mut at) is .Some(b) {
+        let .Some(k) = casc.hash_text(b) else { fail .Hashes }
+        encoded = .Some(k)
+    }
+    if word(t, mut at).is_some() || (both && encoded.is_none()) { fail .Hashes }
+    Hashes { content, encoded }
+}
+
+@derive(Copy)
+struct Sizes { content: Option<u32>, encoded: Option<u32> }
+
+/// The largest number stands for an unknown size.
+fn size(t: [u8]) -> Option<u32> fails { Error } {
+    let .Some(v) = casc.number(t) else { fail .Sizes }
+    if v == u32.MAX { .None } else { .Some(v) }
+}
+
+fn sizes(t: [u8]) -> Sizes fails { Error } {
+    let at: u64 = 0
+    let .Some(a) = word(t, mut at) else { fail .Sizes }
+    let content = size(a)?
+    let encoded: Option<u32> = .None
+    if word(t, mut at) is .Some(b) { encoded = size(b)? }
+    if word(t, mut at).is_some() { fail .Sizes }
+    Sizes { content, encoded }
+}
+
+fn auxiliary_kind(base: [u8]) -> Option<AuxiliaryKind> fails { Error } {
+    if casc.same_ignoring_case(base, b"download") { return .Some(.Download) }
+    if casc.same_ignoring_case(base, b"install") { return .Some(.Install) }
+    if casc.same_ignoring_case(base, b"patch") { return .Some(.Patch) }
+    if casc.same_ignoring_case(base, b"size") { return .Some(.Size) }
+    if casc.same_ignoring_case(base, b"vfs-root") { return .Some(.VfsRoot) }
+    if base.len() <= 4 || !casc.same_ignoring_case(base[0..4], b"vfs-") { return .None }
+    for b in base[4..] { if !casc.is_digit(b) { return .None } }
+    let .Some(id) = casc.number(base[4..]) else { fail .Syntax }
+    if id == 0 { fail .Syntax }
+    .Some(.Vfs(id))
+}
+
+/// False when the name is none of the known ones.
+fn auxiliary(name: [u8], value: [u8], mut list: Vec<AuxiliaryReference>) -> bool fails { Error } {
+    let is_size = name.len() >= 5 && casc.same_ignoring_case(name[name.len() - 5..], b"-size")
+    let base = if is_size { name[0..name.len() - 5] } else { name }
+    let .Some(kind) = auxiliary_kind(base)? else { return false }
+    let at: u64 = 0
+    while at < list.len() && list[at].kind != kind { at += 1 }
+    if at == list.len() { list.push(AuxiliaryReference { kind, content_key: .None, encoded_key: .None, content_size: .None, encoded_size: .None, seen: 0 }) }
+    let bit: u8 = if is_size { 2 } else { 1 }
+    if list[at].seen & bit != 0 { fail .Duplicate }
+    list[at].seen = list[at].seen | bit
+    if is_size {
+        let s = sizes(value)?
+        list[at].content_size = s.content
+        list[at].encoded_size = s.encoded
+        return true
+    }
+    let h = hashes(value, false)?
+    if kind == AuxiliaryKind.Patch && h.encoded.is_none() { list[at].encoded_key = .Some(h.content) } else {
+        list[at].content_key = .Some(h.content)
+        list[at].encoded_key = h.encoded
+    }
+    true
+}
+
+fn known_field(name: [u8]) -> u64 {
+    if casc.same_ignoring_case(name, b"root") { return 0 }
+    if casc.same_ignoring_case(name, b"encoding") { return 1 }
+    if casc.same_ignoring_case(name, b"root-size") { return 2 }
+    if casc.same_ignoring_case(name, b"encoding-size") { return 3 }
+    if casc.same_ignoring_case(name, b"build-uid") { return 4 }
+    if casc.same_ignoring_case(name, b"build-name") { return 5 }
+    6
+}
+
+fn valid_name(t: [u8]) -> bool {
+    if t.is_empty() || t.len() > 79 { return false }
+    for b in t { if !(casc.is_digit(b) || (casc.lower(b) >= 97 && casc.lower(b) <= 122) || b == 45 || b == 95) { return false } }
+    true
+}
+
+pub fn parse(d: [u8], build_key: [u8; 16], l: Limits) -> BuildConfig fails { Error } {
+    if d.len() > l.max_bytes { fail .Limit }
+    if casc.md5(d) != build_key { fail .Checksum }
+    if !casc.valid_text(d) { fail .Text }
+    let root: Option<Hashes> = .None
+    let encoding: Option<Hashes> = .None
+    let root_sizes = Sizes { content: .None, encoded: .None }
+    let encoding_sizes = root_sizes
+    let uid: Option<[u8]> = .None
+    let title: Option<[u8]> = .None
+    let ignored: u64 = 0
+    let keys: u64 = 0
+    let seen: u32 = 0
+    let extra: Vec<AuxiliaryReference> = []
+    let at: u64 = 0
+    let lines: u64 = 0
+    while casc.next_line(d, mut at) is .Some(raw) {
+        if lines >= l.max_lines { fail .Limit }
+        lines += 1
+        for b in raw { if (b < 32 && b != 9) || b == 127 { fail .Text } }
+        let line = trim(raw)
+        if line.is_empty() || line[0] == 35 { continue }
+        let split = std.bytes.find_byte(line, 0, line.len(), '=')
+        if split == line.len() { fail .Syntax }
+        let name = trim(line[0..split])
+        let value = trim(line[split + 1..])
+        if !valid_name(name) || value.is_empty() { fail .Syntax }
+        keys += 1
+        if keys > l.max_keys { fail .Limit }
+        let field = known_field(name)
+        if field == 6 {
+            if !auxiliary(name, value, mut extra)? { ignored += 1 }
+            continue
+        }
+        let bit = 1u32 << field.to_u32()
+        if seen & bit != 0 { fail .Duplicate }
+        seen = seen | bit
+        match field {
+            0 => { root = .Some(hashes(value, false)?) }
+            1 => { encoding = .Some(hashes(value, true)?) }
+            2 => { root_sizes = sizes(value)? }
+            3 => { encoding_sizes = sizes(value)? }
+            4 => { uid = .Some(value) }
+            _ => { title = .Some(value) }
+        }
+    }
+    let .Some(r) = root else { fail .Missing }
+    let .Some(e) = encoding else { fail .Missing }
+    BuildConfig {
+        root: ContentReference { content_key: r.content, encoded_key: r.encoded, content_size: root_sizes.content, encoded_size: root_sizes.encoded }
+        encoding: ContentReference { content_key: e.content, encoded_key: e.encoded, content_size: encoding_sizes.content, encoded_size: encoding_sizes.encoded }
+        build_uid: uid
+        build_name: title
+        ignored_keys: ignored
+        auxiliary: move extra
+    }
+}

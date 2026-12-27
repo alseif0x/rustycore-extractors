@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (keys, keys/salsa20).
+/// Keys that the user supplies in a file, and the cipher they are for.
+/// No message ever contains a key or its name.
+namespace casc.keys
+
+pub const MAX_BYTES: u64 = 262_144
+pub const MAX_ENTRIES: u64 = 4096
+const HEADER: str = "forever-tact-keys\t1\n"
+const RECORD: u64 = 50
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Format, Order, Allocation }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "tact_keys_limit"
+        .Format => "tact_keys_format"
+        .Order => "tact_keys_order"
+        .Allocation => "tact_keys_allocation"
+    }
+}
+
+@derive(Copy)
+struct Entry { name: u64, key: [u8; 16] }
+
+/// Sorted by name.
+pub struct Keyring { entries: Vec<Entry> }
+
+pub fn Keyring.len(k: Keyring) -> u64 { k.entries.len() }
+pub fn Keyring.resident_bytes(k: Keyring) -> u64 { k.entries.len() * 24 }
+
+/// The header line, then one `name TAB key` line per key: 16 and 32 lower-case
+/// hexadecimal digits, with rising names.
+pub fn Keyring.parse(d: [u8]) -> Keyring fails { Error } {
+    if d.len() > MAX_BYTES { fail .Limit }
+    let first = HEADER.len()
+    if d.len() <= first || d[0..first] != std.bytes.of_str(HEADER).view_of() || (d.len() - first) % RECORD != 0 { fail .Format }
+    let count = (d.len() - first) / RECORD
+    if count > MAX_ENTRIES { fail .Limit }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(count)
+    for i in 0..count {
+        let r = d[first + i * RECORD..first + (i + 1) * RECORD]
+        if r[16] != 9 || r[49] != 10 { fail .Format }
+        for k in 0..49u64 {
+            if k != 16 && !(casc.is_digit(r[k]) || (r[k] >= 97 && r[k] <= 102)) { fail .Format }
+        }
+        let name: u64 = 0
+        for k in 0..16u64 { name = (name << 4) | (casc.nibble(r[k]) ?? 0).to_u64() }
+        if i != 0 { if out[i - 1].name >= name { fail .Order } }
+        let .Some(key) = casc.hash_text(r[17..49]) else { fail .Format }
+        out.push(Entry { name, key })
+    }
+    Keyring { entries: move out }
+}
+
+pub fn Keyring.key(k: Keyring, name: u64) -> Option<[u8; 16]> {
+    let low: u64 = 0
+    let high = k.entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if k.entries[middle].name < name { low = middle + 1 } else { high = middle }
+    }
+    if low < k.entries.len() && k.entries[low].name == name { .Some(k.entries[low].key) } else { .None }
+}
+
+fn quarter(mut w: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    w[b] = w[b] ^ w[a].wrapping_add(w[d]).rotate_left(7)
+    w[c] = w[c] ^ w[b].wrapping_add(w[a]).rotate_left(9)
+    w[d] = w[d] ^ w[c].wrapping_add(w[b]).rotate_left(13)
+    w[a] = w[a] ^ w[d].wrapping_add(w[c]).rotate_left(18)
+}
+
+/// 64 bytes of the Salsa20/20 stream for a 16-byte key, as words.
+fn stream(key: [u8; 16], nonce: [u8; 8], counter: u64) -> [u32; 16] {
+    let text = b"expand 16-byte k"
+    let start: [u32; 16] = [0; 16]
+    for i in 0..4u64 {
+        start[i * 5] = casc.le32(text, i * 4)
+        start[i + 1] = casc.le32(key, i * 4)
+        start[i + 11] = casc.le32(key, i * 4)
+    }
+    start[6] = casc.le32(nonce, 0)
+    start[7] = casc.le32(nonce, 4)
+    start[8] = counter.to_u32()
+    start[9] = (counter >> 32).to_u32()
+    let w = start
+    for _ in 0..10 {
+        quarter(mut w, 0, 4, 8, 12)
+        quarter(mut w, 5, 9, 13, 1)
+        quarter(mut w, 10, 14, 2, 6)
+        quarter(mut w, 15, 3, 7, 11)
+        quarter(mut w, 0, 1, 2, 3)
+        quarter(mut w, 5, 6, 7, 4)
+        quarter(mut w, 10, 11, 8, 9)
+        quarter(mut w, 15, 12, 13, 14)
+    }
+    for i in 0..16u64 { w[i] = w[i].wrapping_add(start[i]) }
+    w
+}
+
+/// Encrypts or decrypts in place.
+pub fn xor(key: [u8; 16], nonce: [u8; 8], mut b: [u8]) {
+    let at: u64 = 0
+    while at < b.len() {
+        let w = stream(key, nonce, at / 64)
+        for i in 0..std.num.min(b.len() - at, 64) { b[at + i] = b[at + i] ^ (w[i / 4] >> (i % 4 * 8).to_u32()).to_u8() }
+        at += 64
+    }
+}

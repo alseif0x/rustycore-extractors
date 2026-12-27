@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (root/name).
+/// Files found by the hash of their name.
+namespace casc.names
+
+pub const MAX_NAME_BYTES: u64 = 1024
+const MAX_BLOCKS: u64 = 65_536
+const MAX_ENTRIES: u64 = 4_000_000
+const MAX_MEMORY_BYTES: u64 = 268_435_456
+/// What one named file costs in the Rust structure.
+const NAMED_BYTES: u64 = 40
+
+@derive(Copy)
+pub struct Limits { max_blocks: u64 = MAX_BLOCKS, max_entries: u64 = MAX_ENTRIES, max_nodes: u64 = MAX_ENTRIES, max_names: u64 = MAX_ENTRIES, max_memory_bytes: u64 = MAX_MEMORY_BYTES, max_name_bytes: u64 = MAX_NAME_BYTES }
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_blocks > MAX_BLOCKS || l.max_entries > MAX_ENTRIES || l.max_nodes > MAX_ENTRIES || l.max_names > MAX_ENTRIES || l.max_memory_bytes > MAX_MEMORY_BYTES || l.max_name_bytes > MAX_NAME_BYTES { fail .InvalidLimits }
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, Structure, FileDataId, InvalidName, ReservedName, NameConflict, Allocation }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "root_name_invalid_limits"
+        .Limit => "root_name_policy_limit"
+        .Structure => "root_name_invalid_structure"
+        .FileDataId => "root_name_invalid_file_data_id"
+        .InvalidName => "root_name_invalid_name"
+        .ReservedName => "root_name_reserved_hash"
+        .NameConflict => "root_name_conflict"
+        .Allocation => "root_name_allocation"
+    }
+}
+
+@derive(Copy)
+pub struct Route { first_entry_ordinal: u64, file_data_id: u32, content_key: [u8; 16] }
+
+@derive(Copy)
+pub struct Stats { observed_entries: u64, eligible_entries: u64, central_entries: u64, nodes: u64, names: u64, resident_bytes: u64, peak_bytes: u64 }
+
+@derive(Copy)
+struct Named { hash: u64, route: Route }
+
+/// Sorted by hash.
+pub struct NameIndex { names: Vec<Named>, max_name_bytes: u64, stats: Stats }
+
+/// An entry that takes part, with what decides its place.
+@derive(Copy)
+struct Order { file: u32, sound: u32, ordinal: u64 }
+
+/// Takes the entries whose content `present` knows. All entries of one file
+/// must agree on its name.
+pub fn NameIndex.build(blocks: [casc.root.Block], entries: [casc.root.Entry], locale: casc.Locale, present: |[u8; 16]| -> bool, l: Limits) -> NameIndex fails { Error } {
+    l.validate()?
+    check(blocks, entries, l)?
+    let eligible: u64 = 0
+    for b in blocks { if b.eligible(locale) { eligible += b.end - b.start } }
+    let ordinals = eligible * 4
+    if ordinals > l.max_memory_bytes { fail .Limit }
+    let order: Vec<Order> = Vec.with_capacity<Order>(eligible)
+    for sound in [0u32, 1] {
+        for b in blocks {
+            if !b.eligible(locale) || b.content_flags.effective() >> 31 != sound { continue }
+            for i in b.start..b.end { if present(entries[i].content_key) { order.push(Order { file: entries[i].file_data_id, sound, ordinal: i }) } }
+        }
+    }
+    order.sort_unstable_by(|a, b| {
+        if a.file != b.file { a.file.cmp(b.file) } else if a.sound != b.sound { a.sound.cmp(b.sound) } else { a.ordinal.cmp(b.ordinal) }
+    })
+    let nodes: u64 = 0
+    let named: Vec<Named> = []
+    let at: u64 = 0
+    while at < order.len() {
+        let first = order[at]
+        let hash: u64 = 0
+        while at < order.len() && order[at].file == first.file {
+            let h = entries[order[at].ordinal].file_name_hash ?? 0
+            if h != 0 {
+                if hash != 0 && hash != h { fail .NameConflict }
+                hash = h
+            }
+            at += 1
+        }
+        nodes += 1
+        if hash != 0 { named.push(Named { hash, route: Route { first_entry_ordinal: first.ordinal, file_data_id: first.file, content_key: entries[first.ordinal].content_key } }) }
+        if nodes > l.max_nodes || named.len() > l.max_names { fail .Limit }
+    }
+    let resident = named.len() * NAMED_BYTES
+    if ordinals + resident > l.max_memory_bytes { fail .Limit }
+    named.sort_unstable_by(|a, b| a.hash.cmp(b.hash))
+    for i in 1..named.len() { if named[i - 1].hash == named[i].hash { fail .NameConflict } }
+    let stats = Stats { observed_entries: entries.len(), eligible_entries: eligible, central_entries: order.len(), nodes, names: named.len(), resident_bytes: resident, peak_bytes: ordinals + resident }
+    NameIndex { names: move named, max_name_bytes: l.max_name_bytes, stats }
+}
+
+fn check(blocks: [casc.root.Block], entries: [casc.root.Entry], l: Limits) fails { Error } {
+    if blocks.len() > l.max_blocks || entries.len() > l.max_entries { fail .Limit }
+    let next: u64 = 0
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.start != next || b.end < next || b.end > entries.len() { fail .Structure }
+        for k in b.start..b.end {
+            let e = entries[k]
+            if e.block_index != i { fail .Structure }
+            if e.file_data_id == u32.MAX { fail .FileDataId }
+            if k != b.start { if entries[k - 1].file_data_id >= e.file_data_id || entries[k - 1].file_name_hash.is_some() != e.file_name_hash.is_some() { fail .Structure } }
+        }
+        next = b.end
+    }
+    if next != entries.len() { fail .Structure }
+}
+
+pub fn NameIndex.resolve(n: NameIndex, name: [u8]) -> Option<Route> fails { Error } {
+    let hash = hash_name(name, n.max_name_bytes)?
+    let low: u64 = 0
+    let high = n.names.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if n.names[middle].hash < hash { low = middle + 1 } else { high = middle }
+    }
+    if low < n.names.len() && n.names[low].hash == hash { .Some(n.names[low].route) } else { .None }
+}
+
+/// Upper case, with backslashes. The names of the storage's own tables are reserved.
+pub fn hash_name(name: [u8], max_bytes: u64) -> u64 fails { Error } {
+    if max_bytes > MAX_NAME_BYTES { fail .InvalidLimits }
+    if name.is_empty() { fail .InvalidName }
+    if name.len() > max_bytes { fail .Limit }
+    let text: Vec<u8> = Vec.with_capacity<u8>(name.len())
+    for b in name {
+        if b == 0 || b > 127 { fail .InvalidName }
+        text.push(if b == 47 { 92 } else if b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    let hash = hash_of(text)
+    if hash == hash_of(b"ENCODING") || hash == hash_of(b"DOWNLOAD") || hash == hash_of(b"INSTALL") || hash == hash_of(b"PATCH") || hash == hash_of(b"ROOT") || hash == hash_of(b"SIZE") { fail .ReservedName }
+    hash
+}
+
+fn hash_of(t: [u8]) -> u64 {
+    let (a, b): (u32, u32) = casc.index.hash2(t, 0, 0)
+    (a.to_u64() << 32) | b.to_u64()
+}

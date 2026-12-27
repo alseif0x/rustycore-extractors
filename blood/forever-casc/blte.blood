@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (blte, blte/framing, blte/available).
+/// BLTE containers: a list of frames, each stored, compressed or encrypted.
+/// Every size and every frame checksum is checked before the output exists.
+/// Without a content key and a whole container, encrypted frames stay closed.
+namespace casc.blte
+
+@derive(Copy)
+pub struct Limits { max_encoded_bytes: u64, max_decoded_bytes: u64, max_frames: u32 }
+
+@derive(Copy, Eq)
+pub enum Error {
+    Header
+    Truncated
+    Size
+    Checksum
+    Limit
+    Compression
+    EncryptedUnsupported
+    EncryptionHeader
+    EncryptionUnsupported
+    MissingKey
+    UnverifiedEncryption
+    RecursiveUnsupported
+    UnknownMode
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Header => "blte_invalid_header"
+        .Truncated => "blte_truncated"
+        .Size => "blte_size_mismatch"
+        .Checksum => "blte_checksum_mismatch"
+        .Limit => "blte_policy_limit"
+        .Compression => "blte_invalid_zlib"
+        .EncryptedUnsupported => "blte_encrypted_unsupported"
+        .EncryptionHeader => "blte_invalid_encryption_header"
+        .EncryptionUnsupported => "blte_cipher_unsupported"
+        .MissingKey => "blte_encryption_key_unavailable"
+        .UnverifiedEncryption => "blte_encryption_requires_content_key"
+        .RecursiveUnsupported => "blte_recursive_unsupported"
+        .UnknownMode => "blte_unknown_mode"
+    }
+}
+
+const MODE_E: u8 = 69
+const MODE_F: u8 = 70
+const MODE_N: u8 = 78
+const MODE_S: u8 = 83
+const MODE_Z: u8 = 90
+
+/// The container's own size, or 0 when it has no frame table.
+fn header_size(d: [u8], content: u64, l: Limits) -> u64 fails { Error } {
+    if d.len() > l.max_encoded_bytes || content > l.max_decoded_bytes { fail .Limit }
+    if d.len() < 8 { fail .Truncated }
+    if d[0..4] != b"BLTE" { fail .Header }
+    casc.be32(d, 4).to_u64()
+}
+
+/// How many frames the table of `size` bytes has.
+fn frame_count(d: [u8], size: u64, l: Limits) -> u64 fails { Error } {
+    if size == 0 {
+        if l.max_frames == 0 { fail .Limit }
+        return 1
+    }
+    if size < 12 { fail .Header }
+    if d.len() < 12 { fail .Truncated }
+    if d[8] != 15 { fail .Header }
+    let n = casc.be32(d, 8) & 0xFF_FFFF
+    if n == 0 { fail .Header }
+    if n > l.max_frames { fail .Limit }
+    if size != 12 + n.to_u64() * 24 { fail .Header }
+    if d.len() < size { fail .Truncated }
+    n.to_u64()
+}
+
+/// One frame of the container and the size its content must have.
+@derive(Copy)
+struct Frame { start: u64, end: u64, size: u64 }
+
+/// Frame `i`. `at` is where it starts and moves to its end.
+fn frame(d: [u8], header: u64, i: u64, content: u64, mut at: u64) -> Frame fails { Error } {
+    let start = at
+    if header == 0 {
+        at = d.len()
+        return Frame { start, end: at, size: content }
+    }
+    let end = at + casc.be32(d, 12 + i * 24).to_u64()
+    if end > d.len() { fail .Truncated }
+    at = end
+    Frame { start, end, size: casc.be32(d, 16 + i * 24).to_u64() }
+}
+
+fn first_byte(d: [u8], header: u64) -> u64 { if header == 0 { 8 } else { header } }
+
+/// The parts of an encrypted frame after its mode byte.
+@derive(Copy)
+struct Sealed { name: u64, nonce: [u8; 8], text: u64 }
+
+fn sealed(f: [u8]) -> Sealed fails { Error } {
+    let at: u64 = 1
+    if at >= f.len() || (f[at] != 0 && f[at] != 8) { fail .EncryptionHeader }
+    let size = f[at].to_u64()
+    at += 1
+    if f.len() - at < size { fail .EncryptionHeader }
+    let name = if size == 0 { 0 } else { casc.le64(f, at) }
+    at += size
+    if at >= f.len() || (f[at] != 4 && f[at] != 8) { fail .EncryptionHeader }
+    let n = f[at].to_u64()
+    at += 1
+    if f.len() - at < n { fail .EncryptionHeader }
+    let nonce: [u8; 8] = [0; 8]
+    for i in 0..n { nonce[i] = f[at + i] }
+    at += n
+    if at >= f.len() { fail .EncryptionHeader }
+    if f[at] != MODE_S { fail .EncryptionUnsupported }
+    if at + 1 == f.len() { fail .EncryptionHeader }
+    Sealed { name, nonce, text: at + 1 }
+}
+
+fn opened(f: [u8], index: u64, keys: casc.keys.Keyring) -> Vec<u8> fails { Error } {
+    let s = sealed(f)?
+    let .Some(key) = keys.key(s.name) else { fail .MissingKey }
+    let nonce = s.nonce
+    for i in 0..4u64 { nonce[i] = nonce[i] ^ (index >> (i * 8)).to_u8() }
+    let out: Vec<u8> = f[s.text..].to_vec()
+    casc.keys.xor(key, nonce, mut out)
+    out
+}
+
+fn validate(f: [u8], size: u64, digest: Option<[u8; 16]>) fails { Error } {
+    if f.is_empty() { fail .Truncated }
+    if digest is .Some(want) { if casc.md5(f) != want { fail .Checksum } }
+    match f[0] {
+        MODE_N => { if f.len() - 1 != size { fail .Size } }
+        MODE_Z => {}
+        MODE_E => fail .EncryptedUnsupported
+        MODE_F => fail .RecursiveUnsupported
+        _ => fail .UnknownMode
+    }
+}
+
+/// The content of a stored or compressed frame, filling `out` exactly.
+fn unpack(f: [u8], mut out: [u8]) fails { Error } {
+    if f[0] == MODE_N {
+        if out.len() != 0 { let _ = std.slice.copy_from(mut out, f[1..]) }
+        return
+    }
+    match inflate(f[1..], mut out) {
+        .Done { read, written } => { if read != f.len() - 1 || written != out.len() { fail .Size } }
+        .Full => fail .Size
+        .Checksum => fail .Checksum
+        .Truncated => fail .Truncated
+        .Bad => fail .Compression
+    }
+}
+
+/// The whole content. Encrypted frames are only opened with `keys` and a content
+/// key, because nothing else would show that the result is right.
+pub fn decode(d: [u8], content: u64, content_key: Option<[u8; 16]>, l: Limits, keys: Option<view casc.keys.Keyring>) -> Vec<u8> fails { Error } {
+    let header = header_size(d, content, l)?
+    let count = frame_count(d, header, l)?
+    let at = first_byte(d, header)
+    let sum: u64 = 0
+    for i in 0..count {
+        let size = if header == 0 { content } else { casc.be32(d, 16 + i * 24).to_u64() }
+        sum += size
+        if sum > l.max_decoded_bytes { fail .Limit }
+        let f = frame(d, header, i, content, mut at)?
+        let digest: Option<[u8; 16]> = if header == 0 { .None } else { .Some(casc.key16(d, 20 + i * 24)) }
+        match try validate(d[f.start..f.end], f.size, digest) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let .Some(ring) = keys else { fail e }
+                if e != Error.EncryptedUnsupported { fail e }
+                if content_key.is_none() { fail .UnverifiedEncryption }
+                let inner = opened(d[f.start..f.end], i, ring)?
+                validate(inner, f.size, .None)?
+            }
+        }
+    }
+    if at != d.len() || sum != content { fail .Size }
+    let out = Vec.filled<u8>(content, 0)
+    at = first_byte(d, header)
+    let to: u64 = 0
+    for i in 0..count {
+        let f = frame(d, header, i, content, mut at)?
+        let part = d[f.start..f.end]
+        if part[0] == MODE_E {
+            let .Some(ring) = keys else { fail .MissingKey }
+            let inner = opened(part, i, ring)?
+            unpack(inner, mut out[to..to + f.size])?
+        } else { unpack(part, mut out[to..to + f.size])? }
+        to += f.size
+    }
+    if content_key is .Some(want) { if casc.md5(out) != want { fail .Checksum } }
+    out
+}
+
+// ---------------------------------------------------------------- framing
+
+@derive(Copy, Eq)
+pub enum Form { FramedMd5, HeaderlessUnhashed }
+
+/// What the frames of a container are, without opening them.
+@derive(Copy)
+pub struct Evidence {
+    form: Form
+    encoded_bytes: u64
+    expected_content_size: u64
+    declared_content_size: Option<u64>
+    frames: u32
+    uncompressed_frames: u32
+    zlib_frames: u32
+    encrypted_frames: u32
+    verified_frame_md5_count: u32
+}
+
+pub fn inspect(d: [u8], content: u64, l: Limits) -> Evidence fails { Error } {
+    let header = header_size(d, content, l)?
+    let count = frame_count(d, header, l)?
+    let framed = header != 0
+    let e = Evidence { form: if framed { .FramedMd5 } else { .HeaderlessUnhashed }, encoded_bytes: d.len(), expected_content_size: content, declared_content_size: .None, frames: 0, uncompressed_frames: 0, zlib_frames: 0, encrypted_frames: 0, verified_frame_md5_count: 0 }
+    let at = first_byte(d, header)
+    let sum: u64 = 0
+    for i in 0..count {
+        if framed {
+            sum += casc.be32(d, 16 + i * 24).to_u64()
+            if sum > l.max_decoded_bytes { fail .Limit }
+        }
+        let place = frame(d, header, i, content, mut at)?
+        let f = d[place.start..place.end]
+        if framed { if casc.md5(f) != casc.key16(d, 20 + i * 24) { fail .Checksum } }
+        if f.is_empty() { fail .Truncated }
+        match f[0] {
+            MODE_N => {
+                if f.len() - 1 != place.size { fail .Size }
+                e.uncompressed_frames += 1
+            }
+            MODE_Z => { e.zlib_frames += 1 }
+            MODE_E => {
+                let _ = sealed(f)?
+                e.encrypted_frames += 1
+            }
+            MODE_F => fail .RecursiveUnsupported
+            _ => fail .UnknownMode
+        }
+        e.frames += 1
+        if framed { e.verified_frame_md5_count += 1 }
+    }
+    if framed {
+        if at != d.len() || sum != content { fail .Size }
+        e.declared_content_size = .Some(sum)
+    }
+    e
+}
+
+/// The encoded key covers the frame table, or everything when there is none.
+fn check_encoded_key(d: [u8], header: u64, key: [u8; 16]) fails { Error } {
+    let end = if header == 0 { d.len() } else { header }
+    if end > d.len() { fail .Truncated }
+    if casc.md5(d[0..end]) != key { fail .Checksum }
+}
+
+/// Like `inspect`, and also opens every frame that is not encrypted, in `scratch`.
+/// With `fixed`, the scratch space may not grow.
+pub fn inspect_encrypted_unavailable(d: [u8], content: u64, encoded_key: [u8; 16], l: Limits, mut scratch: Vec<u8>, fixed: bool) -> Evidence fails { Error } {
+    let header = header_size(d, content, l)?
+    check_encoded_key(d, header, encoded_key)?
+    let e = inspect(d, content, l)?
+    let at = first_byte(d, header)
+    for i in 0..e.frames.to_u64() {
+        let place = frame(d, header, i, content, mut at)?
+        let f = d[place.start..place.end]
+        if f[0] != MODE_Z { continue }
+        if place.size > scratch.len() {
+            if fixed { fail .Limit }
+            scratch = Vec.filled<u8>(place.size, 0)
+        }
+        unpack(f, mut scratch[0..place.size])?
+    }
+    e
+}
+
+// ---------------------------------------------------------------- partial content
+
+/// A stretch of the content. An unavailable one is encrypted; its bytes read as zero.
+@derive(Copy, Eq)
+pub struct CoverageRange { offset: u64, bytes: u64, available: bool }
+
+/// An encrypted frame: which key it asks for, and how much it hides.
+@derive(Eq)
+pub struct PartialSection { lookup_hex: str, frame_ordinal: u32, decoded_size: u64 }
+
+@derive(Copy, Eq)
+pub enum RangeError { Empty, Bounds, Unavailable }
+
+/// Content in which some frames may be missing for lack of a key.
+pub struct AvailableBytes { backing: Vec<u8>, coverage: Vec<CoverageRange>, partial_sections: Vec<PartialSection>, available: u64, full_ckey_verified: bool }
+
+/// Bytes from `offset`; never a single one that is unavailable.
+pub fn AvailableBytes.range(a: AvailableBytes, offset: u64, bytes: u64) -> [u8] fails { RangeError } {
+    if bytes == 0 { fail .Empty }
+    if offset > a.backing.len() || bytes > a.backing.len() - offset { fail .Bounds }
+    let end = offset + bytes
+    for r in a.coverage { if !r.available && r.offset < end && offset < r.offset + r.bytes { fail .Unavailable } }
+    a.backing.view_of()[offset..end]
+}
+
+/// What the Rust structure would keep in memory.
+pub fn AvailableBytes.resident_bytes(a: AvailableBytes) -> u64 { a.coverage.len() * 24 + a.partial_sections.len() * 56 + a.backing.len() }
+
+pub fn AvailableBytes.from_verified(move backing: Vec<u8>) -> AvailableBytes {
+    let n = backing.len()
+    AvailableBytes { backing: move backing, coverage: [CoverageRange { offset: 0, bytes: n, available: true }], partial_sections: [], available: n, full_ckey_verified: true }
+}
+
+pub fn decode_available(d: [u8], content: u64, encoded_key: [u8; 16], content_key: [u8; 16], l: Limits) -> AvailableBytes fails { Error } {
+    let header = header_size(d, content, l)?
+    check_encoded_key(d, header, encoded_key)?
+    let e = inspect(d, content, l)?
+    let out = AvailableBytes { backing: Vec.filled<u8>(content, 0), coverage: Vec.with_capacity<CoverageRange>(e.frames.to_u64()), partial_sections: [], available: 0, full_ckey_verified: false }
+    let at = first_byte(d, header)
+    let to: u64 = 0
+    for i in 0..e.frames.to_u64() {
+        let place = frame(d, header, i, content, mut at)?
+        let f = d[place.start..place.end]
+        let open = f[0] != MODE_E
+        if open {
+            unpack(f, mut out.backing[to..to + place.size])?
+            out.available += place.size
+        } else {
+            let s = sealed(f)?
+            let name: [u8; 8] = [0; 8]
+            for k in 0..8u64 { name[k] = (s.name >> (56 - k * 8)).to_u8() }
+            out.partial_sections.push(PartialSection { lookup_hex: casc.hex(name), frame_ordinal: i.to_u32(), decoded_size: place.size })
+        }
+        out.coverage.push(CoverageRange { offset: to, bytes: place.size, available: open })
+        to += place.size
+    }
+    if e.encrypted_frames == 0 {
+        if casc.md5(out.backing) != content_key { fail .Checksum }
+        out.full_ckey_verified = true
+    }
+    out
+}

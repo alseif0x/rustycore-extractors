@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (encoding).
+/// The table that leads from a content key to the encoded files that hold it.
+namespace casc.encoding
+
+const HEADER: u64 = 22
+const DESCRIPTOR: u64 = 32
+
+@derive(Copy)
+pub struct Limits { max_bytes: u64, max_pages: u64, max_page_bytes: u64, max_espec_bytes: u64, max_tail_bytes: u64, max_entries: u64, max_encoded_keys: u64 }
+
+@derive(Copy)
+pub struct Header { ckey_page_bytes: u64, ekey_page_bytes: u64, ckey_page_count: u32, ekey_page_count: u32, espec_bytes: u32 }
+
+/// `encoded_keys` holds 16 bytes per key.
+@derive(Copy)
+pub struct Entry { content_key: [u8; 16], content_size: Option<u32>, encoded_keys: [u8] }
+
+pub struct Routes { header: Header, entries: Vec<Entry>, espec: [u8], tail: [u8] }
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Checksum, Truncated, Header, Unsupported, PageChecksum, FirstKey, Padding }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "encoding_policy_limit"
+        .Checksum => "encoding_content_checksum_mismatch"
+        .Truncated => "encoding_truncated"
+        .Header => "encoding_invalid_header"
+        .Unsupported => "encoding_unsupported_profile"
+        .PageChecksum => "encoding_page_checksum_mismatch"
+        .FirstKey => "encoding_first_key_mismatch"
+        .Padding => "encoding_nonzero_page_padding"
+    }
+}
+
+fn header(d: [u8], l: Limits) -> Header fails { Error } {
+    if d.len() < HEADER { fail .Truncated }
+    if d[0] != 69 || d[1] != 78 { fail .Header }
+    if d[2] != 1 || d[3] != 16 || d[4] != 16 || d[17] != 0 { fail .Unsupported }
+    let h = Header {
+        ckey_page_bytes: ((d[5].to_u64() << 8) | d[6].to_u64()) * 1024
+        ekey_page_bytes: ((d[7].to_u64() << 8) | d[8].to_u64()) * 1024
+        ckey_page_count: casc.be32(d, 9)
+        ekey_page_count: casc.be32(d, 13)
+        espec_bytes: casc.be32(d, 18)
+    }
+    if h.ckey_page_count.to_u64() + h.ekey_page_count.to_u64() > l.max_pages || h.ckey_page_bytes > l.max_page_bytes || h.ekey_page_bytes > l.max_page_bytes || h.espec_bytes.to_u64() > l.max_espec_bytes { fail .Limit }
+    if (h.ckey_page_count != 0 && h.ckey_page_bytes == 0) || (h.ekey_page_count != 0 && h.ekey_page_bytes == 0) { fail .Header }
+    h
+}
+
+/// The next entry of a page, or None where only zeros follow.
+pub fn next_entry(page: [u8], mut at: u64) -> Option<Entry> fails { Error } {
+    if at == page.len() { return .None }
+    let left = page.len() - at
+    if left < 2 { fail .Truncated }
+    let keys = page[at].to_u64() | (page[at + 1].to_u64() << 8)
+    if keys == 0 {
+        for b in page[at..] { if b != 0 { fail .Padding } }
+        at = page.len()
+        return .None
+    }
+    let size = HEADER + keys * 16
+    if left < size { fail .Truncated }
+    let start = at
+    at += size
+    let n = casc.be32(page, start + 2)
+    .Some(Entry { content_key: casc.key16(page, start + 6), content_size: if n == u32.MAX { .None } else { .Some(n) }, encoded_keys: page[start + HEADER..start + size] })
+}
+
+pub fn parse(d: [u8], content_key: [u8; 16], l: Limits) -> Routes fails { Error } {
+    if d.len() > l.max_bytes { fail .Limit }
+    if casc.md5(d) != content_key { fail .Checksum }
+    let h = header(d, l)?
+    let count = h.ckey_page_count.to_u64()
+    let table = HEADER + h.espec_bytes.to_u64()
+    let pages = table + count * DESCRIPTOR
+    let end = pages + count * h.ckey_page_bytes
+    if end > d.len() { fail .Truncated }
+    if d.len() - end > l.max_tail_bytes { fail .Limit }
+    let entries: Vec<Entry> = []
+    let keys: u64 = 0
+    for i in 0..count {
+        let page = d[pages + i * h.ckey_page_bytes..pages + (i + 1) * h.ckey_page_bytes]
+        let about = table + i * DESCRIPTOR
+        if casc.md5(page) != casc.key16(d, about + 16) { fail .PageChecksum }
+        if page[6..22] != d[about..about + 16] { fail .FirstKey }
+        let at: u64 = 0
+        while next_entry(page, mut at)? is .Some(e) {
+            keys += e.encoded_keys.len() / 16
+            if entries.len() + 1 > l.max_entries || keys > l.max_encoded_keys { fail .Limit }
+            entries.push(e)
+        }
+    }
+    Routes { header: h, entries: move entries, espec: d[HEADER..table], tail: d[end..] }
+}
