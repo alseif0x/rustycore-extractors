@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/collision_geometry_v22.rs).
+/// The record of a geometry package: which tables it was made from, every map
+/// and what was left out, every game object model, and all the files.
+namespace extractor.geometry
+
+pub const MAX_BYTES: u64 = 134_217_728
+pub const MAX_MAPS: u64 = 4096
+pub const MAX_FILES: u64 = 65_535
+/// The files and their record.
+pub const PACKAGE_FILES: u64 = MAX_FILES + 1
+pub const OBJECTS_PATH: str = "vmaps/GameObjectModels.dtree"
+/// How many game object models one run may ask for.
+pub const MAX_REQUESTS: u64 = 4096
+const MAX_OBJECT_ROWS: u64 = 71_428
+const MAX_OMITTED: u64 = 4096
+const LIMIT: str = "product_selected_geometry_limit"
+const SCHEMA: str = "product_selected_geometry_coverage_schema"
+const PLACED_ONLY: str = "placement-only-v1"
+const FACTS: u32 = 0x3FF
+const MAGIC: [u8] = b"RCVGEO1\0"
+
+fn wrong() -> extractor.Error { extractor.failure(SCHEMA) }
+
+// ---------------------------------------------------------------- names
+
+/// How much a plan version may leave out. Each level adds one thing to the
+/// record: 3 maps without WDT, 4 models of WMO doodads, 5 the resources, 6 to
+/// 9 four kinds of WMO without output, 20 the game objects, 21 those without
+/// a file, and 22 those that are encrypted.
+pub fn level(version: u8) -> u8 { if version == 22 || version == 28 { 1 } else if version <= 49 { version - 27 } else { 22 } }
+
+/// The parts of a package of this version, as bits.
+pub fn components(version: u8) -> u8 { match version { 22 => 16, 51 => 25, 62 => 31, _ => 17 } }
+
+pub fn coverage_path(version: u8) -> str {
+    let n = level(version)
+    let middle = match version {
+        62 => return "vmaps/available-schema-bound-geometry-coverage-v1.bin"
+        51 => return "vmaps/available-db2-terrain-liquid-gameobject-root-encrypted-unavailable-geometry-coverage-v1.bin"
+        22 | 28 => return "vmaps/selected-geometry-coverage-v1.bin"
+        29 => return "vmaps/available-geometry-coverage-v2.bin"
+        30 => "root-absent"
+        31 => "model-root-omissions"
+        32 => "request-capacity"
+        _ => ""
+    }
+    if middle.is_empty() {
+        // Some of the names in the series already say `available`.
+        let name = extractor.plan.series(n + 27) ?? ""
+        middle = extractor.terrain.middle(name, "available-", "") ?? name
+    }
+    "vmaps/available-$middle-geometry-coverage-v$n.bin"
+}
+
+struct Names { coverage: str, codec: str, domain: str }
+
+fn names(version: u8) -> Names {
+    let shown = extractor.plan.geometry(if version == 50 { 49 } else { version })
+    let coverage = if shown is .Some(g) { g.coverage.clone() } else { "" }
+    let codec = ""
+    let domain = ""
+    match version {
+        22 | 28 => {
+            codec = "linux70450-selected-map-geometry-v1"
+            domain = "available-map-active-ancestors-v1"
+        }
+        29 => {
+            codec = "linux70450-available-map-geometry-v1"
+            domain = "available-map-all-active-v1"
+        }
+        51 => {
+            codec = "linux70450-db2-terrain-liquid-vmap-geometry-v1"
+            domain = "db2-terrain-liquid-vmap-available-map-domain-v1"
+        }
+        62 => {
+            codec = "linux-schema70862-available-map-geometry-v1"
+            domain = "available-map-root-or-encrypted-wdt-omissions-v1"
+        }
+        _ => {
+            let name = extractor.plan.series(level(version) + 27) ?? ""
+            codec = "linux70450-$name-v1"
+            domain = "$name-v1"
+        }
+    }
+    Names { coverage: move coverage, codec: move codec, domain: move domain }
+}
+
+fn resources(n: u8) -> str {
+    let name = match n {
+        10 => "dependency-heavy"
+        11 => "source-heavy"
+        12 => "read-heavy"
+        13 => "model-heavy"
+        14 => "source-expanded"
+        15 => "model-output-expanded"
+        16 => "model-bytes-expanded"
+        17 => return "linux-collision-source-expanded-resources-v2"
+        18 => "placement-expanded"
+        19 => "assembly-expanded"
+        20 => "gameobject-expanded"
+        21 => "gameobject-missing-root-expanded"
+        22 => "gameobject-root-encrypted-unavailable-expanded"
+        _ => "request-heavy"
+    }
+    "linux-collision-$name-resources-v1"
+}
+
+/// The fixed texts about game objects and models that follow the names.
+fn scopes(n: u8) -> (str, str) {
+    match n {
+        20 => ("available-fdid-direct-v1", "placement-and-gameobject-v1")
+        21 => ("available-fdid-direct-missing-root-v1", "placement-and-gameobject-with-missing-root-v1")
+        22 => ("available-fdid-direct-root-absent-or-encrypted-unavailable-v1", "placement-and-gameobject-with-root-absent-or-encrypted-unavailable-v1")
+        _ => ("excluded-by-profile-v1", PLACED_ONLY)
+    }
+}
+
+/// The name of a model file that is known by its number.
+pub fn model_name(id: u32) -> str { casc.cameras.file_name(id) }
+
+// ---------------------------------------------------------------- the record
+
+@derive(Copy, Eq)
+pub struct Section { pub ordinal: u32, pub records: u32, pub copies: u32, pub admitted: bool }
+
+/// What was read of a table that may have encrypted parts.
+pub struct Table {
+    pub declared_bytes: u64
+    pub available_bytes: u64
+    /// The whole contents were compared with their key.
+    pub full: bool
+    /// The encoded bytes were compared with theirs.
+    pub encoded: bool
+    pub declared_rows: u64
+    pub declared_copies: u64
+    pub rows: u64
+    pub copies: u64
+    pub materialized: u64
+    pub sections: Vec<Section>
+}
+
+@derive(Copy, Eq)
+pub struct Liquid { pub file: u32, pub bytes: u64, pub magic: u32, pub rows: u64, pub copies: u64, pub materialized: u64 }
+
+@derive(Copy, Eq)
+pub struct MapFact { pub id: u32, pub parent: Option<u32>, pub file: u32, pub depth: u32, pub is_parent: bool, pub absent: bool, pub encrypted: bool }
+
+pub const NO_FILE: u8 = 0
+pub const COLLISION: u8 = 2
+const MISSING: u8 = 5
+const ENCRYPTED: u8 = 6
+
+/// A row of the game object table. `outcome` is 0 no file, 1 texture, 2 has
+/// collision, 3 M2 without, 4 only doodads, 5 missing, 6 encrypted.
+@derive(Copy, Eq)
+pub struct Row { pub display_id: u32, pub file: u32, pub outcome: u8 }
+
+pub struct Objects {
+    pub table: Table
+    /// Files asked for, rows, and then rows by outcome from 0 to 4.
+    pub requests: u64
+    pub listed: u64
+    pub by_outcome: [u64; 5]
+    /// Rows of the list: all, M2 and WMO.
+    pub list: [u64; 3]
+    pub vertices: u64
+    pub raw_bytes: u64
+    pub temp_bytes: u64
+    pub dtree_bytes: u64
+    pub missing_rows: u64
+    pub missing: Vec<u32>
+    pub encrypted_rows: u64
+    pub encrypted: Vec<u32>
+    pub temp_sha256: [u8; 32]
+    pub dtree_sha256: [u8; 32]
+    /// Tries with whole tables, tries with partial ones, and their bytes.
+    pub work: [u64; 3]
+    pub outcomes: Vec<Row>
+}
+
+pub struct Coverage {
+    pub version: u8
+    pub context: casc.package.Context
+    pub selected: Option<u32>
+    /// The record names only the models of placements, whatever its version.
+    placed_only: bool
+    pub startup_reads: u64
+    pub map: Table
+    pub liquids: Vec<Liquid>
+    pub maps: Vec<MapFact>
+    /// What has no output, by file number: missing models of WMO doodads, and
+    /// WMOs that lost all of them, are empty, are not selected, or are filtered
+    /// by their materials.
+    pub omitted: Vec<Vec<u32>>
+    pub objects: Option<Objects>
+    pub files: Vec<casc.package.Artifact>
+}
+
+fn read_sections(mut r: extractor.record.Reader) -> Vec<Section> fails { extractor.Error } {
+    let out: Vec<Section> = []
+    for _ in 0..r.count(16)? { out.push(Section { ordinal: r.u32()?, records: r.u32()?, copies: r.u32()?, admitted: r.bit()? }) }
+    out
+}
+
+/// The sums of the sections are those of the table.
+fn Table.adds_up(t: Table) -> bool {
+    let rows: u64 = 0
+    let copies: u64 = 0
+    let read_rows: u64 = 0
+    let read_copies: u64 = 0
+    for i in 0..t.sections.len() {
+        let s = t.sections[i]
+        if s.ordinal >= 16 || (i > 0 && t.sections[i - 1].ordinal >= s.ordinal) { return false }
+        rows += s.records.to_u64()
+        copies += s.copies.to_u64()
+        if s.admitted {
+            read_rows += s.records.to_u64()
+            read_copies += s.copies.to_u64()
+        }
+    }
+    rows == t.declared_rows && copies == t.declared_copies && read_rows == t.rows && read_copies == t.copies
+}
+
+/// The sizes agree with one another and with what was authenticated.
+fn Table.sizes_agree(t: Table) -> bool {
+    t.available_bytes <= t.declared_bytes && (!t.full || t.available_bytes == t.declared_bytes) && (t.full || t.encoded) && t.rows <= t.declared_rows && t.copies <= t.declared_copies
+}
+
+fn read_map_table(mut r: extractor.record.Reader) -> Table fails { extractor.Error } {
+    let file = r.u32()?
+    let t = Table { declared_bytes: r.u64()?, available_bytes: r.u64()?, full: r.bit()?, encoded: r.bit()?, declared_rows: r.u64()?, declared_copies: r.u64()?, rows: r.u64()?, copies: r.u64()?, materialized: r.u64()?, sections: [] }
+    if file != casc.collision.MAPS_ID || t.declared_bytes < 204 || !t.sizes_agree() || t.materialized < t.rows || t.materialized > extractor.record.plus(t.rows, t.copies) { fail wrong() }
+    t.sections = read_sections(mut r)?
+    if !t.adds_up() { fail wrong() }
+    t
+}
+
+fn read_liquid(mut r: extractor.record.Reader) -> Liquid fails { extractor.Error } {
+    let l = Liquid { file: r.u32()?, bytes: r.u64()?, magic: r.u32()?, rows: r.u64()?, copies: r.u64()?, materialized: r.u64()? }
+    if l.bytes == 0 || l.rows > 100_000 || l.copies > 100_000 || l.materialized < l.rows || l.materialized > l.rows + l.copies { fail wrong() }
+    l
+}
+
+fn read_objects(mut r: extractor.record.Reader, n: u8) -> Objects fails { extractor.Error } {
+    if r.u32()? != casc.collision.GAME_OBJECTS_ID { fail wrong() }
+    let table = Table { declared_bytes: r.u64()?, available_bytes: r.u64()?, full: r.bit()?, encoded: r.bit()?, declared_rows: r.u64()?, declared_copies: r.u64()?, rows: r.u64()?, copies: r.u64()?, materialized: r.u64()?, sections: [] }
+    let o = Objects {
+        table: move table, requests: r.u64()?, listed: r.u64()?
+        by_outcome: [r.u64()?, r.u64()?, 0, r.u64()?, r.u64()?]
+        list: [0, 0, 0], vertices: 0, raw_bytes: 0, temp_bytes: 0, dtree_bytes: 0, missing_rows: 0, missing: [], encrypted_rows: 0, encrypted: []
+        temp_sha256: [0; 32], dtree_sha256: [0; 32], work: [0, 0, 0], outcomes: []
+    }
+    o.by_outcome[COLLISION] = r.u64()?
+    for i in 0..3u64 { o.list[i] = r.u64()? }
+    o.vertices = r.u64()?
+    o.raw_bytes = r.u64()?
+    o.temp_bytes = r.u64()?
+    o.dtree_bytes = r.u64()?
+    if n >= 21 {
+        o.missing_rows = r.u64()?
+        o.missing = r.ids(MAX_REQUESTS)?
+    }
+    if n >= 22 {
+        o.encrypted_rows = r.u64()?
+        o.encrypted = r.ids(MAX_REQUESTS)?
+    }
+    o.temp_sha256 = r.hash()?
+    o.dtree_sha256 = r.hash()?
+    for i in 0..3u64 { o.work[i] = r.u64()? }
+    o.table.sections = read_sections(mut r)?
+    let last = if n >= 22 { ENCRYPTED } else if n >= 21 { MISSING } else { MISSING - 1 }
+    for i in 0..r.count(MAX_OBJECT_ROWS)? {
+        let ordinal = r.u64()?
+        let row = Row { display_id: r.u32()?, file: r.u32()?, outcome: 0 }
+        let code = r.u32()?
+        if code > last.to_u32() || ordinal != i { fail wrong() }
+        row.outcome = code.to_u8()
+        o.outcomes.push(row)
+    }
+    o.check()?
+    o
+}
+
+fn Objects.check(o: Objects) fails { extractor.Error } {
+    let t = o.table
+    let rows = o.outcomes.len()
+    let good = t.sections.len() <= 16 && rows == o.listed && rows == t.rows && t.materialized == rows && extractor.record.plus(o.work[0], o.work[1]) <= 64 && t.sizes_agree()
+    good = good && extractor.record.rising(o.missing) && extractor.record.rising(o.encrypted)
+    good = good && o.list[0] == o.by_outcome[COLLISION] && extractor.record.plus(o.list[1], o.list[2]) == o.list[0]
+    good = good && o.temp_bytes >= 8 && o.temp_bytes <= vmap.lists.MAX_LIST_BYTES && o.dtree_bytes >= 8 && o.dtree_bytes <= vmap.lists.MAX_LIST_BYTES
+    if !good || !t.adds_up() { fail wrong() }
+    let seen: [u64; 7] = [0; 7]
+    let missing: Set<u32> = Set.new()
+    let encrypted: Set<u32> = Set.new()
+    for r in o.outcomes {
+        if (r.outcome == NO_FILE) != (r.file == 0) { fail wrong() }
+        seen[r.outcome] += 1
+        if r.outcome == MISSING { missing.insert(r.file) }
+        if r.outcome == ENCRYPTED { encrypted.insert(r.file) }
+    }
+    for i in 0..5u64 { if seen[i] != o.by_outcome[i] { fail wrong() } }
+    if seen[MISSING] != o.missing_rows || seen[ENCRYPTED] != o.encrypted_rows || missing.len() != o.missing.len() || encrypted.len() != o.encrypted.len() { fail wrong() }
+    for id in o.missing { if !missing.contains(id) || encrypted.contains(id) { fail wrong() } }
+    for id in o.encrypted { if !encrypted.contains(id) { fail wrong() } }
+}
+
+/// Reads a record that belongs to a plan of this version. Its bytes must be
+/// the only way to write it.
+pub fn Coverage.parse(b: [u8], version: u8) -> Coverage fails { extractor.Error } {
+    if b.len() > MAX_BYTES { fail extractor.failure(LIMIT) }
+    let r = extractor.record.Reader { b, longest: 4096, limit: LIMIT, schema: SCHEMA }
+    let n = level(version)
+    let _ = r.skip(8)?
+    if b[..8] != MAGIC || r.u32()? != n.to_u32() { fail wrong() }
+    let shown = r.text()?
+    let context = casc.package.Context.parse(std.bytes.of_str(shown)) catch { e => fail extractor.failure(e.code()) }
+    if context.components != components(version) || !(if version == 62 { terrain.maps.is_schema_bound_build(context.build) } else { context.build == 70450 }) { fail wrong() }
+    let selected: Option<u32> = .None
+    if n == 1 { selected = .Some(r.u32()?) }
+    let k = names(version)
+    r.expect(k.coverage)?
+    r.expect(k.codec)?
+    r.expect(k.domain)?
+    if n >= 3 && !r.bit()? { fail wrong() }
+    let (objects_scope, models_scope) = scopes(n)
+    r.expect(objects_scope)?
+    let models = r.text()?
+    let maps_scope = r.text()?
+    // This also takes the text that says that no game objects were asked for.
+    let placed_only = models == PLACED_ONLY
+    if (!placed_only && models != models_scope) || maps_scope != "available-section-map-partial-scope-v1" { fail wrong() }
+    // The table of the maps is never claimed to be whole.
+    if r.bit()? { fail wrong() }
+    r.expect(if n >= 20 { objects_scope } else { "excluded" })?
+    r.expect(if n >= 20 { "none" } else { "excluded_by_profile" })?
+    if r.bit()? != (n >= 20) { fail wrong() }
+    r.expect(if placed_only { "placement_only" } else { models_scope })?
+    r.expect("complete-LiquidMaterial-LiquidType-v1")?
+    r.expect("out_of_scope")?
+    // Liquid objects are not asked for, and not all maps are claimed.
+    if r.bit()? || r.bit()? { fail wrong() }
+    let objects_file = r.u32()?
+    let reads = r.u64()?
+    if objects_file != casc.collision.GAME_OBJECTS_ID || (reads != 0) != (n >= 20) || r.u32()? != FACTS { fail wrong() }
+    let map = read_map_table(mut r)?
+    if r.u32()? != 2 { fail wrong() }
+    let c = Coverage { version, context, selected, placed_only, startup_reads: reads, map: move map, liquids: [read_liquid(mut r)?, read_liquid(mut r)?], maps: [], omitted: [], objects: .None, files: [] }
+    if c.liquids[0].file != casc.collision.MATERIALS_ID || c.liquids[1].file != casc.collision.TYPES_ID { fail wrong() }
+    read_maps(mut r, mut c, n)?
+    read_omitted(mut r, mut c, n)?
+    if n >= 20 { c.objects = .Some(read_objects(mut r, n)?) }
+    for i in 0..r.count(MAX_FILES)? {
+        let a = casc.package.Artifact { component: .Collision, path: r.text()?, bytes: r.u64()?, sha256: r.hash()? }
+        if a.path.is_empty() || a.path.len() > 512 || !a.path.starts_with("vmaps/") || (i > 0 && c.files[i - 1].path >= a.path) { fail wrong() }
+        c.files.push(move a)
+    }
+    r.end()?
+    if c.encode()?.view_of() != b { fail wrong() }
+    c
+}
+
+fn read_maps(mut r: extractor.record.Reader, mut c: Coverage, n: u8) fails { extractor.Error } {
+    let count = r.count(MAX_MAPS)?
+    if count == 0 && n == 1 { fail wrong() }
+    let found = false
+    for i in 0..count {
+        let id = r.u32()?
+        let has_parent = r.bit()?
+        let parent = r.u32()?
+        let m = MapFact { id, parent: if has_parent { .Some(parent) } else { .None }, file: r.u32()?, depth: r.u32()?, is_parent: r.bit()?, absent: n >= 3 && r.bit()?, encrypted: c.version == 62 && r.bit()? }
+        if (m.encrypted && !m.absent) || (!has_parent && parent != 0) || m.file == 0 || (i > 0 && c.maps[i - 1].id >= id) { fail wrong() }
+        found = found || c.selected == .Some(id)
+        c.maps.push(m)
+    }
+    if n == 1 && !found { fail wrong() }
+}
+
+fn read_omitted(mut r: extractor.record.Reader, mut c: Coverage, n: u8) fails { extractor.Error } {
+    let known: Set<u32> = Set.new()
+    for k in 0..5u8 {
+        // The lists start at level 4 and at levels 6 to 9.
+        let from: u8 = if k == 0 { 4 } else { k + 5 }
+        if k == 1 && n >= 5 { r.expect(resources(n))? }
+        let list: Vec<u32> = []
+        if n >= from {
+            if k < 2 && !r.bit()? { fail wrong() }
+            list = r.ids(MAX_OMITTED)?
+            if !extractor.record.rising(list) { fail wrong() }
+            for id in list { if known.contains(id) { fail wrong() } }
+            for id in list { known.insert(id) }
+        }
+        c.omitted.push(move list)
+    }
+}
+
+fn put_table(mut o: std.bytes.Bytes, file: u32, t: Table) {
+    o.push_u32_le(file)
+    o.push_u64_le(t.declared_bytes)
+    o.push_u64_le(t.available_bytes)
+    extractor.record.put_bit(mut o, t.full)
+    extractor.record.put_bit(mut o, t.encoded)
+    for v in [t.declared_rows, t.declared_copies, t.rows, t.copies, t.materialized] { o.push_u64_le(v) }
+}
+fn put_sections(mut o: std.bytes.Bytes, sections: [Section]) {
+    o.push_u32_le(sections.len().to_u32())
+    for s in sections {
+        o.push_u32_le(s.ordinal)
+        o.push_u32_le(s.records)
+        o.push_u32_le(s.copies)
+        extractor.record.put_bit(mut o, s.admitted)
+    }
+}
+
+fn put_objects(mut o: std.bytes.Bytes, f: Objects, n: u8) {
+    put_table(mut o, casc.collision.GAME_OBJECTS_ID, f.table)
+    let b = f.by_outcome
+    for v in [f.requests, f.listed, b[0], b[1], b[3], b[4], b[2], f.list[0], f.list[1], f.list[2], f.vertices, f.raw_bytes, f.temp_bytes, f.dtree_bytes] { o.push_u64_le(v) }
+    if n >= 21 {
+        o.push_u64_le(f.missing_rows)
+        extractor.record.put_ids(mut o, f.missing)
+    }
+    if n >= 22 {
+        o.push_u64_le(f.encrypted_rows)
+        extractor.record.put_ids(mut o, f.encrypted)
+    }
+    o.push_bytes(f.temp_sha256)
+    o.push_bytes(f.dtree_sha256)
+    for v in f.work { o.push_u64_le(v) }
+    put_sections(mut o, f.table.sections)
+    o.push_u32_le(f.outcomes.len().to_u32())
+    for i in 0..f.outcomes.len() {
+        o.push_u64_le(i)
+        o.push_u32_le(f.outcomes[i].display_id)
+        o.push_u32_le(f.outcomes[i].file)
+        o.push_u32_le(f.outcomes[i].outcome.to_u32())
+    }
+}
+
+pub fn Coverage.encode(c: Coverage) -> std.bytes.Bytes fails { extractor.Error } {
+    let n = level(c.version)
+    if n >= 21 {
+        // A model that is missing for game objects cannot be missing for another reason too.
+        if c.objects is .Some(f) {
+            let gone: Set<u32> = Set.new()
+            for id in f.missing { gone.insert(id) }
+            for id in f.encrypted { gone.insert(id) }
+            for list in c.omitted { for id in list { if gone.contains(id) { fail wrong() } } }
+        } else { fail wrong() }
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(MAGIC)
+    o.push_u32_le(n.to_u32())
+    extractor.record.put_text(mut o, c.context.json())
+    if c.selected is .Some(id) { o.push_u32_le(id) }
+    let k = names(c.version)
+    for t in [k.coverage, k.codec, k.domain] { extractor.record.put_text(mut o, t) }
+    if n >= 3 { o.push_byte(1) }
+    let (objects_scope, models_scope) = scopes(n)
+    extractor.record.put_text(mut o, objects_scope)
+    extractor.record.put_text(mut o, if c.placed_only { PLACED_ONLY } else { models_scope })
+    extractor.record.put_text(mut o, "available-section-map-partial-scope-v1")
+    o.push_byte(0)
+    extractor.record.put_text(mut o, if n >= 20 { objects_scope } else { "excluded" })
+    extractor.record.put_text(mut o, if n >= 20 { "none" } else { "excluded_by_profile" })
+    extractor.record.put_bit(mut o, n >= 20)
+    extractor.record.put_text(mut o, if c.placed_only { "placement_only" } else { models_scope })
+    extractor.record.put_text(mut o, "complete-LiquidMaterial-LiquidType-v1")
+    extractor.record.put_text(mut o, "out_of_scope")
+    o.push_byte(0)
+    o.push_byte(0)
+    o.push_u32_le(casc.collision.GAME_OBJECTS_ID)
+    o.push_u64_le(c.startup_reads)
+    o.push_u32_le(FACTS)
+    put_table(mut o, casc.collision.MAPS_ID, c.map)
+    put_sections(mut o, c.map.sections)
+    o.push_u32_le(2)
+    for l in c.liquids {
+        o.push_u32_le(l.file)
+        o.push_u64_le(l.bytes)
+        o.push_u32_le(l.magic)
+        for v in [l.rows, l.copies, l.materialized] { o.push_u64_le(v) }
+    }
+    o.push_u32_le(c.maps.len().to_u32())
+    for m in c.maps {
+        o.push_u32_le(m.id)
+        extractor.record.put_bit(mut o, m.parent.is_some())
+        o.push_u32_le(m.parent ?? 0)
+        o.push_u32_le(m.file)
+        o.push_u32_le(m.depth)
+        extractor.record.put_bit(mut o, m.is_parent)
+        if n >= 3 { extractor.record.put_bit(mut o, m.absent) }
+        if c.version == 62 { extractor.record.put_bit(mut o, m.encrypted) }
+    }
+    if n >= 4 {
+        o.push_byte(1)
+        extractor.record.put_ids(mut o, c.omitted[0])
+    }
+    if n >= 5 { extractor.record.put_text(mut o, resources(n)) }
+    if n >= 6 { o.push_byte(1) }
+    for k in 1..5u8 { if n >= k + 5 { extractor.record.put_ids(mut o, c.omitted[k]) } }
+    if c.objects is .Some(f) { put_objects(mut o, f, n) }
+    o.push_u32_le(c.files.len().to_u32())
+    for a in c.files {
+        extractor.record.put_text(mut o, a.path)
+        o.push_u64_le(a.bytes)
+        o.push_bytes(a.sha256)
+    }
+    if o.len() > MAX_BYTES { fail extractor.failure(LIMIT) }
+    o
+}

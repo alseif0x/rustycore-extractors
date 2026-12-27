@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (verify/compatible_vmaps.rs).
+/// Checks a package that matches the C++ tools: every tree and tile is built
+/// again from the placements that the package keeps as proof.
+namespace extractor.verify
+
+const BAD: str = "product_collision_association"
+const TOO_MUCH: str = "product_collision_verify_limit"
+
+fn tree_path(id: u32) -> str { "vmaps/${extractor.terrain.digits4(id)}/${extractor.terrain.digits4(id)}.vmtree" }
+fn tile_path(id: u32, x: u32, y: u32, index: bool) -> str { "vmaps/${extractor.terrain.digits4(id)}/${extractor.terrain.digits4(id)}_${digits2(x)}_${digits2(y)}.${if index { "vmtileidx" } else { "vmtile" }}" }
+
+/// The first look: the record, and files that can be checked alone.
+struct CompatibleFacts { record: Option<Vec<u8>> = .None, failure: Option<extractor.Error> = .None }
+
+impl casc.package.Inspector for CompatibleFacts {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        let records: u64 = 0
+        for a in files {
+            if a.component != casc.package.Component.Collision { fail .Inventory }
+            if a.path == extractor.compatible.PATH { records += 1 }
+        }
+        if records != 1 { fail .Inventory }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        if a.path == extractor.compatible.PATH {
+            s.record = .Some(bytes.to_vec())
+            return
+        }
+        let code = ""
+        if a.path == extractor.geometry.OBJECTS_PATH {
+            if (try vmap.lists.List.parse(bytes, true, vmap.lists.Limits {})) is .Err(e) { code = e.code() }
+        } else if extractor.terrain.middle(a.path, "vmaps/", ".vmo") is .Some(name) {
+            if !name.contains("/") { if (try vmap.vmo.View.parse(bytes, vmap.vmo.Limits {})) is .Err(e) { code = e.code() } }
+        }
+        if !code.is_empty() {
+            s.failure = .Some(no(code))
+            fail .Schema
+        }
+    }
+}
+
+/// The last look: the files must still be those of the record.
+struct SameFiles { files: Vec<casc.package.Artifact>, except: Option<str>, code: str, failure: Option<extractor.Error> = .None }
+
+impl casc.package.Inspector for SameFiles {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        if !same_files(files, s.files, s.except) {
+            s.failure = .Some(no(s.code))
+            fail .Schema
+        }
+    }
+    fn reads(s: Self) -> bool { false }
+    fn inspect(mut s: Self, _a: casc.package.Artifact, _bytes: [u8]) fails { casc.package.Error } {}
+}
+
+/// Whether the geometry files of a package are the listed ones, and one more,
+/// which must be the record. `except` has a check of its own.
+fn same_files(found: [casc.package.Artifact], listed: [casc.package.Artifact], except: Option<str>) -> bool {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..found.len() {
+        if found[i].component != casc.package.Component.Collision { continue }
+        if except is .Some(x) { if found[i].path == x { continue } }
+        at.insert(found[i].path.clone(), i)
+    }
+    if at.len() != listed.len() + 1 { return false }
+    for a in listed {
+        let .Some(i) = at.lookup(a.path) else { return false }
+        if found[i] != a { return false }
+    }
+    true
+}
+
+/// The files of a record by name, and which were proven.
+struct Proof { at: Map<str, u64>, used: Vec<bool> }
+
+fn Proof.new(files: [casc.package.Artifact]) -> Proof fails { extractor.Error } {
+    let p = Proof { at: Map.new(), used: [] }
+    for a in files {
+        if p.at.lookup(a.path).is_some() { fail no(BAD) }
+        p.at.insert(a.path.clone(), p.used.len())
+        p.used.push(false)
+    }
+    p
+}
+fn Proof.has(p: Proof, path: str) -> bool { p.at.lookup(path).is_some() }
+fn Proof.find(p: Proof, path: str) -> u64 fails { extractor.Error } { p.at.lookup(path) ?? fail no(BAD) }
+
+/// The file has exactly these bytes, and nothing else proved it before.
+fn Proof.mark(mut p: Proof, files: [casc.package.Artifact], path: str, b: [u8]) fails { extractor.Error } {
+    let i = p.find(path)?
+    if p.used[i] || files[i].bytes != b.len() || files[i].sha256 != casc.sha256(b) { fail no(BAD) }
+    p.used[i] = true
+}
+fn Proof.complete(p: Proof) -> bool {
+    for u in p.used { if !u { return false } }
+    true
+}
+
+fn model_path(name: [u8]) -> str fails { extractor.Error } {
+    let t = std.bytes.to_str(name) ?? fail no(BAD)
+    if t.is_empty() || t.len() > vmap.placement.MAX_NAME_BYTES || t.contains("/") || t.contains("\\") { fail no(BAD) }
+    "vmaps/$t.vmo"
+}
+
+fn reread(h: casc.package.Held, a: casc.package.Artifact) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    h.read(a.path, a.bytes, a.sha256, casc.package.Limits {}) catch { e => fail no(if e == casc.package.Error.Changed { "product_input_changed" } else { BAD }) }
+}
+
+fn assembly_fault(e: vmap.assembly.Error) -> extractor.Error { no(e.code()) }
+
+/// Checks a package of version 14, 15 or 18.
+fn compatible(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    if !casc.package.is_plain_folder(output) { fail no(BAD) }
+    if !casc.package.can_open(output) { fail no("product_input_changed") }
+    let .Some(disk) = p.disk else { fail no(BAD) }
+    let limits = casc.package.Limits { total_bytes: disk.output_bytes }
+    let facts = CompatibleFacts {}
+    let summary = casc.package.verify(output, expected, limits, mut facts) catch { e => {
+        if facts.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    let .Some(record) = facts.record else { fail no(BAD) }
+    let c = extractor.compatible.Coverage.parse(record)?
+    let k = c.context
+    if k != summary.context || c.selected != p.map_domain || k.plan_sha256 != casc.sha256(std.bytes.of_str(p.render())) || k.build != p.build || k.locale != p.locale { fail no("product_plan_mismatch") }
+    let h = casc.package.Held.open(output) catch { _ => fail no("product_input_changed") }
+    defer h.close()
+    rebuild(c, h)?
+    let last_look = SameFiles { files: c.files.clone(), except: .None, code: "product_collision_coverage_schema" }
+    let last = casc.package.verify(output, .Some(k), limits, mut last_look) catch { e => {
+        if last_look.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    h.guard() catch { _ => fail no("product_input_changed") }
+    if last != summary { fail no("product_input_changed") }
+    last
+}
+
+fn rebuild(c: extractor.compatible.Coverage, h: casc.package.Held) needs { std.os.Libc } fails { extractor.Error } {
+    let proof = Proof.new(c.files)?
+    let objects = proof.find(extractor.geometry.OBJECTS_PATH)?
+    let list = reread(h, c.files[objects])?
+    check_objects(c, mut proof, list)?
+    let steps: u64 = 0
+    let records: u64 = 0
+    let l = vmap.assembly.Limits {}
+    for m in c.maps {
+        let proof_path = extractor.compatible.proof_path(m.id)
+        if !m.present {
+            if proof.has(tree_path(m.id)) || proof.has(proof_path) { fail no(BAD) }
+            continue
+        }
+        let i = proof.find(proof_path)?
+        let whole = reread(h, c.files[i])?
+        let placed = extractor.compatible.proof(whole, m.id)?
+        let bin = vmap.placement.DirBin.parse(placed, vmap.placement.Limits {}) catch { e => fail no(e.code()) }
+        records += bin.count
+        if (bin.count != 0) != c.has_records(m) || records > c.records { fail no(BAD) }
+        let all: Vec<vmap.placement.Placement> = []
+        let at: u64 = 0
+        while bin.next(mut at) is .Some(r) {
+            let model = proof.find(model_path(r.name)?)?
+            proof.used[model] = true
+            all.push(r)
+        }
+        let made = vmap.assembly.build(m.id, all, l) catch { e => fail assembly_fault(e) }
+        if made.ordered.view_of() != placed { fail no(BAD) }
+        proof.mark(c.files, proof_path, whole)?
+        proof.mark(c.files, tree_path(m.id), made.tree.view_of())?
+        for t in made.tiles {
+            let x = t.x.to_u32()
+            let y = t.y.to_u32()
+            proof.mark(c.files, tile_path(m.id, x, y, true), t.index.view_of())?
+            if t.payload.len() != 0 {
+                proof.mark(c.files, tile_path(m.id, x, y, false), t.payload.view_of())?
+                continue
+            }
+            // Only a parent has this tile.
+            let next = m.parent
+            let own: u64 = 0
+            let theirs: Option<u64> = .None
+            while next is .Some(id) {
+                own += 1
+                steps += 1
+                if own > extractor.compatible.MAX_MAPS || steps > 256_000_000 { fail no(BAD) }
+                theirs = proof.at.lookup(tile_path(id, x, y, false))
+                if theirs.is_some() { break }
+                next = c.parent(id)?
+            }
+            let .Some(j) = theirs else { fail no(BAD) }
+            let payload = reread(h, c.files[j])?
+            vmap.assembly.verify_associations(payload, t.index.view_of(), placed, l, true) catch { e => fail assembly_fault(e) }
+        }
+    }
+    if !proof.complete() { fail no("product_collision_inventory") }
+}
+
+/// The list of game object models has every row with collision, in order.
+fn check_objects(c: extractor.compatible.Coverage, mut proof: Proof, list: [u8]) fails { extractor.Error } {
+    let tree = vmap.lists.List.parse(list, true, vmap.lists.Limits {}) catch { e => fail no(e.code()) }
+    let at: u64 = 8
+    for row in c.rows {
+        if row.outcome != extractor.compatible.COLLISION { continue }
+        let .Some(found) = tree.next(mut at) else { fail no(BAD) }
+        if found.display_id != row.display_id || found.name != std.bytes.of_str(extractor.geometry.model_name(row.file)) { fail no(BAD) }
+        let model = proof.find(model_path(found.name)?)?
+        proof.used[model] = true
+    }
+    if tree.next(mut at).is_some() { fail no(BAD) }
+    proof.mark(c.files, extractor.geometry.OBJECTS_PATH, list)?
+}

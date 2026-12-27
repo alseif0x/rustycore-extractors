@@ -228,7 +228,8 @@ fn boolean(t: str) -> bool fails { extractor.Error } {
 
 fn split_rows(t: str) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
-    for line in t.split("\n") {
+    // A carriage return before the end of a line goes away here, and is refused at the end.
+    for line in t.replace("\r\n", "\n").split("\n") {
         let f: Vec<str> = []
         for w in line.split("\t") { f.push(w.clone()) }
         out.push(move f)

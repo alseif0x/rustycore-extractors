@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (verify/compatible_vmaps.rs).
+/// Checks a package whose geometry comes with the tables it was made from:
+/// the record must follow from the tables, and the files from the record.
+namespace extractor.verify
+
+const INVENTORY: str = "product_selected_geometry_inventory"
+const LIQUID_FAULT: str = "product_liquid_source"
+
+/// A table with rows that may be partly encrypted.
+struct TableSource<T> {
+    declared_bytes: u64
+    sizes: Vec<u64>
+    records: db2.sources.SourceRecords<T>
+    sections: Vec<db2.available.SectionCoverage>
+}
+
+fn catalog_for(build: u32) -> db2.catalog.Catalog { if terrain.maps.is_schema_bound_build(build) { .Build70862 } else { .Build70450 } }
+
+fn structure(b: [u8], name: str, build: u32) -> db2.available.StructuralFacts fails { db2.RecordError } {
+    let whole = db2.available.Whole { bytes: b }
+    if terrain.maps.is_schema_bound_build(build) { db2.available.read_structure_schema_bound(whole, name)? } else { db2.available.read_structure(whole, db2.available.shape(.Build70450, name))? }
+}
+
+fn table_source<T: db2.sources.Project>(b: [u8], name: str, build: u32) -> TableSource<T> fails { extractor.Error } {
+    let shape = structure(b, name, build) catch { e => fail no(e.code()) }
+    let read = db2.available.read<T, db2.available.Whole>(db2.available.Whole { bytes: b }, catalog_for(build)) catch { e => fail no(e.code()) }
+    let db2.available.AvailableRecords { records, sections } = move read
+    TableSource<T> { declared_bytes: b.len(), sizes: shape.tact_payload_sizes.clone(), records: move records, sections: move sections }
+}
+
+/// Everything that is needed of the maps, with the copies applied.
+struct MapSource { declared_bytes: u64, sizes: Vec<u64>, sections: Vec<db2.available.SectionCoverage>, direct: u64, copies: u64, rows: Vec<db2.sources.DirectRecord<db2.sources.VMapFields>> }
+
+fn map_source(b: [u8], build: u32) -> MapSource fails { extractor.Error } {
+    let t = table_source<db2.sources.VMapFields>(b, "Map", build)?
+    let TableSource { declared_bytes, sizes, records, sections } = move t
+    let direct = records.direct.len()
+    let copies = records.copies.len()
+    let rows = db2.sources.vmap_maps(move records) catch { e => fail no(e.code()) }
+    MapSource { declared_bytes, sizes: move sizes, sections: move sections, direct, copies, rows: move rows }
+}
+
+/// Reads one of the two liquid tables, which must not be partly encrypted.
+fn liquid_source(p: extractor.plan.Plan, b: [u8], materials: bool) -> extractor.geometry.Liquid fails { extractor.Error } {
+    let name = if materials { "LiquidMaterial" } else { "LiquidType" }
+    if p.version() == 62 { extractor.tables.require_schema_bound(b, name)? } else { extractor.tables.validate(p.catalog, name, b)? }
+    let shape = structure(b, name, p.build) catch { _ => fail no(LIQUID_FAULT) }
+    if !db2.available.all_admitted(shape.sections) { fail no("product_liquid_source_partial") }
+    let catalog = catalog_for(p.build)
+    let l = extractor.geometry.Liquid { file: if materials { casc.collision.MATERIALS_ID } else { casc.collision.TYPES_ID }, bytes: b.len(), magic: std.bytes.load_u32_le(b, 0), rows: 0, copies: 0, materialized: 0 }
+    if materials {
+        let s = db2.sources.read<db2.sources.LiquidMaterialFields>(b, catalog) catch { _ => fail no(LIQUID_FAULT) }
+        l.rows = s.direct.len()
+        l.copies = s.copies.len()
+        let all = db2.sources.liquid_materials(s) catch { _ => fail no(LIQUID_FAULT) }
+        l.materialized = all.len()
+    } else {
+        let s = db2.sources.read<db2.sources.LiquidTypeFields>(b, catalog) catch { _ => fail no(LIQUID_FAULT) }
+        l.rows = s.direct.len()
+        l.copies = s.copies.len()
+        let all = db2.sources.liquid_types(s) catch { _ => fail no(LIQUID_FAULT) }
+        l.materialized = all.len()
+    }
+    l
+}
+
+/// The first look: the tables, the record and whatever else has facts.
+struct GeometryFacts {
+    plan: extractor.plan.Plan
+    version: u8
+    limits: casc.package.Limits
+    front: str
+    files: Vec<casc.package.Artifact> = []
+    global: u64 = 0
+    declared: Vec<casc.package.EncryptedTable> = []
+    record: Option<Vec<u8>> = .None
+    map: Option<MapSource> = .None
+    objects: Option<TableSource<db2.sources.GameObjectFields>> = .None
+    terrain: extractor.terrain.Facts
+    source: Option<extractor.terrain.Source> = .None
+    materials: Option<extractor.geometry.Liquid> = .None
+    types: Option<extractor.geometry.Liquid> = .None
+    liquid_objects: Option<Vec<u8>> = .None
+    evidence: Option<Vec<u8>> = .None
+    failure: Option<extractor.Error> = .None
+}
+
+fn has_objects(v: u8) -> bool { v >= 47 }
+/// Versions that prove that the liquid objects were read whole.
+fn has_evidence(v: u8) -> bool { v == 50 || v == 51 }
+
+/// Whether the name of a table is one that this version works with.
+fn GeometryFacts.table_name(s: GeometryFacts, path: str) -> Option<str> {
+    let .Some(name) = extractor.terrain.middle(path, s.front, ".db2") else { return .None }
+    let v = s.version
+    let known = match name {
+        "Map" => v != 22
+        "GameObjectDisplayInfo" => has_objects(v)
+        "LiquidObject" => has_evidence(v)
+        "LiquidMaterial" | "LiquidType" => v == 51 || v == 62
+        _ => false
+    }
+    if known { .Some(name) } else { .None }
+}
+
+fn is_evidence(v: u8, path: str) -> bool { has_evidence(v) && path == extractor.tables.LIQUID_OBJECT_PATH }
+
+impl casc.package.Inspector for GeometryFacts {
+    fn admit(mut s: Self, files: [casc.package.Artifact], sections: [casc.package.EncryptedSection], tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        let v = s.version
+        s.global = sections.len()
+        for t in tables { s.declared.push(t.clone()) }
+        let known = true
+        let count: u64 = 0
+        let evidence: u64 = 0
+        let records: u64 = 0
+        let bytes: u64 = 0
+        let rest: Vec<casc.package.Artifact> = []
+        for a in files {
+            if is_evidence(v, a.path) { evidence += 1 }
+            if a.path == extractor.geometry.coverage_path(v) { records += 1 }
+            match a.component {
+                .Db2 => {
+                    count += 1
+                    known = known && s.table_name(a.path).is_some()
+                }
+                .Terrain => known = known && v == 51
+                .Collision => {}
+                _ => known = false
+            }
+            if a.component != casc.package.Component.Collision { rest.push(a.clone()) } else if !is_evidence(v, a.path) {
+                s.files.push(a.clone())
+                bytes += a.bytes
+            }
+        }
+        if v == 51 { extractor.terrain.admit_with_tables(s.plan, rest) catch { _ => fail .Inventory } }
+        let most = if v == 51 || v == 62 { s.limits.files } else { extractor.geometry.PACKAGE_FILES + (if v == 50 { 1 } else { 0 }) }
+        let expected: u64 = if v == 22 { 0 } else if v < 47 { 1 } else if v < 50 { 2 } else if v == 50 { 3 } else { 5 }
+        if files.len() > most || evidence != (if has_evidence(v) { 1 } else { 0 }) || records != 1 { fail .Inventory }
+        if v != 62 && (count != expected || !known) { fail .Inventory }
+        if v == 51 || v == 62 {
+            let most_bytes: u64 = 0
+            if s.plan.disk is .Some(d) { most_bytes = d.output_bytes }
+            if s.files.len() > extractor.geometry.PACKAGE_FILES || bytes > most_bytes { fail .Limit }
+        }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        s.look(a, bytes) catch { e => {
+            s.failure = .Some(e)
+            fail .Schema
+        } }
+    }
+}
+
+fn GeometryFacts.look(mut s: GeometryFacts, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    let v = s.version
+    if a.path == extractor.geometry.coverage_path(v) {
+        s.record = .Some(b.to_vec())
+        return
+    }
+    if is_evidence(v, a.path) {
+        if b.len() > extractor.tables.LIQUID_OBJECT_BYTES { fail no(TOO_MUCH) }
+        s.evidence = .Some(b.to_vec())
+        return
+    }
+    if v == 51 && a.component == casc.package.Component.Terrain { return s.terrain.inspect(a.path, b, 70450, .Authenticated)? }
+    let .Some(name) = s.table_name(a.path) else { return }
+    if b.len() > extractor.tables.MAX_TABLE_BYTES { fail no(TOO_MUCH) }
+    match name {
+        "Map" => {
+            s.map = .Some(map_source(b, s.plan.build)?)
+            if v == 51 { s.source = .Some(extractor.terrain.read_source(b, 70450)?) }
+        }
+        "GameObjectDisplayInfo" => s.objects = .Some(table_source<db2.sources.GameObjectFields>(b, name, s.plan.build)?)
+        "LiquidObject" => s.liquid_objects = .Some(b.to_vec())
+        "LiquidMaterial" => s.materials = .Some(liquid_source(s.plan, b, true)?)
+        _ => s.types = .Some(liquid_source(s.plan, b, false)?)
+    }
+}
+
+/// Checks a package of version 22, 28 to 51, or the geometry of version 62.
+fn geometry(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    if !casc.package.is_plain_folder(output) { fail no(BAD) }
+    if !casc.package.can_open(output) { fail no("product_input_changed") }
+    let .Some(disk) = p.disk else { fail no(BAD) }
+    let v = p.version()
+    let limits = casc.package.Limits { total_bytes: disk.output_bytes }
+    if v == 51 || v == 62 { limits = extractor.terrain.package_limits(v, p.disk) } else if v != 22 {
+        limits.total_bytes += extractor.tables.MAX_TOTAL_BYTES
+        limits.files = extractor.geometry.PACKAGE_FILES + (if v == 50 { 1 } else { 0 })
+    }
+    let facts = GeometryFacts { plan: p.clone(), version: v, limits, front: "dbc/${p.locale.name()}/", terrain: extractor.terrain.Facts.new() }
+    let summary = casc.package.verify(output, expected, limits, mut facts) catch { e => {
+        if facts.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    let .Some(record) = facts.record else { fail no(BAD) }
+    let c = extractor.geometry.Coverage.parse(record, v)?
+    let k = c.context
+    if k != summary.context || k.build != p.build || (v != 62 && p.build != 70450) || k.locale != p.locale || k.plan_sha256 != casc.sha256(std.bytes.of_str(p.render())) || c.selected != p.map_domain { fail no("product_plan_mismatch") }
+    facts.compare_tables(c)?
+    let except: Option<str> = if has_evidence(v) { .Some(extractor.tables.LIQUID_OBJECT_PATH) } else { .None }
+    let h = casc.package.Held.open(output) catch { _ => fail no("product_input_changed") }
+    defer h.close()
+    let proof = Proof.new(c.files)?
+    for a in c.files { if !valid_name(a.path, has_objects(v)) { fail no(BAD) } }
+    if !same_files(facts.files, c.files, .None) { fail no(BAD) }
+    if has_evidence(v) { facts.check_evidence()? }
+    check_files(c, mut proof, h, disk.map_bytes)?
+    let last_look = SameFiles { files: c.files.clone(), except, code: BAD }
+    let last = casc.package.verify(output, .Some(k), limits, mut last_look) catch { e => {
+        if last_look.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    h.guard() catch { _ => fail no("product_input_changed") }
+    if last != summary { fail no("product_input_changed") }
+    last
+}
+
+/// The tables say what the record says.
+fn GeometryFacts.compare_tables(mut s: GeometryFacts, c: extractor.geometry.Coverage) fails { extractor.Error } {
+    let v = s.version
+    let map_path = "${s.front}Map.db2"
+    let objects_path = "${s.front}GameObjectDisplayInfo.db2"
+    if v == 51 {
+        if s.source.is_none() { fail no(BAD) }
+        s.terrain.finish(s.plan, c.context, s.source)?
+        let foreign = s.global != 0
+        for t in s.declared { foreign = foreign || (t.path != map_path && t.path != objects_path) }
+        if foreign { fail no("product_partial_manifest_scope") }
+    }
+    if v == 51 || v == 62 {
+        if s.materials != .Some(c.liquids[0]) || s.types != .Some(c.liquids[1]) { fail no("product_liquid_source_facts") }
+    }
+    if v == 22 { return check_chain(c)? }
+    let .Some(map) = s.map else { fail no(BAD) }
+    let of_map: Vec<casc.package.EncryptedTable> = []
+    let of_both: Vec<casc.package.EncryptedTable> = []
+    let liquid = false
+    for t in s.declared {
+        if t.path == map_path || !has_objects(v) { of_map.push(t.clone()) }
+        if v != 62 || t.path == map_path || t.path == objects_path { of_both.push(t.clone()) }
+        liquid = liquid || (v != 62 && t.path == "${s.front}LiquidObject.db2")
+    }
+    if v >= 49 && (s.global != 0 || liquid) { fail no("product_liquid_object_source_partial") }
+    let found: Vec<extractor.tables.Structure> = [extractor.tables.Structure { path: map_path.clone(), sizes: map.sizes.clone() }]
+    extractor.tables.check_declarations(found, s.global, of_map)?
+    check_maps(c, map, of_map)?
+    if has_objects(v) {
+        let .Some(objects) = s.objects else { fail no(BAD) }
+        found.push(extractor.tables.Structure { path: objects_path.clone(), sizes: objects.sizes.clone() })
+        extractor.tables.check_declarations(found, s.global, of_both)?
+        let hidden: u64 = 0
+        for t in of_both { if t.path == objects_path { hidden += frame_bytes(t) } }
+        check_objects_table(c, objects, hidden)?
+    }
+}
+
+fn frame_bytes(t: casc.package.EncryptedTable) -> u64 {
+    let n: u64 = 0
+    for s in t.sections { n += s.decoded_size }
+    n
+}
+
+fn same_sections(facts: [extractor.geometry.Section], found: [db2.available.SectionCoverage]) -> bool {
+    if facts.len() != found.len() { return false }
+    for i in 0..facts.len() {
+        let a = facts[i]
+        let b = found[i]
+        if a.ordinal != b.ordinal || a.records != b.declared_records || a.copies != b.declared_copies || a.admitted != (b.state == db2.available.SectionState.Admitted) { return false }
+    }
+    true
+}
+
+/// The sizes in the record are those of the table. Whatever only adds up
+/// inside the record was checked when it was read.
+fn same_table(t: extractor.geometry.Table, declared: u64, hidden: u64) -> bool {
+    hidden <= declared && t.declared_bytes == declared && t.available_bytes == declared - hidden
+}
+
+fn check_maps(c: extractor.geometry.Coverage, m: MapSource, tables: [casc.package.EncryptedTable]) fails { extractor.Error } {
+    let hidden: u64 = 0
+    for t in tables { hidden += frame_bytes(t) }
+    if !same_table(c.map, m.declared_bytes, hidden) { fail no(BAD) }
+    let selection: casc.collision.MapSelection = if c.selected is .Some(id) { .MapAndAncestors(id) } else { .All }
+    let maps = casc.collision.Maps.new(m.rows, m.direct, selection, casc.collision.PlanLimits {}) catch { e => fail no(e.code()) }
+    if c.map.rows != m.direct || c.map.copies != m.copies || !same_sections(c.map.sections, m.sections) || c.map.materialized != maps.rows.len() || c.maps.len() != maps.preload.len() { fail no(BAD) }
+    let chosen: Set<u32> = Set.new()
+    for i in maps.preload { chosen.insert(maps.rows[i].id) }
+    for f in c.maps {
+        let .Some(e) = maps.get(f.id) else { fail no(BAD) }
+        if !chosen.contains(f.id) || e.parent_map_id != f.parent || e.wdt_file_data_id != f.file || e.depth != f.depth.to_u64() || e.is_parent != f.is_parent { fail no(BAD) }
+    }
+}
+
+fn check_objects_table(c: extractor.geometry.Coverage, t: TableSource<db2.sources.GameObjectFields>, hidden: u64) fails { extractor.Error } {
+    let .Some(o) = c.objects else { fail no(BAD) }
+    let rows = t.records.direct
+    if !same_table(o.table, t.declared_bytes, hidden) || o.table.rows != rows.len() || o.table.copies != t.records.copies.len() || o.outcomes.len() != rows.len() || !same_sections(o.table.sections, t.sections) { fail no(BAD) }
+    let asked: u64 = 0
+    for i in 0..rows.len() {
+        let file = rows[i].fields.file_data_id
+        if o.outcomes[i].display_id != rows[i].id || o.outcomes[i].file != file { fail no(BAD) }
+        if file != 0 { asked += 1 }
+        if c.version >= 48 && asked > extractor.geometry.MAX_REQUESTS { fail no(TOO_MUCH) }
+    }
+    if asked != o.requests { fail no(BAD) }
+}
+
+/// Without a table, the maps of the record must be one map and its parents.
+fn check_chain(c: extractor.geometry.Coverage) fails { extractor.Error } {
+    let at: Map<u32, u64> = Map.new()
+    let parents: Set<u32> = Set.new()
+    for i in 0..c.maps.len() {
+        at.insert(c.maps[i].id, i)
+        if c.maps[i].parent is .Some(p) { parents.insert(p) }
+    }
+    let next = c.selected
+    let seen: Set<u32> = Set.new()
+    let depth: Option<u32> = .None
+    while next is .Some(id) {
+        let .Some(i) = at.lookup(id) else { fail no(BAD) }
+        let m = c.maps[i]
+        if seen.contains(id) { fail no(BAD) }
+        if depth is .Some(d) { if d == 0 || m.depth != d - 1 { fail no(BAD) } }
+        seen.insert(id)
+        depth = .Some(m.depth)
+        next = m.parent
+    }
+    if depth != .Some(0) || seen.len() != c.maps.len() { fail no(BAD) }
+    for m in c.maps { if m.is_parent != parents.contains(m.id) { fail no(BAD) } }
+}
+
+fn GeometryFacts.check_evidence(s: GeometryFacts) fails { extractor.Error } {
+    let .Some(source) = s.liquid_objects else { fail no(BAD) }
+    let .Some(given) = s.evidence else { fail no(BAD) }
+    if extractor.tables.liquid_object_evidence(source)? != given { fail no("product_liquid_object_evidence") }
+}
+
+/// Whether a file with this name can be in the record.
+fn valid_name(path: str, objects: bool) -> bool {
+    if path == extractor.geometry.OBJECTS_PATH { return objects }
+    if extractor.terrain.middle(path, "vmaps/", ".vmo") is .Some(name) {
+        for b in std.bytes.of_str(name) { if b > 127 { return false } }
+        return !name.is_empty() && name.len() <= vmap.placement.MAX_NAME_BYTES && !name.contains("/") && !name.contains("\\")
+    }
+    if extractor.terrain.middle(path, "vmaps/coverage/", "") is .Some(name) { return name.ends_with(".placements") && name.len() <= 32 }
+    let .Some(rest) = extractor.terrain.middle(path, "vmaps/", "") else { return false }
+    let cut = std.bytes.find_byte(std.bytes.of_str(rest), 0, rest.len(), '/')
+    if cut >= rest.len() { return false }
+    let folder = rest[0..cut].clone()
+    let id = decimal(folder) catch { _ => return false }
+    folder == extractor.terrain.digits4(id) && (rest.ends_with(".vmtree") || rest.ends_with(".vmtile") || rest.ends_with(".vmtileidx"))
+}
+
+/// Builds the trees and tiles again, and compares every file.
+fn check_files(c: extractor.geometry.Coverage, mut proof: Proof, h: casc.package.Held, map_bytes: u64) needs { std.os.Libc } fails { extractor.Error } {
+    let v = c.version
+    let folders: Set<str> = Set.new()
+    for a in c.files { folders.insert(a.path[0..a.path.rfind("/") ?? 0].clone()) }
+    for m in c.maps {
+        if m.absent && (has_folder(c.files, folders, m.id) || proof.has(extractor.compatible.proof_path(m.id))) { fail no(BAD) }
+    }
+    let gone: Set<str> = Set.new()
+    for list in c.omitted { for id in list { gone.insert(extractor.geometry.model_name(id)) } }
+    if c.objects is .Some(o) {
+        for id in o.missing { gone.insert(extractor.geometry.model_name(id)) }
+        for id in o.encrypted { gone.insert(extractor.geometry.model_name(id)) }
+    }
+    for name in gone.items_view() { if proof.has("vmaps/$name.vmo") { fail no(BAD) } }
+    let models: Set<str> = Set.new()
+    for i in 0..c.files.len() {
+        let .Some(name) = extractor.terrain.middle(c.files[i].path, "vmaps/", ".vmo") else { continue }
+        let b = reread(h, c.files[i])?
+        let _ = vmap.vmo.View.parse(b, vmap.vmo.Limits {}) catch { e => fail no(e.code()) }
+        proof.used[i] = true
+        models.insert(name)
+    }
+    let placed: Set<str> = Set.new()
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..c.maps.len() { at.insert(c.maps[i].id, i) }
+    let l = vmap.assembly.Limits { max_memory_bytes: 536_870_912, max_output_bytes: std.num.min(134_217_728, map_bytes) }
+    let total: u64 = 0
+    for m in c.maps { if !m.absent { check_map(c, m, at, h, mut proof, gone, models, mut placed, l, mut total)? } }
+    let most: u64 = if v >= 46 { 268_435_456 } else { 134_217_728 }
+    if total > std.num.min(map_bytes, most) || (!has_objects(v) && placed.len() != models.len()) { fail no(INVENTORY) }
+    if has_objects(v) { check_object_list(c, h, mut proof, models, move placed)? }
+    if !proof.complete() { fail no(INVENTORY) }
+}
+
+/// Whether the map has a file in its own folder, or below it.
+fn has_folder(files: [casc.package.Artifact], folders: Set<str>, id: u32) -> bool {
+    let own = "vmaps/${extractor.terrain.digits4(id)}"
+    if folders.contains(own) { return true }
+    for f in folders.items_view() { if f.starts_with("$own/") { return true } }
+    false
+}
+
+fn check_map(c: extractor.geometry.Coverage, m: extractor.geometry.MapFact, at: Map<u32, u64>, h: casc.package.Held, mut proof: Proof, gone: Set<str>, models: Set<str>, mut placed: Set<str>, l: vmap.assembly.Limits, mut total: u64) needs { std.os.Libc } fails { extractor.Error } {
+    let i = proof.find(extractor.compatible.proof_path(m.id))?
+    total += c.files[i].bytes
+    let records = reread(h, c.files[i])?
+    let bin = vmap.placement.DirBin.parse(records, vmap.placement.Limits {}) catch { e => fail no(e.code()) }
+    let all: Vec<vmap.placement.Placement> = []
+    let next: u64 = 0
+    while bin.next(mut next) is .Some(r) {
+        let name = std.bytes.to_str(r.name) ?? fail no(BAD)
+        if gone.contains(name) { fail no(BAD) }
+        if !models.contains(name) { fail no("product_selected_geometry_model_binding") }
+        placed.insert(name)
+        all.push(r)
+    }
+    let made = vmap.assembly.build(m.id, all, l) catch { e => fail assembly_fault(e) }
+    if made.ordered.view_of() != records { fail no(BAD) }
+    let tree = proof.find(tree_path(m.id))?
+    total += c.files[tree].bytes
+    if made.tree.view_of() != reread(h, c.files[tree])? { fail no(BAD) }
+    proof.take(i)?
+    proof.take(tree)?
+    for t in made.tiles {
+        let x = t.x.to_u32()
+        let y = t.y.to_u32()
+        let index = proof.find(tile_path(m.id, x, y, true))?
+        total += c.files[index].bytes
+        if t.index.view_of() != reread(h, c.files[index])? { fail no(BAD) }
+        proof.take(index)?
+        let own = tile_path(m.id, x, y, false)
+        if t.payload.len() != 0 {
+            let j = proof.find(own)?
+            total += c.files[j].bytes
+            if t.payload.view_of() != reread(h, c.files[j])? { fail no(BAD) }
+            vmap.assembly.verify_associations(t.payload.view_of(), t.index.view_of(), records, l, false) catch { e => fail assembly_fault(e) }
+            proof.take(j)?
+            continue
+        }
+        // Only a parent has this tile. The parents were checked not to form a ring.
+        if proof.has(own) { fail no(BAD) }
+        let up = m.parent
+        let theirs: Option<u64> = .None
+        while up is .Some(id) {
+            let .Some(k) = at.lookup(id) else { fail no(BAD) }
+            if c.maps[k].absent { fail no(BAD) }
+            theirs = proof.at.lookup(tile_path(id, x, y, false))
+            if theirs.is_some() { break }
+            up = c.maps[k].parent
+        }
+        let .Some(j) = theirs else { fail no(BAD) }
+        let payload = reread(h, c.files[j])?
+        vmap.assembly.verify_associations(payload, t.index.view_of(), records, l, true) catch { e => fail assembly_fault(e) }
+    }
+}
+
+/// Marks a file whose bytes were compared already.
+fn Proof.take(mut p: Proof, i: u64) fails { extractor.Error } {
+    if p.used[i] { fail no(BAD) }
+    p.used[i] = true
+}
+
+/// The list of game object models, and no model without use.
+fn check_object_list(c: extractor.geometry.Coverage, h: casc.package.Held, mut proof: Proof, models: Set<str>, move placed: Set<str>) needs { std.os.Libc } fails { extractor.Error } {
+    let .Some(o) = c.objects else { fail no(BAD) }
+    let i = proof.find(extractor.geometry.OBJECTS_PATH)?
+    if c.files[i].bytes != o.dtree_bytes || c.files[i].sha256 != o.dtree_sha256 { fail no(BAD) }
+    let list = reread(h, c.files[i])?
+    let tree = vmap.lists.List.parse(list, true, vmap.lists.Limits {}) catch { e => fail no(e.code()) }
+    if tree.count != o.by_outcome[extractor.geometry.COLLISION] { fail no(BAD) }
+    // The first list, from which this one was made, had the same rows without bounds.
+    let temp = std.bytes.Bytes.new()
+    temp.push_bytes(vmap.lists.TEMP_MAGIC)
+    let used = move placed
+    let at: u64 = 8
+    for row in o.outcomes {
+        if row.outcome != extractor.geometry.COLLISION { continue }
+        let .Some(found) = tree.next(mut at) else { fail no(BAD) }
+        let name = extractor.geometry.model_name(row.file)
+        if found.display_id != row.display_id || found.name != std.bytes.of_str(name) || !proof.has("vmaps/$name.vmo") { fail no(BAD) }
+        temp.push_u32_le(row.display_id)
+        extractor.record.put_text(mut temp, name)
+        used.insert(name)
+    }
+    let whole = temp.len() == o.temp_bytes && casc.sha256(temp.view_of()) == o.temp_sha256 && used.len() == models.len()
+    for name in used.items_view() { whole = whole && models.contains(name) }
+    if !whole { fail no(BAD) }
+    proof.take(i)?
+}

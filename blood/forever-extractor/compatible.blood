@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (collision_coverage.rs).
+/// The record of a package that matches the C++ tools: every map, every tile
+/// of it, every game object model, and all the files.
+namespace extractor.compatible
+
+pub const PATH: str = "vmaps/compatible-collision-coverage-v1.bin"
+pub const MAX_BYTES: u64 = 134_217_728
+pub const MAX_MAPS: u64 = 4096
+pub const MAX_FILES: u64 = 262_144
+const MAX_TABLE_BYTES: u64 = 16_777_216
+const MAX_ROWS: u64 = 200_000
+const MAX_OBJECT_ROWS: u64 = 71_428
+const MAX_DEPTH: u64 = 1024
+/// The most maps between a chosen map and its first ancestor.
+const MAX_CHAIN: u64 = 1024
+const CELLS: u64 = 4096
+const MAGIC: [u8] = b"RCVMCV1\0"
+const PROOF_MAGIC: [u8] = b"RCVMPR1\0"
+const LIMIT: str = "product_collision_coverage_limit"
+const SCHEMA: str = "product_collision_coverage_schema"
+
+fn wrong() -> extractor.Error { extractor.failure(SCHEMA) }
+fn over() -> extractor.Error { extractor.failure(LIMIT) }
+
+pub fn proof_path(id: u32) -> str { "vmaps/coverage/${extractor.terrain.digits4(id)}.placements" }
+
+/// The placements of a map, behind their header.
+pub fn proof(b: [u8], id: u32) -> [u8] fails { extractor.Error } {
+    if b.len() < 16 || b[..8] != PROOF_MAGIC || std.bytes.load_u32_le(b, 8) != id || b.len() != 16 + std.bytes.load_u32_le(b, 12).to_u64() { fail wrong() }
+    b[16..]
+}
+
+fn profile(build: u32) -> str { "linux$build-compatible-disk-world-gnu15-native-order-coverage-v1" }
+
+/// Outcome 2 has collision; the others from 0 to 8 have none.
+@derive(Copy, Eq)
+pub struct StartupRow { pub display_id: u32, pub file: u32, pub outcome: u8 }
+pub const COLLISION: u8 = 2
+
+@derive(Copy, Eq)
+struct Place { id: u32, parent: Option<u32>, file: u32, active: bool, ordinal: u64, depth: u64, is_parent: bool }
+
+/// `cells` is where the 4096 tiles of the map start in the record, column by
+/// column. The low two bits of each say what its own file gave: 0 not listed,
+/// 1 missing, 2 empty, 3 records. The next two, what its parent's gave.
+@derive(Copy, Eq)
+pub struct MapFact { pub id: u32, pub file: u32, pub parent: Option<u32>, pub present: bool, pub global: u64, cells: u64 }
+
+pub struct Coverage {
+    b: [u8]
+    pub context: casc.package.Context
+    pub selected: Option<u32>
+    pub rows: Vec<StartupRow>
+    /// The most placements that all maps may have.
+    pub records: u64
+    pub maps: Vec<MapFact>
+    pub files: Vec<casc.package.Artifact>
+    topology: Vec<Place>
+    by_id: Map<u32, u64>
+}
+
+/// Reads what is known of a table; returns its rows, and those with copies.
+fn read_table(mut r: extractor.record.Reader, file: u32) -> (u64, u64) fails { extractor.Error } {
+    if r.u32()? != file { fail wrong() }
+    let declared = r.u64()?
+    if declared < 204 || declared > MAX_TABLE_BYTES { fail over() }
+    let available = r.u64()?
+    let full = r.bit()?
+    let encoded = r.bit()?
+    if available > declared || (full && available != declared) || (!full && !encoded) { fail wrong() }
+    let declared_rows = r.up_to(MAX_ROWS)?
+    let declared_copies = r.up_to(MAX_ROWS)?
+    let rows = r.up_to(MAX_ROWS)?
+    let copies = r.up_to(MAX_ROWS)?
+    let materialized = r.up_to(MAX_ROWS)?
+    if rows > declared_rows || copies > declared_copies || materialized > rows + copies { fail wrong() }
+    let unknown = false
+    let next: u64 = 0
+    // Rows and copies: all, and those that could be read.
+    let sums: [u64; 4] = [0; 4]
+    for _ in 0..r.up_to(16)? {
+        let ordinal = r.u32()?.to_u64()
+        if ordinal < next { fail wrong() }
+        next = ordinal + 1
+        let k = r.u32()?.to_u64()
+        let c = r.u32()?.to_u64()
+        sums[0] += k
+        sums[1] += c
+        if r.bit()? {
+            sums[2] += k
+            sums[3] += c
+        } else { unknown = true }
+    }
+    if (full && unknown) || sums != [declared_rows, declared_copies, rows, copies] { fail wrong() }
+    (rows, materialized)
+}
+
+fn read_liquid(mut r: extractor.record.Reader, file: u32) fails { extractor.Error } {
+    if r.u32()? != file { fail wrong() }
+    let size = r.u64()?
+    if size < 204 || size > MAX_TABLE_BYTES { fail over() }
+    let i = r.skip(4)?
+    if r.b[i..i + 4] != b"WDC5" { fail wrong() }
+    let rows = r.up_to(MAX_ROWS)?
+    let copies = r.up_to(MAX_ROWS)?
+    let materialized = r.up_to(MAX_ROWS)?
+    if materialized < rows || materialized > rows + copies { fail wrong() }
+}
+
+pub fn Coverage.parse(b: [u8]) -> Coverage fails { extractor.Error } {
+    if b.len() > MAX_BYTES { fail over() }
+    let r = extractor.record.Reader { b, longest: 1024, limit: LIMIT, schema: SCHEMA }
+    let _ = r.skip(8)?
+    if b[..8] != MAGIC { fail wrong() }
+    let shown = r.text()?
+    let context = casc.package.Context.parse(std.bytes.of_str(shown)) catch { e => fail extractor.failure(e.code()) }
+    if (context.build != 70425 && context.build != 70450) || context.components != 16 { fail wrong() }
+    let chosen = r.bit()?
+    let first = r.u32()?
+    if !chosen && first != 0 { fail wrong() }
+    r.expect(profile(context.build))?
+    let (direct, map_rows) = read_table(mut r, casc.collision.MAPS_ID)?
+    let (objects, _) = read_table(mut r, casc.collision.GAME_OBJECTS_ID)?
+    read_liquid(mut r, casc.collision.MATERIALS_ID)?
+    read_liquid(mut r, casc.collision.TYPES_ID)?
+    let c = Coverage { b, context, selected: if chosen { .Some(first) } else { .None }, rows: [], records: 0, maps: [], files: [], topology: [], by_id: Map.new() }
+    if r.up_to(MAX_OBJECT_ROWS)? != objects { fail wrong() }
+    for i in 0..objects {
+        if r.up_to(MAX_OBJECT_ROWS)? != i { fail wrong() }
+        let row = StartupRow { display_id: r.u32()?, file: r.u32()?, outcome: r.byte()? }
+        if row.outcome > 8 || (row.outcome == 0) != (row.file == 0) { fail wrong() }
+        c.rows.push(row)
+    }
+    c.read_topology(mut r, direct, map_rows)?
+    for i in 0..r.up_to(MAX_MAPS)? {
+        let m = read_map(mut r)?
+        if i > 0 && c.maps[i - 1].id >= m.id { fail wrong() }
+        let t = c.place(m.id)?
+        if !t.active || t.file != m.file || t.parent != m.parent { fail wrong() }
+        c.maps.push(m)
+    }
+    c.check_selection(direct)?
+    c.check_report(mut r)?
+    for _ in 0..r.up_to(MAX_FILES - 1)? {
+        let path = r.text()?
+        if path == PATH || !path.starts_with("vmaps/") { fail wrong() }
+        for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { fail wrong() } }
+        let bytes = r.u64()?
+        if bytes > MAX_BYTES { fail over() }
+        c.files.push(casc.package.Artifact { component: .Collision, path: move path, bytes, sha256: r.hash()? })
+    }
+    r.end()?
+    c
+}
+
+fn read_parent(mut r: extractor.record.Reader) -> Option<u32> fails { extractor.Error } {
+    let has = r.bit()?
+    let id = r.u32()?
+    if has { return .Some(id) }
+    if id != 0 { fail wrong() }
+    .None
+}
+
+/// Every row of the map table, with its place among its parents.
+fn Coverage.read_topology(mut c: Coverage, mut r: extractor.record.Reader, direct: u64, rows: u64) fails { extractor.Error } {
+    if r.up_to(MAX_ROWS)? != rows { fail wrong() }
+    let duplicate = false
+    for i in 0..rows {
+        let id = r.u32()?
+        let parent = read_parent(mut r)?
+        let file = r.u32()?
+        let t = Place { id, parent, file, active: r.bit()?, ordinal: r.up_to(MAX_ROWS)?, depth: 0, is_parent: false }
+        if t.ordinal != i || t.active != (file != 0) { fail wrong() }
+        t.depth = r.up_to(MAX_DEPTH)?
+        t.is_parent = r.bit()?
+        duplicate = duplicate || c.by_id.lookup(id).is_some()
+        c.by_id.insert(id, i)
+        c.topology.push(t)
+    }
+    if duplicate { fail wrong() }
+    let parents: Set<u32> = Set.new()
+    for t in c.topology {
+        if t.parent is .Some(id) {
+            let p = c.place(id)?
+            if p.ordinal >= direct || p.depth + 1 != t.depth { fail wrong() }
+            parents.insert(id)
+        } else if t.depth != 0 { fail wrong() }
+    }
+    for t in c.topology { if t.is_parent != parents.contains(t.id) { fail wrong() } }
+}
+
+fn Coverage.place(c: Coverage, id: u32) -> Place fails { extractor.Error } {
+    let .Some(i) = c.by_id.lookup(id) else { fail wrong() }
+    c.topology[i]
+}
+pub fn Coverage.parent(c: Coverage, id: u32) -> Option<u32> fails { extractor.Error } { c.place(id)?.parent }
+
+fn read_map(mut r: extractor.record.Reader) -> MapFact fails { extractor.Error } {
+    let id = r.u32()?
+    let file = r.u32()?
+    let parent = read_parent(mut r)?
+    let m = MapFact { id, file, parent, present: r.bit()?, global: 0, cells: 0 }
+    let has_global = r.bit()?
+    m.global = r.up_to(1_000_000)?
+    if has_global != m.present || (!m.present && m.global != 0) { fail wrong() }
+    if m.present {
+        m.cells = r.skip(CELLS)?
+        for v in r.b[m.cells..m.cells + CELLS] {
+            if v > 9 || (v & 3 > 1 && v >> 2 != 0) || (v >> 2 != 0 && m.parent.is_none()) { fail wrong() }
+        }
+    }
+    m
+}
+
+/// The maps are the chosen one with its ancestors, or all that have a file.
+fn Coverage.check_selection(c: Coverage, direct: u64) fails { extractor.Error } {
+    let ids: Set<u32> = Set.new()
+    let count: u64 = 0
+    if c.selected is .Some(first) {
+        let at: Option<u32> = .Some(first)
+        while at is .Some(id) {
+            count += 1
+            let t = c.place(id)?
+            if !t.active || t.ordinal >= direct || count > MAX_CHAIN { fail wrong() }
+            ids.insert(id)
+            at = t.parent
+        }
+    } else {
+        for t in c.topology {
+            if !t.active { continue }
+            if count == MAX_MAPS { fail over() }
+            count += 1
+            ids.insert(t.id)
+        }
+    }
+    if ids.len() != count || count != c.maps.len() { fail wrong() }
+    for m in c.maps { if !ids.contains(m.id) { fail wrong() } }
+}
+
+/// The totals at the end must follow from the tiles, as far as they can.
+fn Coverage.check_report(mut c: Coverage, mut r: extractor.record.Reader) fails { extractor.Error } {
+    let v: Vec<u64> = []
+    for _ in 0..15 { v.push(r.u64()?) }
+    if v[10] > 8_000_000 || v[14] > 262_144 || v[12] > 1_000_000 || v[13] > 274_877_906_944 || v[11] > v[10] * (62 + vmap.placement.MAX_NAME_BYTES) { fail over() }
+    let present: u64 = 0
+    let missing: u64 = 0
+    let own: u64 = 0
+    let with_records: u64 = 0
+    let replays: u64 = 0
+    let empty_replays: u64 = 0
+    let cached: u64 = 0
+    let global: u64 = 0
+    let by_id: Map<u32, u64> = Map.new()
+    for i in 0..c.maps.len() { by_id.insert(c.maps[i].id, i) }
+    for m in c.maps {
+        if !m.present { continue }
+        present += 1
+        global += m.global
+        let is_parent = c.place(m.id)?.is_parent
+        // Where the tiles of the parent start, if it has any.
+        let from: u64 = 0
+        if m.parent is .Some(id) { if by_id.lookup(id) is .Some(i) { from = c.maps[i].cells } }
+        for k in 0..CELLS {
+            let cell = c.b[m.cells + k]
+            let mine = cell & 3
+            let replay = cell >> 2
+            if mine == 1 { missing += 1 }
+            if mine >= 2 {
+                own += 1
+                if mine == 3 { with_records += 1 }
+                if is_parent { cached += 1 }
+            }
+            if replay != 0 {
+                replays += 1
+                if replay == 1 { empty_replays += 1 }
+            }
+            if mine <= 1 {
+                let theirs: u8 = if from == 0 { 0 } else { c.b[from + k] & 3 }
+                if replay != (if theirs < 2 { 0 } else { theirs - 1 }) { fail wrong() }
+            }
+        }
+    }
+    let count = c.maps.len()
+    let exact: [u64; 10] = [count, count * CELLS, own, present, count - present, missing, own, replays, empty_replays, cached]
+    for i in 0..10u64 { if v[i] != exact[i] { fail wrong() } }
+    if v[10] < global + with_records + replays - empty_replays || v[11] < v[10] * 39 || v[13] < v[12] * 4 || v[14] != present + own + replays { fail wrong() }
+    c.records = v[10]
+}
+
+/// Whether any tile of the map has placements, of its own or of its parent.
+pub fn Coverage.has_records(c: Coverage, m: MapFact) -> bool {
+    if m.global != 0 { return true }
+    for v in c.b[m.cells..m.cells + CELLS] { if v & 3 == 3 || v >> 2 == 2 { return true } }
+    false
+}

@@ -45,10 +45,17 @@ fn behind(raw: i32) -> platform.files.Identity needs { std.os.Libc } fails { Err
 fn safe(path: str) needs { std.os.Libc } fails { Error } {
     if !path.starts_with("/") || path.len() > 4096 { fail .Path }
     for p in path.split("/") { if p == "." || p == ".." { fail .Path } }
-    for a in casc.output.ancestors(path) {
-        let i = platform.files.look_path(a) catch { _ => fail .Path }
-        if !i.is_dir() { fail .Path }
+    if !real_folders(path) { fail .Path }
+}
+/// The path and all above it are folders and no links. The path itself is
+/// looked at as given: with "/" at its end it may be a link to a folder.
+fn real_folders(path: str) -> bool needs { std.os.Libc } {
+    let all = casc.output.ancestors(path)
+    for i in 0..all.len() {
+        let found = platform.files.look_path(if i + 1 == all.len() { path } else { all[i] }) catch { _ => return false }
+        if !found.is_dir() { return false }
     }
+    true
 }
 
 /// The package's folder, held open.
@@ -759,4 +766,37 @@ fn parse_manifest(b: [u8], c: Context, l: Limits, mut v: Inventory) -> Declared 
         v.push(move a)?
     }
     out
+}
+
+/// A finished package, kept open to read single files of it again.
+pub struct Held { root: Root }
+
+pub fn Held.open(output: str) -> Held needs { std.os.Libc } fails { Error } { Held { root: Root.open(output)? } }
+pub fn Held.close(h: Held) needs { std.os.Libc } { shut(h.root.handle) }
+/// The folder is still the one that was opened.
+pub fn Held.guard(h: Held) needs { std.os.Libc } fails { Error } { h.root.guard()? }
+
+/// Reads a whole file. `.Path` if there is none like that, `.Changed` if it
+/// has other contents or its folder is gone.
+pub fn Held.read(h: Held, path: str, bytes: u64, sha256: [u8; 32], l: Limits) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let p = h.root.parent(path, false, mut 0u64, l) catch { _ => fail .Changed }
+    defer std.os.close(move p) catch { _ => {} }
+    let f = open_at("${anchor(p.borrow().raw_fd())}/${split(path).1}", 0) catch { _ => fail .Path }
+    defer std.os.close(move f) catch { _ => {} }
+    let before = held(f, .Path)?
+    if !before.is_file() || before.links() != 1 || before.size() != bytes || bytes > l.file_bytes { fail .Path }
+    let b = Vec.filled<u8>(bytes + 1, 0)
+    let n = casc.store.fill(f, 0, mut b) catch { _ => fail .Path }
+    b.truncate(n)
+    if n != bytes || held(f, .Path)? != before || casc.sha256(b) != sha256 { fail .Changed }
+    h.root.guard()?
+    b
+}
+
+/// Whether a path is absolute and has only real folders, itself included.
+pub fn is_plain_folder(path: str) -> bool needs { std.os.Libc } { path.starts_with("/") && path.len() <= 4096 && real_folders(path) }
+pub fn can_open(path: str) -> bool needs { std.os.Libc } {
+    let f = open_dir(path) catch { _ => return false }
+    std.os.close(move f) catch { _ => {} }
+    true
 }

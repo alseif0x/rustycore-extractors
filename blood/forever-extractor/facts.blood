@@ -383,8 +383,14 @@ pub fn general(p: extractor.plan.Plan, output: str, expected: Option<casc.packag
 pub fn package(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>, links: bool) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
     p.validate()?
     let v = p.version()
-    if v == 14 || v == 15 || v == 18 || v == 22 || v == 23 || between(v, 28, 57) || v == 63 { fail no("blood_port_pending") }
+    if v == 14 || v == 15 || v == 18 { return compatible(p, output, expected)? }
+    if v == 22 || between(v, 28, 51) { return geometry(p, output, expected)? }
+    if v == 23 || between(v, 52, 57) || v == 63 { fail no("blood_port_pending") }
     let summary = general(p, output, expected, links)?
-    if v == 62 { fail no("blood_port_pending") }
+    if v == 62 {
+        // The general check leaves out what only the geometry's own check knows.
+        let again = geometry(p, output, .Some(summary.context))?
+        if again.inventory_sha256 != summary.inventory_sha256 { fail no("product_input_changed") }
+    }
     summary
 }

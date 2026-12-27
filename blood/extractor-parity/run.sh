@@ -31,5 +31,6 @@ packages() {
   python3 "$here/packages.py" "$1" "$checked" "$name" "$work/target/release/forever-extractor" "$work/forever-extractor" compare
 }
 for s in 1 2 3 4; do packages "$s" > "$work/packages$s.txt" & pids+=($!); done
+for s in 5 6 7 8; do GEOMETRY=1 packages "$s" > "$work/packages$s.txt" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
-tail -qn1 "$work"/{commands,packages}[1-4].txt
+tail -qn1 "$work"/commands[1-4].txt "$work"/packages[1-8].txt

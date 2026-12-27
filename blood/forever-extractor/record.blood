@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (collision_coverage.rs, driver/collision_geometry_v22.rs).
+/// Reading the binary records that go with collision geometry. All numbers
+/// are little endian, and a text has its length before it.
+namespace extractor.record
+
+/// `limit` and `schema` are the codes for what is too big and what is wrong.
+pub struct Reader { pub b: [u8], pub at: u64 = 0, pub longest: u64, pub limit: str, pub schema: str }
+
+pub fn Reader.wrong(r: Reader) -> extractor.Error { extractor.failure(r.schema) }
+pub fn Reader.over(r: Reader) -> extractor.Error { extractor.failure(r.limit) }
+
+/// Goes past `n` bytes and says where they start.
+pub fn Reader.skip(mut r: Reader, n: u64) -> u64 fails { extractor.Error } {
+    if n > r.b.len() - r.at { fail r.wrong() }
+    let start = r.at
+    r.at += n
+    start
+}
+pub fn Reader.u32(mut r: Reader) -> u32 fails { extractor.Error } {
+    let i = r.skip(4)?
+    std.bytes.load_u32_le(r.b, i)
+}
+pub fn Reader.u64(mut r: Reader) -> u64 fails { extractor.Error } {
+    let i = r.skip(8)?
+    std.bytes.load_u32_le(r.b, i).to_u64() | (std.bytes.load_u32_le(r.b, i + 4).to_u64() << 32)
+}
+/// A long number that may be at most `most`.
+pub fn Reader.up_to(mut r: Reader, most: u64) -> u64 fails { extractor.Error } {
+    let n = r.u64()?
+    if n > most { fail r.over() }
+    n
+}
+/// How many things follow.
+pub fn Reader.count(mut r: Reader, most: u64) -> u64 fails { extractor.Error } {
+    let n = r.u32()?.to_u64()
+    if n > most { fail r.over() }
+    n
+}
+pub fn Reader.byte(mut r: Reader) -> u8 fails { extractor.Error } {
+    let i = r.skip(1)?
+    r.b[i]
+}
+pub fn Reader.bit(mut r: Reader) -> bool fails { extractor.Error } {
+    let v = r.byte()?
+    if v > 1 { fail r.wrong() }
+    v == 1
+}
+pub fn Reader.text(mut r: Reader) -> str fails { extractor.Error } {
+    let n = r.count(r.longest)?
+    let i = r.skip(n)?
+    std.bytes.to_str(r.b[i..i + n]) ?? fail r.wrong()
+}
+/// The next text must be this one.
+pub fn Reader.expect(mut r: Reader, t: str) fails { extractor.Error } { if r.text()? != t { fail r.wrong() } }
+pub fn Reader.hash(mut r: Reader) -> [u8; 32] fails { extractor.Error } {
+    let i = r.skip(32)?
+    let out: [u8; 32] = [0; 32]
+    for k in 0..32u64 { out[k] = r.b[i + k] }
+    out
+}
+pub fn Reader.ids(mut r: Reader, most: u64) -> Vec<u32> fails { extractor.Error } {
+    let n = r.count(most)?
+    let out: Vec<u32> = []
+    for _ in 0..n { out.push(r.u32()?) }
+    out
+}
+/// Nothing may follow.
+pub fn Reader.end(r: Reader) fails { extractor.Error } { if r.at != r.b.len() { fail r.wrong() } }
+
+pub fn put_bit(mut o: std.bytes.Bytes, v: bool) { o.push_byte(if v { 1 } else { 0 }) }
+pub fn put_text(mut o: std.bytes.Bytes, t: str) {
+    o.push_u32_le(t.len().to_u32())
+    o.push_bytes(std.bytes.of_str(t))
+}
+pub fn put_ids(mut o: std.bytes.Bytes, v: [u32]) {
+    o.push_u32_le(v.len().to_u32())
+    for id in v { o.push_u32_le(id) }
+}
+
+/// Whether the numbers go up and none is zero.
+pub fn rising(v: [u32]) -> bool {
+    let last: u32 = 0
+    for id in v {
+        if id <= last { return false }
+        last = id
+    }
+    true
+}
+/// The same or the largest number if the sum does not fit.
+pub fn plus(a: u64, b: u64) -> u64 { if b > u64.MAX - a { u64.MAX } else { a + b } }

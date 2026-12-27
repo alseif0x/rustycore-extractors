@@ -7,6 +7,25 @@ use forever_navigation::mmap;
 use forever_vmap::{assembly, gameobject_models as lists, placement};
 use std::{fs, path::Path};
 
+/// A few maps, with parents that lend them tiles: `maps` has a line for each, with its parent and its models.
+fn world(r: &mut shapes::Dice, put: &dyn Fn(String, &[u8])) {
+    let n = r.pick(&[1usize, 2, 3, 4]); let (mut own, mut parents, mut lines) = (Vec::<Vec<Vec<u8>>>::new(), vec![], String::new());
+    for j in 0..n {
+        let parent = if j > 0 && r.chance(70) { Some(r.below(j as u64) as usize) } else { None }; parents.push(parent); let mut records = vec![]; let mut lent = vec![]; let mut models = vec![];
+        let mut at = parent; while let Some(p) = at { for b in &own[p] { if r.chance(80) { let mut b = b.clone(); b[0] |= 2; lent.push(b) } } at = parents[p] }
+        let mine = (0..r.pick(&[0, 1, 1, 2, 5])).map(|k| {
+            let at = [r.real(100., 1500.), r.real(100., 1500.), r.real(-20., 40.)]; let mut b = vec![1u8, 0]; shapes::all(&mut b, &[1000 * (j as u32 + 1) + k]);
+            shapes::all(&mut b, &at.map(f32::to_bits)); shapes::all(&mut b, &[0f32, 0., 0., 1.].map(f32::to_bits)); shapes::all(&mut b, &[at[0] - 60., at[1] - 60., at[2] - 60., at[0] + 60., at[1] + 60., at[2] + 60.].map(f32::to_bits));
+            let name = format!("FILE{:08X}.xxx", 100 + r.below(6)); shapes::all(&mut b, &[name.len() as u32]); b.extend(name.as_bytes()); b }).collect::<Vec<_>>();
+        records.extend(lent); records.extend(mine.iter().cloned()); own.push(mine); let records = records.concat();
+        let bin = placement::DirBin::parse(&records, Default::default()).unwrap(); let made = assembly::build(j as u32, &bin.records().collect::<Vec<_>>(), Default::default()).unwrap();
+        for p in bin.records() { models.push(String::from_utf8(p.name().to_vec()).unwrap()) } models.sort(); models.dedup();
+        put(format!("{j}.bin"), made.ordered_dir_bin()); put(format!("{j}.tree"), made.tree_bytes());
+        for t in made.tiles() { let stem = format!("{j}_{:02}_{:02}.vmtile", t.x(), t.y()); put(format!("{stem}idx"), t.index_bytes()); if let Some(b) = t.payload() { put(stem, b) } }
+        lines += &format!("{}\t{}\t{}\n", parent.map_or(-1, |p| p as i32), made.stats().unique_spawns, models.join(","));
+    }
+    put("maps".into(), lines.as_bytes());
+}
 pub fn pool(seed: u64, dir: &Path) {
     let mut r = shapes::Dice::new(seed); let put = |at: String, b: &[u8]| { let to = dir.join(at); fs::create_dir_all(to.parent().unwrap()).unwrap(); fs::write(to, b).unwrap() };
     for build in [70170, 70205, 70374, 70450, 71000] { for i in 0..6 { put(format!("maps/{build}/{i}"), &ground(&mut r, build, false)) } }
@@ -19,6 +38,7 @@ pub fn pool(seed: u64, dir: &Path) {
         put(format!("sets/{i}/tree"), made.tree_bytes());
         for t in made.tiles() { let stem = format!("sets/{i}/{:02}_{:02}.vmtile", t.x(), t.y()); put(format!("{stem}idx"), t.index_bytes()); if let Some(b) = t.payload() { put(stem, b) } }
     }
+    for i in 0..24 { world(&mut r, &|at, b| put(format!("worlds/{i}/{at}"), b)) }
     let none = lists::build(&[], Default::default()).unwrap(); put("dtree".into(), none.dtree_bytes());
     for i in 0..4 {
         let (v, p, l, d, n) = (1 + i, 1 + i % 2, i % 3, i, 2 * i); let mut b = vec![0u8; 100 + v * 12 + p * 32 + l * 16 + d * 12 + n * 12];
