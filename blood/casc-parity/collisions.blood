@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Places the models of a synthetic client and writes every event of the run.
+namespace casc_parity
+
+fn scope_of(n: u64, map: u32) -> casc.collision.Scope {
+    match n {
+        0 => .World, 1 => .World70374, 2 => .Map(map), 3 => .AllMaps, 4 => .AbsentWdt, 5 => .AbsentDoodad, 6 => .ManyRequests, 7 => .VacatedWmo, 8 => .EmptyWmo, 9 => .UnselectedWmo
+        10 => .FilteredWmo(.RequestHeavy), 11 => .FilteredWmo(.DependencyHeavy), 12 => .FilteredWmo(.SourceHeavy), 13 => .FilteredWmo(.ReadHeavy), 14 => .FilteredWmo(.ModelHeavy), 15 => .FilteredWmo(.SourceExpanded)
+        16 => .FilteredWmo(.ModelOutputExpanded), 17 => .FilteredWmo(.ModelBytesExpanded), 18 => .FilteredWmo(.SourceExpandedV2), 19 => .FilteredWmo(.PlacementExpanded), 20 => .FilteredWmo(.AssemblyExpanded)
+        21 => .FilteredWmo(.GameObjectExpanded), 22 => .FilteredWmo(.GameObjectMissingRootExpanded), 23 => .FilteredWmo(.GameObjectUnavailableExpanded), _ => .SchemaBound
+    }
+}
+fn source_file(mut o: std.bytes.Bytes, f: casc.collision.SourceFile) {
+    all(mut o, [f.file_data_id.to_u64(), f.bytes])
+    o.push_bytes(f.content_key)
+    let none: [u8; 4] = [0; 4]
+    o.push_bytes(f.magic ?? none)
+}
+fn model(mut o: std.bytes.Bytes, m: casc.collision.Model) {
+    all(mut o, [1, flag(m.class == casc.collision.Class.Wmo), match m.status { .Collision => 0, .NoCollision => 1, .DoodadOnly => 2, .Vacated => 3 }])
+    blob(mut o, m.file_name)
+    blob(mut o, m.raw)
+    source_file(mut o, m.source)
+    let .Some(w) = m.wmo else { return }
+    for b in w.bindings { all(mut o, [b.name_index.to_u64(), b.model]) }
+    for r in w.selection.references { o.push_u64_le(r.to_u64()) }
+    for g in w.groups { source_file(mut o, g) }
+}
+fn table_facts(mut o: std.bytes.Bytes, t: casc.collision.TableFacts, whole: bool) {
+    all(mut o, [t.file_data_id.to_u64(), t.declared_bytes, t.direct_rows, t.copy_records])
+    if whole { o.push_bytes(t.content_key); return }
+    all(mut o, [t.available_bytes, flag(t.full_ckey_verified), flag(t.encoded_key_authenticated), t.work.strict_candidate_attempts, t.work.partial_candidate_attempts, t.work.partial_encoded_bytes_read, t.declared_direct_rows, t.declared_copy_records])
+    for s in t.sections { all(mut o, [s.ordinal.to_u64(), s.declared_records.to_u64(), s.declared_copies.to_u64(), flag(s.state == db2.available.SectionState.Admitted)]) }
+}
+fn id_list(mut o: std.bytes.Bytes, l: [u32]) { o.push_u64_le(l.len()); for v in l { o.push_u64_le(v.to_u64()) } }
+
+fn collision(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, vmap.Libm } fails { Stop } {
+    let name = std.bytes.to_str(c.b[0]) ?? ""
+    let scope = scope_of(c.n[0], c.n[3].to_u32())
+    let policy = scope.policy()
+    let gate: casc.admission.Gate = match policy.target { .Legacy => .Legacy, .Build70374 => .Exact(70374), .Build70425 => .Exact(70425), .Build70450 => .Exact(70450), .SchemaBound => .SchemaBound }
+    let options = casc.store.Options { locale: .EnUs, index_layouts: [casc.index.Layout.Contiguous; 16], root_layout: layout_of(3), limits: casc.store.Limits.standard() }
+    let s = casc.store.LocalStore.open("$base/$name", options, .None, gate) catch { e => fail Stop { code: e.code() } }
+    if c.n[2] != 0 { s.enable_names(casc.names.Limits {}) catch { e => fail Stop { code: e.code() } } }
+    let l = casc.collision.Limits.of(policy.resources)
+    if c.n.len() > 4 {
+        let v = c.n[5]
+        match c.n[4] {
+            0 => l.models.max_reads = v, 1 => l.models.max_models = v, 2 => l.models.max_requests = v, 3 => l.models.max_dependency_requests = v, 4 => l.models.max_source_bytes = v, 5 => l.models.max_raw_bytes = v, 6 => l.models.max_file_bytes = v
+            7 => l.tables.max_candidates = v, 8 => l.tables.max_object_rows = v, 9 => l.tables.max_direct_rows = v, 10 => l.plan.max_maps = v, 11 => l.plan.max_depth = v, 12 => l.places.max_records = v, 13 => l.places.max_output_bytes = v, 14 => l.max_output_bytes = v, _ => l.tables.max_copy_records = v
+        }
+    }
+    let r = casc.collision.Run.new(mut s, policy, l) catch { e => fail Stop { code: e.code() } }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        match move (r.next(mut s) catch { e => fail Stop { code: e.code() } }) {
+            .Model(h) => model(mut out, r.extractor.models[h])
+            .Placements(t, b, _) => {
+                all(mut out, [2, t.map_id.to_u64(), t.original_map_id.to_u64(), flag(t.replayed)])
+                if t.tile is .Some((x, y)) { all(mut out, [x.to_u64(), y.to_u64()]) }
+                blob(mut out, b)
+            }
+            .Done => break
+        }
+    }
+    o.push_bytes(out)
+    let t = r.report
+    all(mut o, [3, t.maps, t.wdt_files, t.object_adts, t.tile_positions, t.own_tiles, t.replayed_tiles, t.empty_replays, t.cached_tiles, t.model_callbacks, t.collision_models, t.no_collision_models, t.doodad_only_models, t.model_reads, t.model_source_bytes, t.model_raw_bytes, t.placement_callbacks, t.placement_records, t.placement_bytes, t.output_bytes])
+    for f in [r.startup.facts, r.before, r.extractor.facts] { all(mut o, [f.reads, f.dependency_requests, f.source_bytes, f.raw_bytes]) }
+    all(mut o, [r.before.requests, r.extractor.facts.requests])
+    for m in r.world.maps.rows { all(mut o, [m.id.to_u64(), flag(m.parent_map_id.is_some()), (m.parent_map_id ?? 0).to_u64(), m.wdt_file_data_id.to_u64(), m.depth, flag(m.is_parent), flag(r.world.maps.contains_selected(m.id))]) }
+    let whole = policy.target == casc.collision.Target.Legacy
+    table_facts(mut o, r.world.map, whole)
+    table_facts(mut o, r.world.materials, true)
+    table_facts(mut o, r.world.types, true)
+    all(mut o, [r.world.map.materialized_rows, r.world.materials.materialized_rows, r.world.types.materialized_rows])
+    if r.startup.table is .Some(g) { if whole { table_facts(mut o, g, true) } else { table_facts(mut o, g, false) } }
+    for w in r.startup.outcomes {
+        let (kind, h): (u64, u64) = match w.outcome { .ZeroFileDataId => (0, 0), .Texture => (1, 0), .Collision(h) => (2, h), .M2NoCollision(h) => (3, h), .WmoDoodadOnly(h) => (4, h), .MissingRoot => (5, 0), .EncryptedUnavailable => (6, 0) }
+        all(mut o, [w.ordinal, w.display_id.to_u64(), w.file_data_id.to_u64(), kind, h])
+    }
+    let g = r.startup.stats
+    all(mut o, [g.direct_rows, g.copy_records, g.candidate_requests, g.zero_fdids, g.textures, g.m2_no_collision, g.wmo_doodad_only, g.collision_rows, g.encrypted_unavailable_rows])
+    blob(mut o, r.startup.lists.temp)
+    blob(mut o, r.startup.lists.dtree)
+    if whole { return }
+    for a in r.root_absent { all(mut o, [a.map_id.to_u64(), a.wdt_file_data_id.to_u64(), flag(a.encrypted)]) }
+    id_list(mut o, r.omissions.missing_m2)
+    id_list(mut o, r.omissions.missing_wmo)
+    id_list(mut o, r.omissions.empty_wmo)
+    id_list(mut o, r.omissions.unselected_wmo)
+    id_list(mut o, r.omissions.material_filtered_wmo)
+    id_list(mut o, r.startup.missing_root)
+    id_list(mut o, r.startup.encrypted_unavailable)
+    blob(mut o, std.bytes.of_str(scope.profile()))
+}

@@ -65,12 +65,12 @@ pub fn GroupContext.project_geometry(c: GroupContext, limits: Limits) -> Option<
     if g.vertex_count() > limits.max_vertices || g.index_count() > limits.max_indices || g.batch_count() > limits.max_metadata_records || g.chunk_count > limits.max_chunks { fail .Limit }
     if c.skip.is_some() { return .None }
     let selected: u64 = 0
-    for i in 0..g.triangle_count() { if g.keeps(i) { selected += 3 } }
+    for i in 0..g.triangle_count() { if g.collides(i) { selected += 3 } }
     let remaining = limits.max_projection_bytes
     charge(g.vertex_count(), 4, mut remaining)?
     let renumber = Vec.filled<u32>(g.vertex_count(), DROPPED)
     for i in 0..g.triangle_count() {
-        if g.keeps(i) { for j in 0..3u64 { renumber[g.source_index(i * 3 + j).to_u64()] = 0 } }
+        if g.collides(i) { for j in 0..3u64 { renumber[g.source_index(i * 3 + j).to_u64()] = 0 } }
     }
     let kept: u32 = 0
     for i in 0..renumber.len() {
@@ -85,7 +85,7 @@ pub fn GroupContext.project_geometry(c: GroupContext, limits: Limits) -> Option<
     for i in 0..g.batch_count() { batches.push(g.batch_value(i)) }
     for i in 0..renumber.len() { if renumber[i] != DROPPED { vertices.push_bytes(g.vertices[i * 12..i * 12 + 12]) } }
     for i in 0..g.triangle_count() {
-        if g.keeps(i) { for j in 0..3u64 { indices.push(renumber[g.source_index(i * 3 + j).to_u64()]) } }
+        if g.collides(i) { for j in 0..3u64 { indices.push(renumber[g.source_index(i * 3 + j).to_u64()]) } }
     }
     .Some(Geometry { flags: g.flags(), group_wmo_id: c.group_wmo_id, bounds: vmap.six(g.header, 12), vertices: move vertices, indices: move indices, batches: move batches })
 }

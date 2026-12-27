@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/{gameobjects,world,world/input}).
+/// The tables a collision run needs: game objects first, then maps and liquids.
+namespace casc.collision
+
+pub const GAME_OBJECTS_ID: u32 = 1_266_277
+pub const MAPS_ID: u32 = 1_349_477
+pub const MATERIALS_ID: u32 = 1_132_538
+pub const TYPES_ID: u32 = 1_371_380
+const MAX_SECTIONS: u64 = 16
+
+@derive(Copy)
+pub struct TableLimits {
+    max_db2_bytes: u64 = 16_777_216
+    max_direct_rows: u64 = 100_000
+    max_copy_records: u64 = 100_000
+    max_lookup_rows: u64 = 300_000
+    max_object_rows: u64 = 71_428
+    max_candidates: u64 = 4096
+    lists: vmap.lists.Limits = vmap.lists.Limits {}
+}
+
+pub fn TableLimits.of(r: Resources) -> TableLimits {
+    if r == Resources.DiskWorld { TableLimits { max_candidates: 71_428, lists: r.list_profile().limits() } } else { TableLimits {} }
+}
+
+fn Resources.list_profile(r: Resources) -> vmap.lists.Profile { if r == Resources.DiskWorld { .RepeatedRows } else { .Bounded } }
+
+fn TableLimits.check(l: TableLimits, r: Resources) fails { Error } {
+    let d = TableLimits.of(r)
+    if l.max_db2_bytes > d.max_db2_bytes || l.max_object_rows > d.max_object_rows || l.max_candidates > d.max_candidates || l.max_copy_records > d.max_copy_records { fail .InvalidLimits(.Startup) }
+    if l.max_direct_rows > d.max_direct_rows || l.max_lookup_rows > d.max_lookup_rows { fail .InvalidLimits(.World) }
+    r.list_profile().validate_limits(l.lists) catch { e => fail .Lists(e) }
+}
+
+/// What was read of one table.
+pub struct TableFacts {
+    file_data_id: u32
+    content_key: [u8; 16] = [0; 16]
+    declared_bytes: u64
+    available_bytes: u64
+    full_ckey_verified: bool = true
+    encoded_key_authenticated: bool = false
+    work: casc.store.Work = casc.store.Work {}
+    declared_direct_rows: u64 = 0
+    declared_copy_records: u64 = 0
+    direct_rows: u64 = 0
+    copy_records: u64 = 0
+    materialized_rows: u64 = 0
+    sections: Vec<db2.available.SectionCoverage> = []
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { ZeroFileDataId, Texture, Collision(u64), M2NoCollision(u64), WmoDoodadOnly(u64), MissingRoot, EncryptedUnavailable }
+
+@derive(Copy, Eq)
+pub struct RowOutcome { ordinal: u64, display_id: u32, file_data_id: u32, outcome: Outcome }
+
+@derive(Copy, Eq)
+pub struct StartupStats { direct_rows: u64 = 0, copy_records: u64 = 0, candidate_requests: u64 = 0, zero_fdids: u64 = 0, textures: u64 = 0, m2_no_collision: u64 = 0, wmo_doodad_only: u64 = 0, collision_rows: u64 = 0, encrypted_unavailable_rows: u64 = 0 }
+
+/// The game object models and the lists that the server loads at start.
+pub struct Startup {
+    table: Option<TableFacts>
+    outcomes: Vec<RowOutcome>
+    lists: vmap.lists.Lists
+    stats: StartupStats
+    facts: Facts
+    /// Sorted, without repeats.
+    missing_root: Vec<u32>
+    encrypted_unavailable: Vec<u32>
+}
+
+priv struct Table<T> { records: db2.sources.SourceRecords<T>, facts: TableFacts }
+
+/// Reads one whole table.
+fn Extractor.table<T: db2.sources.Project>(mut e: Extractor, mut store: casc.store.LocalStore, id: u32, catalog: db2.catalog.Catalog, l: TableLimits, rows: u64, area: Area) -> Table<T> needs { std.os.Libc } fails { Error } {
+    let f = e.file(mut store, .FileDataId(id), l.max_db2_bytes, .Db2Table)?
+    let b: [u8] = f.bytes
+    if b.len() >= 140 && vmap.word(b, 136).to_u64() > rows { fail .Limit(area) }
+    if b.len() >= 244 && vmap.word(b, 200) == 1 && vmap.word(b, 240).to_u64() > l.max_copy_records { fail .Limit(area) }
+    let records = db2.sources.read<T>(b, catalog) catch { x => fail .Db2(x) }
+    if records.direct.len() > rows || records.copies.len() > l.max_copy_records { fail .Limit(area) }
+    let facts = TableFacts { file_data_id: f.file_data_id, content_key: f.content_key, declared_bytes: b.len(), available_bytes: b.len(), direct_rows: records.direct.len(), copy_records: records.copies.len() }
+    Table<T> { records: move records, facts: move facts }
+}
+
+/// Reads what is not encrypted of one table.
+fn Extractor.partial<T: db2.sources.Project>(mut e: Extractor, mut store: casc.store.LocalStore, id: u32, t: Target, l: TableLimits, rows: u64) -> Table<T> needs { std.os.Libc } fails { Error } {
+    let most = e.budget(l.max_db2_bytes)?
+    let request = store.begin_request(.Db2Table, .Some(id))
+    let f = store.read_available(t.gate(), id, casc.store.Bounds { max_decoded: most, combined: e.limits.max_memory_bytes }) catch { x => {
+        let .Store(cause) = x else { fail .Available(x) }
+        store.record_failure(request, cause, cause is .InputChanged)
+        fail .Store(cause)
+    } }
+    let declared = f.data.backing.len()
+    if declared > most { fail .Limit(.Model) }
+    e.facts.source_bytes += declared
+    if f.word(136)? > rows { fail .Limit(.Available) }
+    let count = f.word(200)?
+    if count > MAX_SECTIONS { fail .Limit(.Available) }
+    let copies: u64 = 0
+    for i in 0..count { copies += f.word(240 + 40 * i)? }
+    if copies > l.max_copy_records { fail .Limit(.Available) }
+    let read = db2.available.read<T, casc.store.AvailableSource>(f, t.catalog()) catch { x => fail .Db2(x) }
+    let db2.available.AvailableRecords { records, sections } = move read
+    let facts = TableFacts { file_data_id: f.file_data_id, declared_bytes: declared, available_bytes: f.data.available, full_ckey_verified: f.data.full_ckey_verified, encoded_key_authenticated: f.encoded_key_authenticated, work: f.work, direct_rows: records.direct.len(), copy_records: records.copies.len() }
+    if sections.len() > MAX_SECTIONS { fail .Limit(.Available) }
+    for s in sections {
+        facts.declared_direct_rows += s.declared_records.to_u64()
+        facts.declared_copy_records += s.declared_copies.to_u64()
+    }
+    if facts.declared_direct_rows > rows || facts.declared_copy_records > l.max_copy_records { fail .Limit(.Available) }
+    facts.sections = move sections
+    Table<T> { records: move records, facts: move facts }
+}
+
+fn casc.store.AvailableSource.word(f: casc.store.AvailableSource, at: u64) -> u64 fails { Error } {
+    let b = f.data.range(at, 4) catch { _ => fail .Db2(.Bounds) }
+    vmap.word(b, 0).to_u64()
+}
+
+fn Extractor.startup(mut e: Extractor, mut store: casc.store.LocalStore, p: Policy, l: TableLimits) -> Startup needs { std.os.Libc } fails { Error } {
+    if p.game_objects == GameObjects.Excluded { return e.lists(store, p, l, .None, [], StartupStats {}, [], [])? }
+    let table = if p.target == Target.Legacy { e.table<db2.sources.GameObjectFields>(mut store, GAME_OBJECTS_ID, .Pinned, l, l.max_object_rows, .Startup)? } else { e.partial<db2.sources.GameObjectFields>(mut store, GAME_OBJECTS_ID, p.target, l, l.max_object_rows)? }
+    let Table { records, facts } = move table
+    let s = StartupStats { direct_rows: records.direct.len(), copy_records: records.copies.len() }
+    // Copied rows are not applied to this table.
+    facts.materialized_rows = s.direct_rows
+    for r in records.direct { if r.fields.file_data_id != 0 { s.candidate_requests += 1 } }
+    if s.candidate_requests > l.max_candidates { fail .Limit(.Startup) }
+    let t: Tolerance = match p.game_objects { .MayBeAbsent => .Absent, .MayBeAbsentOrEncrypted => .Encrypted, _ => .Listed }
+    let missing: Vec<u32> = []
+    let locked: Vec<u32> = []
+    let outcomes: Vec<RowOutcome> = []
+    for r in records.direct {
+        let id = r.fields.file_data_id
+        let outcome: Outcome = .ZeroFileDataId
+        if id == 0 { s.zero_fdids += 1 } else {
+            match e.game_object(mut store, id, t)? {
+                .Missing => {
+                    missing.push(id)
+                    outcome = .MissingRoot
+                }
+                .Encrypted => {
+                    locked.push(id)
+                    s.encrypted_unavailable_rows += 1
+                    outcome = .EncryptedUnavailable
+                }
+                .Texture => {
+                    s.textures += 1
+                    outcome = .Texture
+                }
+                .Model(h) => {
+                    if e.models[h].status == Status.Collision {
+                        s.collision_rows += 1
+                        outcome = .Collision(h)
+                    } else if e.models[h].class == Class.M2 {
+                        s.m2_no_collision += 1
+                        outcome = .M2NoCollision(h)
+                    } else {
+                        s.wmo_doodad_only += 1
+                        outcome = .WmoDoodadOnly(h)
+                    }
+                }
+            }
+        }
+        outcomes.push(RowOutcome { ordinal: outcomes.len(), display_id: r.id, file_data_id: id, outcome })
+    }
+    e.lists(store, p, l, .Some(move facts), move outcomes, s, distinct(move missing), distinct(move locked))?
+}
+
+/// Sorted, without repeats.
+fn distinct(move ids: Vec<u32>) -> Vec<u32> {
+    ids.sort()
+    let out: Vec<u32> = []
+    for id in ids { if out.is_empty() || out[out.len() - 1] != id { out.push(id) } }
+    out
+}
+
+fn Extractor.lists(e: Extractor, store: casc.store.LocalStore, p: Policy, l: TableLimits, move table: Option<TableFacts>, move outcomes: Vec<RowOutcome>, stats: StartupStats, move missing: Vec<u32>, move locked: Vec<u32>) -> Startup needs { std.os.Libc } fails { Error } {
+    let lists = e.model_lists(outcomes, p.resources.list_profile(), l.lists)?
+    same(store)?
+    Startup { table: move table, outcomes: move outcomes, lists: move lists, stats, facts: e.facts, missing_root: move missing, encrypted_unavailable: move locked }
+}
+
+fn Extractor.model_lists(e: Extractor, outcomes: [RowOutcome], profile: vmap.lists.Profile, l: vmap.lists.Limits) -> vmap.lists.Lists fails { Error } {
+    let rows: Vec<vmap.lists.Row> = []
+    for i in 0..outcomes.len() {
+        let .Collision(h) = outcomes[i].outcome else { continue }
+        let model: vmap.lists.RawModel = if e.models[h].class == Class.M2 { .M2(e.models[h].raw.view_of()) } else { .Wmo(e.models[h].raw.view_of()) }
+        rows.push(vmap.lists.Row { display_id: outcomes[i].display_id, name: e.models[h].file_name, model: .Some(model) })
+    }
+    if profile is .Bounded { return vmap.lists.build(rows, l) catch { x => fail .Lists(x) } }
+    let known: Vec<vmap.lists.Metadata> = []
+    for i in 0..rows.len() {
+        let .Some(m) = rows[i].model else { fail .State(.Startup) }
+        let info = match m { .M2(b) => vmap.lists.ModelInfo { class: .M2, raw_bytes: b.len() }, .Wmo(b) => vmap.lists.ModelInfo { class: .Wmo, raw_bytes: b.len() } }
+        known.push(vmap.lists.Metadata { display_id: rows[i].display_id, name: rows[i].name, model: .Some(info) })
+    }
+    let plan = vmap.lists.Plan.preflight(known, l, profile) catch { x => fail .Lists(x) }
+    let builder = vmap.lists.Builder.new(plan, known, l, profile) catch { x => fail .Lists(x) }
+    for i in 0..rows.len() { if rows[i].model is .Some(m) { builder.push(m) catch { x => fail .Lists(x) } } }
+    builder.finish() catch { x => fail .Lists(x) }
+}
+
+pub struct World { maps: Maps, map: TableFacts, materials: TableFacts, types: TableFacts }
+
+/// Reads the map list and the liquids, and plans the maps.
+fn Extractor.world(mut e: Extractor, mut store: casc.store.LocalStore, p: Policy, l: TableLimits, plan: PlanLimits) -> World needs { std.os.Libc } fails { Error } {
+    let whole = p.target == Target.Legacy
+    let table = if whole { e.table<db2.sources.VMapFields>(mut store, MAPS_ID, .Pinned, l, l.max_direct_rows, .World)? } else { e.partial<db2.sources.VMapFields>(mut store, MAPS_ID, p.target, l, l.max_direct_rows)? }
+    let Table { records, facts: map } = move table
+    let area: Area = if whole { .World } else { .Available }
+    for r in records.direct { if r.fields.name.len() > plan.max_name_bytes || r.fields.directory.len() > plan.max_name_bytes { fail .Limit(area) } }
+    let direct = records.direct.len()
+    let rows = db2.sources.vmap_maps(move records) catch { x => fail .Db2(x) }
+    if rows.len() > plan.max_rows { fail .Limit(area) }
+    map.materialized_rows = rows.len()
+    let catalog = p.target.liquid_catalog()
+    let Table { records: found, facts: materials } = e.table<db2.sources.LiquidMaterialFields>(mut store, MATERIALS_ID, catalog, l, l.max_direct_rows, .World)?
+    fits(found, l)?
+    e.liquids.materials = db2.sources.liquid_materials(found) catch { x => fail .Db2(x) }
+    materials.materialized_rows = e.liquids.materials.len()
+    let Table { records: kinds, facts: types } = e.table<db2.sources.LiquidTypeFields>(mut store, TYPES_ID, catalog, l, l.max_direct_rows, .World)?
+    fits(kinds, l)?
+    e.liquids.types = db2.sources.liquid_types(kinds) catch { x => fail .Db2(x) }
+    types.materialized_rows = e.liquids.types.len()
+    if materials.materialized_rows > l.max_lookup_rows || types.materialized_rows > l.max_lookup_rows { fail .Limit(.World) }
+    let maps = Maps.new(rows, direct, p.selection, plan)?
+    World { maps: move maps, map: move map, materials: move materials, types: move types }
+}
+
+fn fits<T>(r: db2.sources.SourceRecords<T>, l: TableLimits) fails { Error } {
+    if r.direct.len() + 2 * r.copies.len() > l.max_lookup_rows { fail .Limit(.World) }
+}

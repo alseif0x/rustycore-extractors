@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/placements).
+/// Turns the placements of one map or tile into the server's records. One
+/// session covers a whole run, because it hands out the object numbers.
+namespace casc.collision
+
+@derive(Copy)
+pub struct PlaceLimits {
+    max_models: u64 = 4096
+    max_source_requests: u64 = 1_000_000
+    max_records: u64 = 1_000_000
+    max_output_bytes: u64 = 67_108_864
+    ids: vmap.ids.Limits = vmap.ids.Limits {}
+}
+
+pub fn PlaceLimits.check(l: PlaceLimits, r: Resources) fails { Error } {
+    let d = PlaceLimits {}
+    if l.max_models > r.models().max_models || l.max_source_requests > d.max_source_requests || l.max_records > d.max_records || l.max_output_bytes > d.max_output_bytes { fail .InvalidLimits(.Placements) }
+}
+
+pub struct Places { limits: PlaceLimits, ids: vmap.ids.IdAllocator }
+
+pub fn Places.new(limits: PlaceLimits, r: Resources) -> Places fails { Error } {
+    limits.check(r)?
+    let ids = vmap.ids.IdAllocator.new(limits.ids) catch { e => fail .Ids(e) }
+    Places { limits, ids: move ids }
+}
+
+fn Places.id(mut p: Places, client: u32, doodad: u16, is_wmo: bool) -> u32 fails { Error } {
+    p.ids.assign(client, doodad, is_wmo) catch { e => fail .Ids(e) }
+}
+
+fn Places.add(p: Places, mut out: Vec<vmap.placement.Placement>, move value: vmap.placement.Placement, mut bytes: u64) fails { Error } {
+    if out.len() >= p.limits.max_records { fail .Limit(.Placements) }
+    bytes += value.encoded_len()
+    if bytes > p.limits.max_output_bytes { fail .Limit(.Placements) }
+    out.push(move value)
+}
+
+pub struct Placed { bytes: std.bytes.Bytes, records: u64 }
+
+const NO_SPAWN: vmap.wmo.DoodadSpawn = vmap.wmo.DoodadSpawn { name_index: 0, name_flags: 0, position: [0; 3], rotation: [0; 4], scale: 0, color: 0 }
+
+/// One record to make: a request with its model, or a doodad of it.
+@derive(Copy)
+priv struct Job { request: u64, model: u64, id: u32, doodad: bool, spawn: vmap.wmo.DoodadSpawn }
+
+/// Numbers every object that these requests put on the map.
+fn Places.jobs(mut p: Places, models: [Model], requests: [vmap.objects.ModelPlacement], handles: [u64]) -> Vec<Job> fails { Error } {
+    let out: Vec<Job> = []
+    for i in 0..requests.len() {
+        let h = handles[i]
+        let solid = models[h].status == Status.Collision
+        match requests[i].source {
+            .M2(s) => if solid { out.push(Job { request: i, model: h, id: p.id(s.unique_id, 0, false)?, doodad: false, spawn: NO_SPAWN }) }
+            .Wmo(s) => {
+                let .Some(parts) = models[h].wmo else { fail .DoodadBinding }
+                let root = vmap.wmo.Root.parse(parts.root, vmap.wmo.Limits {}) catch { e => fail .Wmo(e) }
+                if solid { out.push(Job { request: i, model: h, id: p.id(s.unique_id, 0, true)?, doodad: false, spawn: NO_SPAWN }) }
+                let number: u16 = 0
+                for r in parts.selection.set_references(s.doodad_set) {
+                    if number == u16.MAX { fail .DoodadCount }
+                    number += 1
+                    let .Some(spawn) = root.doodad_spawn(r.reference.to_u64()) else { fail .DoodadBinding }
+                    let .Some(child) = parts.bound(spawn.name_index) else { fail .DoodadBinding }
+                    if models[child].status != Status.Collision { fail .DoodadBinding }
+                    out.push(Job { request: i, model: child, id: p.id(s.unique_id, number, false)?, doodad: true, spawn })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `handles` names the model of each request, in the same order.
+pub fn Places.project(mut p: Places, models: [Model], requests: [vmap.objects.ModelPlacement], handles: [u64], map_id: u32) -> Placed needs { vmap.Libm } fails { Error } {
+    if requests.len() > p.limits.max_source_requests || models.len() > p.limits.max_models { fail .Limit(.Placements) }
+    let limits = vmap.placement.Limits {}
+    let jobs = p.jobs(models, requests, handles)?
+    let out: Vec<vmap.placement.Placement> = []
+    let bytes: u64 = 0
+    for i in 0..jobs.len() {
+        let context = vmap.placement.Context { map_id, original_map_id: map_id, global_wmo: requests[jobs[i].request].global_wmo }
+        let id = jobs[i].id
+        match requests[jobs[i].request].source {
+            .M2(s) => {
+                let value = vmap.placement.project_m2(s, id, models[jobs[i].model].file_name.view_of(), context, limits) catch { e => fail .Placement(e) }
+                p.add(mut out, move value, mut bytes)?
+            }
+            .Wmo(s) => {
+                let name = models[jobs[i].model].file_name.view_of()
+                if jobs[i].doodad {
+                    let value = vmap.placement.project_doodad(s, jobs[i].spawn, id, name, context, limits) catch { e => fail .Placement(e) }
+                    p.add(mut out, move value, mut bytes)?
+                } else {
+                    let value = vmap.placement.project_wmo(s, id, name, context, limits) catch { e => fail .Placement(e) }
+                    p.add(mut out, move value, mut bytes)?
+                }
+            }
+        }
+    }
+    let encoded = vmap.placement.encode(out, vmap.placement.Limits { max_bytes: p.limits.max_output_bytes, max_records: p.limits.max_records }) catch { e => fail .Placement(e) }
+    Placed { bytes: move encoded, records: out.len() }
+}
+
+/// The model bound to a doodad request. Requests are in rising order.
+fn WmoParts.bound(w: WmoParts, name_index: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = w.bindings.len()
+    while low < high {
+        let at = (low + high) / 2
+        if w.bindings[at].name_index < name_index { low = at + 1 } else { high = at }
+    }
+    if low < w.bindings.len() && w.bindings[low].name_index == name_index { .Some(w.bindings[low].model) } else { .None }
+}

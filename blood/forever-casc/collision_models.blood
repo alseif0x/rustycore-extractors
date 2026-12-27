@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision).
+/// Reads models from the client and turns them into the raw intermediate form.
+/// Each model is read once and keeps the number under which it was added.
+namespace casc.collision
+
+@derive(Copy, Eq)
+pub enum Status {
+    Collision
+    NoCollision
+    /// A WMO whose only collision is that of its doodads.
+    DoodadOnly
+    /// A WMO that ends up with nothing, for a reason that the run accepts.
+    Vacated
+}
+
+@derive(Copy, Eq)
+pub struct SourceFile { file_data_id: u32 = 0, content_key: [u8; 16] = [0; 16], bytes: u64 = 0, magic: Option<[u8; 4]> = .None }
+
+/// Links one doodad request of a WMO to its model.
+@derive(Copy, Eq)
+pub struct NameBinding { name_index: u32, model: u64 }
+
+pub struct WmoParts { root: Vec<u8>, bindings: Vec<NameBinding>, selection: vmap.wmo.Selection, groups: Vec<SourceFile> }
+
+pub struct Model {
+    class: Class
+    name: str
+    /// The same name, as the formats write it.
+    file_name: Vec<u8>
+    id: Option<u32>
+    priv canonical: str
+    priv pending: bool = true
+    status: Status = .NoCollision
+    /// The raw intermediate; empty when the model has no collision of its own.
+    raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0)
+    source: SourceFile = SourceFile {}
+    wmo: Option<WmoParts> = .None
+}
+
+/// Which liquids exist. Empty while the game object list is read.
+pub struct Liquids { materials: std.BTreeMap<u32, db2.sources.LiquidMaterialFields>, types: std.BTreeMap<u32, db2.sources.LiquidTypeFields> }
+
+impl vmap.wmo.LiquidLookup for Liquids {
+    fn material_id(s: Self, type_id: u32) -> Option<u8> {
+        let .Some(t) = s.types.get_cloned(type_id) else { return .None }
+        .Some(t.material_id)
+    }
+    fn material_flags(s: Self, material_id: u8) -> Option<u32> {
+        let .Some(m) = s.materials.get_cloned(material_id.to_u32()) else { return .None }
+        .Some(m.flags_bits)
+    }
+}
+
+/// Why a WMO may be left without output, each level adding a reason.
+@derive(Copy, Eq)
+pub enum WmoPolicy { Reject, AfterMissingM2, OrEmpty, OrUnselected, OrMaterialFiltered }
+
+fn WmoPolicy.level(p: WmoPolicy) -> u64 { match p { .Reject => 0, .AfterMissingM2 => 1, .OrEmpty => 2, .OrUnselected => 3, .OrMaterialFiltered => 4 } }
+
+/// What a run accepts as missing, and what it found missing.
+pub struct Omissions {
+    /// Whether a doodad of a WMO may be a file that the client does not list.
+    m2: bool = false
+    wmo: WmoPolicy = .Reject
+    limit: u64 = 0
+    missing_m2: Vec<u32> = []
+    missing_wmo: Vec<u32> = []
+    empty_wmo: Vec<u32> = []
+    unselected_wmo: Vec<u32> = []
+    material_filtered_wmo: Vec<u32> = []
+}
+
+fn declare(mut list: Vec<u32>, id: u32, limit: u64) fails { Error } {
+    if list.len() >= limit { fail .Limit(.Model) }
+    list.push(id)
+}
+
+fn holds(list: [u32], id: u32) -> bool {
+    for i in list { if i == id { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct Facts { requests: u64 = 0, reads: u64 = 0, dependency_requests: u64 = 0, source_bytes: u64 = 0, raw_bytes: u64 = 0 }
+
+pub struct Extractor { limits: ModelLimits, liquids: Liquids, models: Vec<Model> = [], facts: Facts = Facts {}, priv by_name: Map<str, u64> }
+
+priv enum Got { File(casc.store.VerifiedFile), Absent, Encrypted }
+
+/// How a missing file is treated. `Listed`: it is an error. `Absent`: accepted
+/// if the client lists it nowhere. `Encrypted`: accepted also if locked.
+@derive(Copy, Eq)
+priv enum Tolerance { Listed, Absent, Encrypted }
+
+pub enum GameObject { Model(u64), Texture, Missing, Encrypted }
+
+pub fn Extractor.new(store: casc.store.LocalStore, limits: ModelLimits, r: Resources) -> Extractor needs { std.os.Libc } fails { Error } {
+    limits.check(r)?
+    if store.stats.resident_bytes > limits.max_memory_bytes { fail .Limit(.Model) }
+    same(store)?
+    Extractor { limits, liquids: Liquids { materials: std.BTreeMap.new(), types: std.BTreeMap.new() }, by_name: Map.new() }
+}
+
+fn same(store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } { store.verify_unchanged() catch { e => fail .Store(e) } }
+
+fn Extractor.request(mut e: Extractor) fails { Error } {
+    if e.facts.requests >= e.limits.max_requests { fail .Limit(.Model) }
+    e.facts.requests += 1
+}
+
+/// The model that a placement asks for, read now unless it is already known.
+pub fn Extractor.placed(mut e: Extractor, mut store: casc.store.LocalStore, class: Class, input: Input, mut o: Omissions) -> u64 needs { std.os.Libc } fails { Error } {
+    e.request()?
+    e.obtain(mut store, class, input, if class == Class.M2 { .RootM2 } else { .WmoRoot }, mut o)?
+}
+
+/// The model, texture or nothing that a game object shows.
+fn Extractor.game_object(mut e: Extractor, mut store: casc.store.LocalStore, id: u32, t: Tolerance) -> GameObject needs { std.os.Libc } fails { Error } {
+    e.request()?
+    let p = prepare(.FileDataId(id), .M2)?
+    same(store)?
+    if e.by_name.lookup(p.name) is .Some(h) {
+        if e.models[h].pending { fail .Cycle }
+        if e.models[h].id != .Some(id) { fail .Alias }
+        let .Some(class) = classify(e.models[h].source.magic)? else { return .Texture }
+        if class != e.models[h].class { fail .Alias }
+        return .Model(h)
+    }
+    let kind: casc.diagnostic.Kind = if t == Tolerance.Listed { .Other } else { .GameObjectModel }
+    match move e.read(mut store, .FileDataId(id), e.limits.max_file_bytes, kind, t)? {
+        .Absent => .Missing
+        .Encrypted => .Encrypted
+        .File(f) => {
+            let .Some(class) = classify(magic(f.bytes))? else { return .Texture }
+            let h = e.insert(class, move p)?
+            let o = Omissions {}
+            e.convert(mut store, h, move f, mut o)?
+            .Model(h)
+        }
+    }
+}
+
+fn magic(b: [u8]) -> Option<[u8; 4]> { if b.len() < 4 { .None } else { .Some([b[0], b[1], b[2], b[3]]) } }
+
+fn classify(m: Option<[u8; 4]>) -> Option<Class> fails { Error } {
+    let .Some(b) = m else { fail .GameObjectMagic }
+    if b == ['R', 'E', 'V', 'M'] { return .Some(.Wmo) }
+    if b == ['M', 'D', '2', '0'] || b == ['M', 'D', '2', '1'] { return .Some(.M2) }
+    if b == ['B', 'L', 'P', '2'] { return .None }
+    fail .GameObjectMagic
+}
+
+fn Extractor.insert(mut e: Extractor, class: Class, move p: Prepared) -> u64 fails { Error } {
+    if e.models.len() >= e.limits.max_models { fail .Limit(.Model) }
+    let Prepared { id, canonical, name, .. } = move p
+    let h = e.models.len()
+    e.by_name.insert(name.clone(), h)
+    e.models.push(Model { class, file_name: std.bytes.of_str(name).view_of().to_vec(), name: move name, id, canonical: move canonical })
+    h
+}
+
+fn Extractor.obtain(mut e: Extractor, mut store: casc.store.LocalStore, class: Class, input: Input, kind: casc.diagnostic.Kind, mut o: Omissions) -> u64 needs { std.os.Libc } fails { Error } {
+    let p = prepare(input, class)?
+    same(store)?
+    if e.by_name.lookup(p.name) is .Some(h) {
+        if e.models[h].pending { fail .Cycle }
+        if e.models[h].class != class || e.models[h].id != p.id || e.models[h].canonical != p.canonical { fail .Alias }
+        return h
+    }
+    let source = p.source.clone()
+    let id = p.id
+    let h = e.insert(class, move p)?
+    let from: Input = .Name(source)
+    if id is .Some(n) { from = .FileDataId(n) }
+    let f = e.file(mut store, from, e.limits.max_file_bytes, kind)?
+    e.convert(mut store, h, move f, mut o)?
+    h
+}
+
+/// Reads a file that must be there.
+fn Extractor.file(mut e: Extractor, mut store: casc.store.LocalStore, input: Input, cap: u64, kind: casc.diagnostic.Kind) -> casc.store.VerifiedFile needs { std.os.Libc } fails { Error } {
+    match move e.read(mut store, input, cap, kind, .Listed)? {
+        .File(f) => move f
+        _ => fail .Store(.MissingFile)
+    }
+}
+
+/// Counts one read and says how many bytes it may return.
+fn Extractor.budget(mut e: Extractor, cap: u64) -> u64 fails { Error } {
+    if e.facts.reads >= e.limits.max_reads { fail .Limit(.Model) }
+    let most = std.num.min(std.num.min(cap, e.limits.max_file_bytes), e.limits.max_source_bytes - e.facts.source_bytes)
+    if most == 0 { fail .Limit(.Model) }
+    e.facts.reads += 1
+    most
+}
+
+fn Extractor.read(mut e: Extractor, mut store: casc.store.LocalStore, input: Input, cap: u64, kind: casc.diagnostic.Kind, t: Tolerance) -> Got needs { std.os.Libc } fails { Error } {
+    let most = e.budget(cap)?
+    let id: Option<u32> = if input is .FileDataId(n) { .Some(n) } else { .None }
+    let request = store.begin_request(kind, id)
+    let bounds = casc.store.Bounds { max_decoded: most, combined: e.limits.max_memory_bytes, strict: t == Tolerance.Encrypted }
+    let result = match input {
+        .FileDataId(n) => try store.read_file(n, bounds)
+        .Name(n) => try store.read_name(n, bounds)
+    }
+    match move result {
+        .Ok(f) => {
+            if f.bytes.len() > most { fail .Limit(.Model) }
+            e.facts.source_bytes += f.bytes.len()
+            .File(move f)
+        }
+        .Err(cause) => {
+            let locked = false
+            let accepted = false
+            if t != Tolerance.Listed && cause is .MissingFile { accepted = true }
+            if t == Tolerance.Encrypted && cause is .NoLocalEncoding(f) {
+                locked = f.only_encrypted()
+                accepted = locked
+            }
+            let failure: casc.store.Error = cause
+            if accepted && id is .Some(n) {
+                match try store.root_has_no_rows(n) {
+                    .Ok(true) => {
+                        store.record_absence(request)
+                        return .Absent
+                    }
+                    .Ok(false) => if locked { return .Encrypted }
+                    .Err(x) => failure = x
+                }
+            }
+            store.record_failure(request, failure, failure is .InputChanged)
+            fail .Store(failure)
+        }
+    }
+}
+
+fn Extractor.raw_room(e: Extractor, most: u64) -> u64 { std.num.min(most, e.limits.max_raw_bytes - e.facts.raw_bytes) }
+
+fn Extractor.convert(mut e: Extractor, mut store: casc.store.LocalStore, h: u64, move f: casc.store.VerifiedFile, mut o: Omissions) needs { std.os.Libc } fails { Error } {
+    e.models[h].source = SourceFile { file_data_id: f.file_data_id, content_key: f.content_key, bytes: f.bytes.len(), magic: magic(f.bytes) }
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    if e.models[h].class == Class.M2 { e.convert_m2(h, bytes)? } else { e.convert_wmo(mut store, h, move bytes, mut o)? }
+    e.models[h].pending = false
+}
+
+fn Extractor.convert_m2(mut e: Extractor, h: u64, b: [u8]) fails { Error } {
+    let found = vmap.M2Collision.parse(b, e.limits.m2) catch { x => fail .M2(x) }
+    let .Some(m) = found else { return }
+    let raw = m.write_raw(e.raw_room(vmap.MAX_RAW_BYTES)) catch { x => fail .M2(x) }
+    vmap.RawM2.parse(raw, vmap.Limits {}) catch { x => fail .M2(x) }
+    e.facts.raw_bytes += raw.len()
+    e.models[h].status = .Collision
+    e.models[h].raw = move raw
+}
+
+/// What a WMO without output was made of.
+@derive(Copy)
+priv struct Shape {
+    /// A group in use refers to a doodad that is missing.
+    omitted_used: bool = false
+    /// Only groups that are left out have triangles.
+    unselected: bool = false
+    /// Groups in use have triangles, but none that takes part in collision.
+    filtered: bool = false
+    /// No group has triangles or liquid.
+    empty: bool = true
+}
+
+fn Extractor.convert_wmo(mut e: Extractor, mut store: casc.store.LocalStore, h: u64, move bytes: Vec<u8>, mut o: Omissions) needs { std.os.Libc } fails { Error } {
+    let root = vmap.wmo.Root.parse(bytes, e.limits.wmo) catch { x => fail .Wmo(x) }
+    let bindings: Vec<NameBinding> = []
+    let valid: Vec<u32> = []
+    let omitted: Vec<u32> = []
+    for r in vmap.wmo.requests(root) {
+        if e.facts.dependency_requests >= e.limits.max_dependency_requests { fail .Limit(.Model) }
+        e.facts.dependency_requests += 1
+        let input: Input = match r.target { .FileDataId(id) => .FileDataId(id), .Name(n) => .Name(n) }
+        if o.m2 && input is .FileDataId(id) {
+            if e.unlisted(mut store, id)? {
+                if !holds(o.missing_m2, id) { declare(mut o.missing_m2, id, std.num.min(o.limit, e.limits.max_models))? }
+                omitted.push(r.name_index)
+                continue
+            }
+        }
+        // Doodads are M2 files, which have no omissions of their own.
+        let own = Omissions {}
+        let child = e.obtain(mut store, .M2, input, .Child, mut own)?
+        bindings.push(NameBinding { name_index: r.name_index, model: child })
+        if e.models[child].status == Status.Collision { valid.push(r.name_index) }
+    }
+    let files: Vec<casc.store.VerifiedFile> = []
+    let sources: Vec<SourceFile> = []
+    for id in root.detailed_group_ids() {
+        let f = e.file(mut store, .FileDataId(id), e.limits.max_file_bytes, .WmoGroup)?
+        sources.push(SourceFile { file_data_id: f.file_data_id, content_key: f.content_key, bytes: f.bytes.len(), magic: magic(f.bytes) })
+        files.push(move f)
+    }
+    let selection = e.build_wmo(h, root, files, bindings.len(), valid, omitted, mut o)?
+    e.models[h].wmo = .Some(WmoParts { root: move bytes, bindings: move bindings, selection: move selection, groups: move sources })
+}
+
+/// Converts a WMO whose parts were all read, and settles its status.
+fn Extractor.build_wmo(mut e: Extractor, h: u64, root: vmap.wmo.Root, files: [casc.store.VerifiedFile], bound: u64, valid: [u32], omitted: [u32], mut o: Omissions) -> vmap.wmo.Selection fails { Error } {
+    let own = e.limits.wmo
+    let groups: Vec<vmap.wmo.GroupInput> = []
+    for i in 0..files.len() {
+        let group = vmap.wmo.Group.parse(files[i].bytes.view_of(), own) catch { x => fail .Wmo(x) }
+        groups.push(vmap.wmo.GroupInput { file_data_id: files[i].file_data_id, group })
+    }
+    let selection = vmap.wmo.resolve_doodads(root, groups, valid, e.limits.wmo) catch { x => fail .Wmo(x) }
+    let shape = e.shape(root, groups, omitted, o.wmo)?
+    let limits = vmap.wmo.ConversionLimits { source: e.limits.wmo, max_raw_bytes: e.raw_room(vmap.wmo.MAX_RAW_BYTES) }
+    let made = vmap.wmo.convert<Liquids>(root, groups, e.liquids, limits) catch { x => fail .Wmo(x) }
+    let status: Status = .Collision
+    match selection.outcome(made.is_some()) {
+        .Ok => {}
+        .OkNoCollision => status = .DoodadOnly
+        .FailedNoCollision => {
+            let .Some(id) = e.models[h].id else { fail .NoCollision }
+            if bound != 0 || root.doodad_set_count() == 0 { fail .NoCollision }
+            let level = o.wmo.level()
+            let most = std.num.min(o.limit, e.limits.max_models)
+            let whole = omitted.is_empty()
+            if level >= 1 && shape.omitted_used { declare(mut o.missing_wmo, id, most)? }
+            else if level >= 2 && whole && shape.empty { declare(mut o.empty_wmo, id, most)? }
+            else if level >= 3 && whole && shape.unselected { declare(mut o.unselected_wmo, id, most)? }
+            else if level >= 4 && whole && shape.filtered { declare(mut o.material_filtered_wmo, id, most)? }
+            else { fail .NoCollision }
+            status = .Vacated
+        }
+    }
+    if move made is .Some(m) {
+        let vmap.wmo.ConvertedWmo { bytes: raw, .. } = move m
+        e.facts.raw_bytes += raw.len()
+        e.models[h].raw = move raw
+    }
+    e.models[h].status = status
+    selection
+}
+
+/// Whether the client does not list this doodad at all.
+fn Extractor.unlisted(e: Extractor, mut store: casc.store.LocalStore, id: u32) -> bool needs { std.os.Libc } fails { Error } {
+    prepare(.FileDataId(id), .M2)?
+    let request = store.begin_request(.Child, .Some(id))
+    let absent = store.root_has_no_rows(id) catch { x => {
+        store.record_failure(request, x, x is .InputChanged)
+        fail .Store(x)
+    } }
+    if absent { store.record_absence(request) }
+    absent
+}
+
+fn Extractor.shape(e: Extractor, root: vmap.wmo.Root, groups: [vmap.wmo.GroupInput], omitted: [u32], policy: WmoPolicy) -> Shape fails { Error } {
+    let s = Shape {}
+    for i in groups {
+        let g = i.group
+        if g.triangle_count() != 0 || g.index_count() != 0 || g.vertex_count() != 0 || g.batch_count() != 0 || g.liquid.is_some() { s.empty = false }
+    }
+    if policy.level() < 3 && (omitted.is_empty() || root.doodad_set_count() == 0) { return s }
+    let selected = false
+    let skipped = false
+    let plain = true
+    for c in vmap.wmo.resolve_contexts(root, groups, e.limits.wmo) catch { x => fail .Wmo(x) } {
+        let g = c.group
+        if g.liquid.is_some() { plain = false }
+        if c.skip.is_none() {
+            for i in 0..g.reference_count() {
+                if root.doodad_spawn(g.reference(i).to_u64()) is .Some(d) { if holds(omitted, d.name_index) { s.omitted_used = true } }
+            }
+        }
+        if g.triangle_count() == 0 || g.index_count() == 0 || g.vertex_count() == 0 { continue }
+        if c.skip.is_some() {
+            skipped = true
+            continue
+        }
+        selected = true
+        for i in 0..g.triangle_count() { if g.collides(i) { plain = false } }
+    }
+    if root.doodad_set_count() == 0 { s.omitted_used = false }
+    s.unselected = skipped && !selected
+    s.filtered = selected && !skipped && plain
+    s
+}

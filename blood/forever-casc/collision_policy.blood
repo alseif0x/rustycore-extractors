@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/{target,geometry,available_70374}).
+/// The kinds of collision run, each with its name, its build and what it accepts.
+namespace casc.collision
+
+/// The build a run is for. `Legacy` reads every table whole.
+@derive(Copy, Eq)
+pub enum Target { Legacy, Build70374, Build70425, Build70450, SchemaBound }
+
+fn Target.catalog(t: Target) -> db2.catalog.Catalog {
+    match t { .Legacy => .Pinned, .Build70374 => .Build70374, .Build70425 => .Build70425, .Build70450 => .Build70450, .SchemaBound => .Build70862 }
+}
+
+/// Build 70374 reads its liquid tables with the first schema.
+fn Target.liquid_catalog(t: Target) -> db2.catalog.Catalog { if t == Target.Build70374 { .Pinned } else { t.catalog() } }
+
+fn Target.gate(t: Target) -> casc.admission.Gate {
+    match t { .Legacy => .Legacy, .Build70374 => .Exact(70374), .Build70425 => .Exact(70425), .Build70450 => .Exact(70450), .SchemaBound => .SchemaBound }
+}
+
+/// Where the game object models come from, and which may be missing.
+@derive(Copy, Eq)
+pub enum GameObjects { Excluded, Listed, MayBeAbsent, MayBeAbsentOrEncrypted }
+
+/// The runs of the released profiles. Each accepts a little more than the one
+/// before it, and none counts as another.
+@derive(Copy, Eq)
+pub enum Scope {
+    /// Every map, for the first builds.
+    World
+    World70374
+    Map(u32)
+    AllMaps
+    AbsentWdt
+    AbsentDoodad
+    ManyRequests
+    VacatedWmo
+    EmptyWmo
+    UnselectedWmo
+    /// Accepts every kind of WMO without output, with these resources.
+    FilteredWmo(Resources)
+    SchemaBound
+}
+
+@derive(Copy, Eq)
+pub struct Policy {
+    target: Target = .Build70450
+    selection: MapSelection = .All
+    game_objects: GameObjects = .Excluded
+    absent_wdt: bool = false
+    absent_m2: bool = false
+    wmo: WmoPolicy = .Reject
+    resources: Resources = .Bounded
+}
+
+pub fn Scope.policy(s: Scope) -> Policy {
+    let p = Policy {}
+    let level: u64 = 0
+    match s {
+        .World => { p.target = .Legacy; p.game_objects = .Listed }
+        .World70374 => { p.target = .Build70374; p.game_objects = .Listed }
+        .Map(id) => p.selection = .MapAndAncestors(id)
+        .AllMaps => {}
+        .AbsentWdt => level = 1
+        .AbsentDoodad => level = 2
+        .ManyRequests => level = 3
+        .VacatedWmo => { level = 3; p.wmo = .AfterMissingM2 }
+        .EmptyWmo => { level = 3; p.wmo = .OrEmpty }
+        .UnselectedWmo => { level = 3; p.wmo = .OrUnselected }
+        .FilteredWmo(r) => { level = 3; p.wmo = .OrMaterialFiltered; p.resources = r }
+        .SchemaBound => { level = 3; p.wmo = .OrMaterialFiltered; p.resources = .GameObjectUnavailableExpanded; p.target = .SchemaBound }
+    }
+    p.absent_wdt = level >= 1
+    p.absent_m2 = level >= 2
+    if level == 3 && p.resources == Resources.Bounded { p.resources = .RequestHeavy }
+    match p.resources {
+        .GameObjectExpanded => p.game_objects = .Listed
+        .GameObjectMissingRootExpanded => p.game_objects = .MayBeAbsent
+        .GameObjectUnavailableExpanded => p.game_objects = .MayBeAbsentOrEncrypted
+        _ => {}
+    }
+    p
+}
+
+pub fn Scope.profile(s: Scope) -> str {
+    let name = match s {
+        .World => return ""
+        .World70374 => return "linux70374-disabled-key-available-collision-world-v1"
+        .SchemaBound => return "linux-schema70862-available-map-gameobject-root-encrypted-unavailable-geometry-v1"
+        .Map(_) => "selected-map-geometry"
+        .AllMaps => "available-map-geometry"
+        .AbsentWdt => "available-map-root-omissions"
+        .AbsentDoodad => "available-map-model-root-omissions"
+        .ManyRequests => "available-map-model-root-omissions-request-capacity"
+        .VacatedWmo => "available-vacated-wmo"
+        .EmptyWmo => "available-empty-wmo"
+        .UnselectedWmo => "available-unselected-wmo"
+        .FilteredWmo(r) => {
+            let kind = match r {
+                .DependencyHeavy => "dependency-heavy-"
+                .SourceHeavy => "source-heavy-"
+                .ReadHeavy => "read-heavy-"
+                .ModelHeavy => "model-heavy-"
+                .SourceExpanded => "source-expanded-"
+                .ModelOutputExpanded => "model-output-expanded-"
+                .ModelBytesExpanded => "model-bytes-expanded-"
+                .SourceExpandedV2 => "source-expanded-v2-"
+                .PlacementExpanded => "placement-expanded-"
+                .AssemblyExpanded => "assembly-expanded-"
+                .GameObjectExpanded => "gameobject-expanded-"
+                .GameObjectMissingRootExpanded => "gameobject-missing-root-"
+                .GameObjectUnavailableExpanded => "gameobject-root-encrypted-unavailable-"
+                _ => ""
+            }
+            "available-${kind}material-filtered-wmo"
+        }
+    }
+    "linux70450-$name-collision-v1"
+}

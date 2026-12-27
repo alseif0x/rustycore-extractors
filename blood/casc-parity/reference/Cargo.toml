@@ -6,4 +6,5 @@ edition = "2024"
 forever-casc = { path = "../../../crates/forever-casc" }
 forever-db2 = { path = "../../../crates/forever-db2" }
 forever-terrain = { path = "../../../crates/forever-terrain" }
+forever-vmap = { path = "../../../crates/forever-vmap" }
 [workspace]

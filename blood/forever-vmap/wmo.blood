@@ -379,7 +379,7 @@ pub fn Group.source_index(g: Group, i: u64) -> u32 {
 
 /// Whether a triangle takes part in collision.
 @inline
-fn Group.keeps(g: Group, triangle: u64) -> bool {
+pub fn Group.collides(g: Group, triangle: u64) -> bool {
     let at = triangle * g.material_width
     let flags = if g.material_width == 4 { vmap.half(g.materials, at) } else { g.materials[at].to_u16() }
     flags & 0x08 != 0 || (flags & 0x20 != 0 && flags & 0x04 == 0)

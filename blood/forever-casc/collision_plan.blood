@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/plan, collision/world topology).
+/// Which maps are read, in what order, and which tiles a map has.
+namespace casc.collision
+
+pub const MAX_MAPS: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum MapSelection { All, MapAndAncestors(u32) }
+
+@derive(Copy, Eq)
+pub struct PlanLimits {
+    max_rows: u64 = 200_000
+    max_maps: u64 = MAX_MAPS
+    max_depth: u64 = 1024
+    max_name_bytes: u64 = 1024
+    max_memory_bytes: u64 = 67_108_864
+    max_wdt_bytes: u64 = 67_108_864
+    max_wdt_chunks: u64 = 4096
+    max_domain_maps: u64 = 1024
+}
+
+pub fn PlanLimits.check(l: PlanLimits) fails { Error } {
+    let d = PlanLimits {}
+    if l.max_rows > d.max_rows || l.max_maps > d.max_maps || l.max_depth > d.max_depth || l.max_name_bytes > d.max_name_bytes || l.max_memory_bytes > d.max_memory_bytes || l.max_wdt_bytes > d.max_wdt_bytes || l.max_wdt_chunks > d.max_wdt_chunks || l.max_domain_maps > d.max_domain_maps { fail .InvalidLimits(.Plan) }
+}
+
+/// One row of the map list, with its place among its parents.
+@derive(Copy, Eq)
+pub struct MapEntry { id: u32, parent_map_id: Option<u32>, wdt_file_data_id: u32, ordinal: u64, depth: u64 = 0, is_parent: bool = false, parent: Option<u64> = .None }
+
+pub fn MapEntry.active(m: MapEntry) -> bool { m.wdt_file_data_id != 0 }
+
+/// `preload` and `processing` hold row numbers: file order, and parents first.
+pub struct Maps { rows: Vec<MapEntry>, directories: Vec<str>, by_id: Map<u32, u64>, preload: Vec<u64>, processing: Vec<u64>, direct_rows: u64, selection: MapSelection, name_limit: u64 }
+
+pub fn Maps.new(rows: [db2.sources.DirectRecord<db2.sources.VMapFields>], direct: u64, selection: MapSelection, l: PlanLimits) -> Maps fails { Error } {
+    l.check()?
+    if rows.len() > l.max_rows { fail .Limit(.Plan) }
+    let active: u64 = 0
+    for r in rows { if r.fields.wdt_file_data_id != 0 { active += 1 } }
+    if active > l.max_maps { fail .Limit(.Plan) }
+    let m = Maps { rows: [], directories: [], by_id: Map.new(), preload: [], processing: [], direct_rows: direct, selection, name_limit: l.max_name_bytes }
+    for r in rows {
+        if m.by_id.lookup(r.id).is_some() { fail .DuplicateId }
+        m.by_id.insert(r.id, m.rows.len())
+        let parent: Option<u32> = if r.fields.parent_map_id < 0 { .None } else { .Some(r.fields.parent_map_id.to_u32()) }
+        m.rows.push(MapEntry { id: r.id, parent_map_id: parent, wdt_file_data_id: (r.fields.wdt_file_data_id.to_i64() & 0xFFFF_FFFF).to_u32(), ordinal: m.rows.len() })
+        m.directories.push(r.fields.directory.clone())
+    }
+    for i in 0..m.rows.len() {
+        let .Some(id) = m.rows[i].parent_map_id else { continue }
+        let .Some(p) = m.by_id.lookup(id) else { fail .MissingParent }
+        if p >= direct { fail .CopiedParent }
+        m.rows[i].parent = .Some(p)
+        m.rows[p].is_parent = true
+    }
+    m.depths(l.max_depth)?
+    match selection {
+        .All => { for r in m.rows { if r.active() { m.preload.push(r.ordinal) } } }
+        .MapAndAncestors(id) => {
+            let at = m.by_id.lookup(id)
+            if at.is_none() { fail .UnknownMap }
+            while at is .Some(i) {
+                if i >= direct { fail .CopiedSelection }
+                if !m.rows[i].active() { fail .InactiveMap }
+                if m.preload.len() == l.max_domain_maps { fail .Limit(.Plan) }
+                m.preload.push(i)
+                at = m.rows[i].parent
+            }
+            m.preload.sort()
+        }
+    }
+    let order: Vec<(u64, u64)> = []
+    for i in m.preload { order.push((m.rows[i].depth, i)) }
+    order.sort()
+    for (_, i) in order { m.processing.push(i) }
+    m
+}
+
+fn Maps.depths(mut m: Maps, max: u64) fails { Error } {
+    let most = std.num.min(m.rows.len(), max + 1)
+    // 0: not seen, 1: on the current path, 2: known.
+    let state = Vec.filled<u8>(m.rows.len(), 0)
+    let path: Vec<u64> = []
+    for start in 0..m.rows.len() {
+        let at: Option<u64> = .Some(start)
+        while at is .Some(i) {
+            if state[i] == 2 { break }
+            if state[i] == 1 { fail .ParentCycle }
+            if path.len() == most { fail .Depth }
+            state[i] = 1
+            path.push(i)
+            at = m.rows[i].parent
+        }
+        while !path.is_empty() {
+            let i = path[path.len() - 1]
+            path.truncate(path.len() - 1)
+            let depth: u64 = 0
+            if m.rows[i].parent is .Some(p) { depth = m.rows[p].depth + 1 }
+            if depth > max { fail .Depth }
+            m.rows[i].depth = depth
+            state[i] = 2
+        }
+    }
+}
+
+pub fn Maps.get(m: Maps, id: u32) -> Option<MapEntry> {
+    let .Some(i) = m.by_id.lookup(id) else { return .None }
+    .Some(m.rows[i])
+}
+
+/// Whether the run covers this map.
+pub fn Maps.contains_selected(m: Maps, id: u32) -> bool {
+    let .Some(i) = m.by_id.lookup(id) else { return false }
+    for p in m.preload { if p == i { return true } }
+    false
+}
+
+/// The parent whose tiles fill the gaps of this map. It must have its own WDT.
+fn Maps.fallback(m: Maps, map: u64) -> Option<u64> fails { Error } {
+    let .Some(p) = m.rows[map].parent else { return .None }
+    if !m.rows[p].active() { fail .ParentUnavailable }
+    .Some(p)
+}
+
+/// The placements, tile table and file numbers of one WDT.
+pub struct Wdt { globals: vmap.objects.Objects, main: Option<[u8]>, maid: Option<[u8]>, flags: u32, present: u64, digits: u64 }
+
+pub fn Wdt.parse(b: [u8], l: PlanLimits) -> Wdt fails { Error } {
+    l.check()?
+    let globals = vmap.objects.Objects.parse_wdt(b, vmap.objects.Limits { max_input_bytes: l.max_wdt_bytes, max_chunks: l.max_wdt_chunks, max_name_bytes: l.max_name_bytes, max_memory_bytes: l.max_memory_bytes }) catch { e => fail .Objects(e) }
+    let w = Wdt { globals: move globals, main: .None, maid: .None, flags: 0, present: 0, digits: 0 }
+    let at: u64 = 0
+    // The parser above already checked every chunk and size.
+    while at < b.len() {
+        let end = at + 8 + vmap.word(b, at + 4).to_u64()
+        let tag = b[at..at + 4]
+        if tag == b"DHPM" { w.flags = vmap.word(b, at + 8) }
+        if tag == b"NIAM" { w.main = .Some(b[at + 8..end]) }
+        if tag == b"DIAM" { w.maid = .Some(b[at + 8..end]) }
+        at = end
+    }
+    if w.main is .Some(main) {
+        for y in 0..64u64 {
+            for x in 0..64u64 {
+                if vmap.word(main, (y * 64 + x) * 8) & 1 != 0 {
+                    w.present += 1
+                    w.digits = std.num.max(w.digits, (if x < 10 { 1 } else { 2 }) + (if y < 10 { 1 } else { 2 }))
+                }
+            }
+        }
+    }
+    if w.by_id() && w.present != 0 && w.maid.is_none() { fail .MissingFileIds }
+    w
+}
+
+fn Wdt.by_id(w: Wdt) -> bool { w.flags & 0x200 != 0 }
+
+/// Refuses a directory from which no tile name can be made.
+fn Wdt.check_tiles(w: Wdt, directory: str, name_limit: u64, l: PlanLimits) fails { Error } {
+    if w.by_id() || w.present == 0 { return }
+    let d = std.bytes.of_str(directory)
+    for b in d.view_of() { if b == 0 || b > 127 { fail .DirectoryName } }
+    if d.len() * 2 + 23 + w.digits > std.num.min(l.max_name_bytes, name_limit) { fail .Limit(.Plan) }
+}
+
+pub enum TileTarget { FileDataId(u32), Name(str) }
+pub struct Tile { x: u8, y: u8, target: TileTarget }
+
+/// The tiles with placements, by column and then row.
+fn Wdt.tiles(w: Wdt, directory: str) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let .Some(main) = w.main else { return out }
+    for x in 0..64u64 {
+        for y in 0..64u64 {
+            let cell = y * 64 + x
+            if vmap.word(main, cell * 8) & 1 == 0 { continue }
+            let target: TileTarget = .Name("World\\Maps\\$directory\\${directory}_${x}_${y}_obj0.adt")
+            if w.by_id() {
+                let .Some(maid) = w.maid else { break }
+                target = .FileDataId(vmap.word(maid, cell * 32 + 4))
+            }
+            out.push(Tile { x: x.to_u8(), y: y.to_u8(), target: move target })
+        }
+    }
+    out
+}

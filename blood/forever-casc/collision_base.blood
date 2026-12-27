@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision, collision/{names,resources}).
+/// Errors, limits and output names shared by the collision extraction.
+///
+/// The Rust crate also keeps an exact ledger of every byte it holds. This port
+/// does not: each count and size below is still bounded, and no output file
+/// ever carried the ledger, but a run may stop at a memory limit elsewhere.
+namespace casc.collision
+
+const MIB: u64 = 1_048_576
+const MANY: u64 = 16_000_000
+
+/// The part of the extraction that a common error belongs to.
+@derive(Copy, Eq)
+pub enum Area { Model, Plan, Run, World, Startup, Available, Placements, Assembly }
+
+fn Area.word(a: Area, what: str) -> str {
+    match a {
+        .Model => "collision_$what"
+        .Plan => "collision_plan_$what"
+        .Run => "collision_run_$what"
+        .World => "collision_world_$what"
+        .Startup => "gameobject_startup_$what"
+        .Available => "available_collision_$what"
+        .Placements => "collision_placements_$what"
+        .Assembly => "collision_assembly_$what"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLimits(Area)
+    Limit(Area)
+    State(Area)
+    Name
+    GroupName
+    Alias
+    Cycle
+    NoCollision
+    GameObjectMagic
+    DuplicateId
+    MissingParent
+    CopiedParent
+    CopiedSelection
+    ParentCycle
+    Depth
+    UnknownMap
+    ParentUnavailable
+    InactiveMap
+    MissingFileIds
+    DirectoryName
+    DoodadBinding
+    DoodadCount
+    Inventory
+    ModelBinding
+    ModelClass
+    MissingAncestor
+    Store(casc.store.Error)
+    Available(casc.store.AvailableError)
+    M2(vmap.Error)
+    Wmo(vmap.wmo.Error)
+    Db2(db2.RecordError)
+    Objects(vmap.objects.Error)
+    Placement(vmap.placement.Error)
+    Bounds(vmap.placement.BoundsError)
+    Ids(vmap.ids.Error)
+    Lists(vmap.lists.Error)
+    Assembly(vmap.assembly.Error)
+    Vmo(vmap.vmo.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits(a) => a.word("invalid_limits")
+        .Limit(a) => a.word("policy_limit")
+        .State(a) => if a == Area.Model { "collision_invalid_state" } else { a.word("state") }
+        .Name => "collision_invalid_name"
+        .GroupName => "collision_group_name"
+        .Alias => "collision_output_alias"
+        .Cycle => "collision_cycle"
+        .NoCollision => "collision_no_valid_collision"
+        .GameObjectMagic => "collision_gameobject_magic"
+        .DuplicateId => "collision_plan_duplicate_id"
+        .MissingParent => "collision_plan_missing_parent"
+        .CopiedParent => "collision_plan_copied_parent"
+        .CopiedSelection => "collision_plan_copied_selection"
+        .ParentCycle => "collision_plan_parent_cycle"
+        .Depth => "collision_plan_parent_depth"
+        .UnknownMap => "collision_plan_unknown_map"
+        .ParentUnavailable => "collision_plan_parent_unavailable"
+        .InactiveMap => "collision_plan_inactive_map"
+        .MissingFileIds => "collision_plan_missing_maid"
+        .DirectoryName => "collision_plan_logical_name"
+        .DoodadBinding => "collision_placements_binding"
+        .DoodadCount => "collision_placements_doodad_count"
+        .Inventory => "collision_assembly_inventory"
+        .ModelBinding => "collision_assembly_model_binding"
+        .ModelClass => "collision_assembly_model_class"
+        .MissingAncestor => "collision_assembly_missing_ancestor_payload"
+        .Store(x) => x.code()
+        .Available(x) => x.code()
+        .M2(x) => x.code()
+        .Wmo(x) => x.code()
+        .Db2(x) => x.code()
+        .Objects(x) => x.code()
+        .Placement(x) => x.code()
+        .Bounds(x) => x.code()
+        .Ids(x) => x.code()
+        .Lists(x) => x.code()
+        .Assembly(x) => x.code()
+        .Vmo(x) => x.code()
+    }
+}
+
+/// What the model extractor may read and keep in one run.
+@derive(Copy, Eq)
+pub struct ModelLimits {
+    max_file_bytes: u64 = 67_108_864
+    max_reads: u64 = 4096
+    max_models: u64 = 4096
+    max_requests: u64 = 4096
+    max_dependency_requests: u64 = 4096
+    max_source_bytes: u64 = 268_435_456
+    max_raw_bytes: u64 = 268_435_456
+    max_memory_bytes: u64 = 1_073_741_824
+    m2: vmap.Limits = vmap.Limits {}
+    wmo: vmap.wmo.Limits = vmap.wmo.Limits {}
+}
+
+/// How much one run may use. From `RequestHeavy` on, each profile keeps the
+/// larger bounds of those before it. `DiskWorld` stands apart.
+@derive(Copy, Eq)
+pub enum Resources {
+    Bounded, DiskWorld, RequestHeavy, DependencyHeavy, SourceHeavy, ReadHeavy, ModelHeavy, SourceExpanded, ModelOutputExpanded, ModelBytesExpanded
+    SourceExpandedV2, PlacementExpanded, AssemblyExpanded, GameObjectExpanded, GameObjectMissingRootExpanded, GameObjectUnavailableExpanded
+}
+
+fn Resources.rank(r: Resources) -> u64 {
+    match r {
+        .Bounded => 0, .DiskWorld => 0, .RequestHeavy => 1, .DependencyHeavy => 2, .SourceHeavy => 3, .ReadHeavy => 4, .ModelHeavy => 5, .SourceExpanded => 6
+        .ModelOutputExpanded => 7, .ModelBytesExpanded => 8, .SourceExpandedV2 => 9, .PlacementExpanded => 10, .AssemblyExpanded => 11
+        .GameObjectExpanded => 12, .GameObjectMissingRootExpanded => 13, .GameObjectUnavailableExpanded => 14
+    }
+}
+
+pub fn Resources.id(r: Resources) -> str {
+    let name = match r {
+        .Bounded => "bounded"
+        .DiskWorld => "disk-world"
+        .RequestHeavy => "request-heavy"
+        .DependencyHeavy => "dependency-heavy"
+        .SourceHeavy => "source-heavy"
+        .ReadHeavy => "read-heavy"
+        .ModelHeavy => "model-heavy"
+        .SourceExpanded => "source-expanded"
+        .ModelOutputExpanded => "model-output-expanded"
+        .ModelBytesExpanded => "model-bytes-expanded"
+        .SourceExpandedV2 => return "linux-collision-source-expanded-resources-v2"
+        .PlacementExpanded => "placement-expanded"
+        .AssemblyExpanded => "assembly-expanded"
+        .GameObjectExpanded => "gameobject-expanded"
+        .GameObjectMissingRootExpanded => "gameobject-missing-root-expanded"
+        .GameObjectUnavailableExpanded => "gameobject-root-encrypted-unavailable-expanded"
+    }
+    "linux-collision-$name-resources-v1"
+}
+
+pub fn Resources.model_heavy(r: Resources) -> bool { r.rank() >= 5 }
+
+pub fn Resources.models(r: Resources) -> ModelLimits {
+    let l = ModelLimits {}
+    if r == Resources.DiskWorld {
+        l.max_reads = 1_000_000
+        l.max_models = 65_536
+        l.max_requests = MANY
+        l.max_dependency_requests = MANY
+        l.max_source_bytes = 256 * MIB * MIB
+        l.max_raw_bytes = 65_536 * MIB
+    }
+    let n = r.rank()
+    if n >= 1 { l.max_requests = MANY }
+    if n >= 2 { l.max_dependency_requests = MANY }
+    if n >= 3 { l.max_source_bytes = 512 * MIB }
+    if n >= 4 { l.max_reads = 1_000_000 }
+    if n >= 5 { l.max_models = 65_536 }
+    if n >= 6 { l.max_source_bytes = 1024 * MIB }
+    if n >= 9 { l.max_source_bytes = 2048 * MIB }
+    l
+}
+
+fn ModelLimits.check(l: ModelLimits, r: Resources) fails { Error } {
+    let d = r.models()
+    let over = l.max_file_bytes > d.max_file_bytes || l.max_reads > d.max_reads || l.max_models > d.max_models || l.max_requests > d.max_requests || l.max_dependency_requests > d.max_dependency_requests || l.max_source_bytes > d.max_source_bytes || l.max_raw_bytes > d.max_raw_bytes || l.max_memory_bytes > d.max_memory_bytes
+    if over { fail .InvalidLimits(.Model) }
+    l.m2.validate() catch { _ => fail .InvalidLimits(.Model) }
+    l.wmo.validate() catch { _ => fail .InvalidLimits(.Model) }
+}
+
+@derive(Copy, Eq)
+pub enum Class { M2, Wmo }
+
+@derive(Copy)
+pub enum Input { FileDataId(u32), Name([u8]) }
+
+/// A request with the name that its output file gets.
+pub struct Prepared { id: Option<u32>, source: Vec<u8>, canonical: str, name: str }
+
+/// File numbers become `FILE%08X.xxx`. Names keep their last part, in the
+/// capital letters that the server's own tools use.
+pub fn prepare(input: Input, class: Class) -> Prepared fails { Error } {
+    let p = match input {
+        .FileDataId(id) => {
+            let name = file_name(id)?
+            Prepared { id: .Some(id), source: [], canonical: "", name: move name }
+        }
+        .Name(n) => named(n, class)?
+    }
+    if class == Class.Wmo {
+        let b = std.bytes.of_str(p.name).view_of()
+        let at = b.len()
+        while at > 0 && b[at - 1] != '_' { at -= 1 }
+        if at > 0 && at + 3 <= b.len() && digit(b[at]) && digit(b[at + 1]) && digit(b[at + 2]) { fail .GroupName }
+    }
+    p
+}
+
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn small(b: u8) -> bool { b >= 'a' && b <= 'z' }
+fn large(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+pub fn file_name(id: u32) -> str fails { Error } {
+    if id == 0 || id == u32.MAX { fail .Name }
+    let out = b"FILE".to_vec()
+    let digits: [u8] = b"0123456789ABCDEF"
+    for i in 0..8u32 { out.push(digits[((id >> (28 - i * 4)) & 15).to_u64()]) }
+    out.append_copy(b".xxx".to_vec())
+    std.bytes.to_str(out) ?? ""
+}
+
+fn named(n: [u8], class: Class) -> Prepared fails { Error } {
+    if n.is_empty() || n.len() > 1024 { fail .Name }
+    for b in n { if b == 0 || b > 127 { fail .Name } }
+    let source = n.to_vec()
+    if class == Class.M2 {
+        if n.len() < 4 { fail .Name }
+        let tail = (std.bytes.to_str(n[n.len() - 4..]) ?? "").lower()
+        if tail == ".mdx" || tail == ".mdl" {
+            source[n.len() - 2] = '2'
+            source.truncate(n.len() - 1)
+        }
+    }
+    let canonical: Vec<u8> = []
+    let at: u64 = 0
+    for i in 0..source.len() {
+        let b = source[i]
+        if b == '/' || b == '\\' { at = i + 1 }
+        canonical.push(if b == '/' { '\\' } else if small(b) { b - 32 } else { b })
+    }
+    if at == source.len() { fail .Name }
+    let name: Vec<u8> = []
+    for i in at..source.len() { name.push(source[i]) }
+    capitals(mut name)
+    Prepared { id: .None, source: move source, canonical: std.bytes.to_str(canonical) ?? "", name: std.bytes.to_str(name) ?? "" }
+}
+
+/// Small letters, with a capital after anything that is not a letter. The
+/// first character never changes.
+fn capitals(mut n: Vec<u8>) {
+    if n.len() >= 4 && n.view_of()[..4] == b"FILE" { return }
+    let i = n.len() - 1
+    while i > 0 && n[i] != '.' {
+        if large(n[i]) { n[i] += 32 }
+        i -= 1
+    }
+    while i > 0 {
+        let inside = small(n[i - 1]) || large(n[i - 1])
+        if large(n[i]) && inside { n[i] += 32 } else if small(n[i]) && !inside { n[i] -= 32 } else if n[i] == ' ' { n[i] = '_' }
+        i -= 1
+    }
+}

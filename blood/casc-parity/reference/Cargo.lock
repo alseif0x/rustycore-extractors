@@ -15,6 +15,7 @@ dependencies = [
  "forever-casc",
  "forever-db2",
  "forever-terrain",
+ "forever-vmap",
 ]
 
 [[package]]

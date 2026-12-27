@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/run/shared).
+/// Reads every wanted map and tile. The caller asks for the next event, which
+/// is a new model or the placements of one map or tile. A map also gets the
+/// tiles of its parent where it has none of its own.
+namespace casc.collision
+
+const CELLS: u64 = 4096
+const MAX_WDT_MEMORY: u64 = 268_435_456
+
+@derive(Copy)
+pub struct Limits {
+    models: ModelLimits = ModelLimits {}
+    tables: TableLimits = TableLimits {}
+    plan: PlanLimits = PlanLimits {}
+    places: PlaceLimits = PlaceLimits {}
+    max_maps: u64 = MAX_MAPS
+    max_tile_positions: u64 = 16_777_216
+    max_output_bytes: u64 = u64.MAX
+}
+
+/// The ceilings of a policy, which are also its defaults.
+pub fn Limits.of(r: Resources) -> Limits {
+    Limits { models: r.models(), tables: TableLimits.of(r), places: PlaceLimits { max_models: r.models().max_models } }
+}
+
+@derive(Copy, Eq)
+pub struct Context { map_id: u32, original_map_id: u32, tile: Option<(u8, u8)> = .None, replayed: bool = false }
+
+@derive(Copy, Eq)
+pub struct RootAbsent { map_id: u32, wdt_file_data_id: u32, encrypted: bool }
+
+@derive(Copy)
+pub struct Report {
+    maps: u64 = 0
+    wdt_files: u64 = 0
+    object_adts: u64 = 0
+    tile_positions: u64 = 0
+    own_tiles: u64 = 0
+    replayed_tiles: u64 = 0
+    empty_replays: u64 = 0
+    cached_tiles: u64 = 0
+    model_callbacks: u64 = 0
+    collision_models: u64 = 0
+    no_collision_models: u64 = 0
+    doodad_only_models: u64 = 0
+    model_reads: u64 = 0
+    model_source_bytes: u64 = 0
+    model_raw_bytes: u64 = 0
+    placement_callbacks: u64 = 0
+    placement_records: u64 = 0
+    placement_bytes: u64 = 0
+    output_bytes: u64 = 0
+}
+
+pub enum Event {
+    /// A model was read; it is `extractor.models[n]`.
+    Model(u64)
+    /// The placement records of a map or tile, and how many they are.
+    Placements(Context, std.bytes.Bytes, u64)
+    Done
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Start, Globals, NextMap, Cells, Finish, Finished }
+
+priv struct Batch { context: Context, bytes: std.bytes.Bytes, records: u64 }
+
+pub struct Run {
+    policy: Policy
+    limits: Limits
+    extractor: Extractor
+    startup: Startup
+    world: World
+    report: Report = Report {}
+    omissions: Omissions
+    root_absent: Vec<RootAbsent> = []
+    before: Facts
+    priv places: Places
+    /// One entry per map of `world.maps.preload`.
+    priv wdts: Vec<Option<Vec<u8>>> = []
+    priv caches: Vec<Map<u64, vmap.placement.Cached>> = []
+    priv emitted: u64 = 0
+    priv batch: Option<Batch> = .None
+    priv stage: Stage = .Globals
+    priv at: u64 = 0
+    priv tiles: Vec<Tile> = []
+    priv tile: u64 = 0
+    priv cell: u64 = 0
+}
+
+/// Reads the tables, the game object models and the WDT of every map.
+pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits) -> Run needs { std.os.Libc } fails { Error } {
+    if policy.target != Target.Legacy { store.check_available(policy.target.gate(), store.build.build) catch { x => {
+        let .Store(cause) = x else { fail .Available(x) }
+        fail .Store(cause)
+    } } }
+    store.set_phase(.Startup)
+    limits.tables.check(policy.resources)?
+    let e = Extractor.new(store, limits.models, policy.resources)?
+    let startup = e.startup(mut store, policy, limits.tables)?
+    limits.places.check(policy.resources)?
+    let world = e.world(mut store, policy, limits.tables, limits.plan)?
+    same(store)?
+    let count = world.maps.preload.len()
+    if count > limits.max_maps || count * CELLS > limits.max_tile_positions { fail .Limit(.Run) }
+    let places = Places.new(limits.places, policy.resources)?
+    let o = Omissions { m2: policy.absent_m2, wmo: policy.wmo, limit: std.num.min(std.num.min(limits.places.max_models, limits.models.max_models), 4096) }
+    let before = e.facts
+    let r = Run { policy, limits, extractor: move e, startup: move startup, world: move world, omissions: move o, before, places: move places }
+    r.report.maps = count
+    r.report.tile_positions = count * CELLS
+    r.read_wdts(mut store)?
+    r
+}
+
+fn Run.read_wdts(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
+    store.set_phase(.Placements)
+    let t: Tolerance = if !r.policy.absent_wdt { .Listed } else if casc.admission.is_schema_bound_build(store.build.build) { .Encrypted } else { .Absent }
+    let used: u64 = 0
+    for i in 0..r.world.maps.preload.len() {
+        let m = r.world.maps.rows[r.world.maps.preload[i]]
+        prepare(.FileDataId(m.wdt_file_data_id), .M2)?
+        r.caches.push(Map.new())
+        match move r.extractor.read(mut store, .FileDataId(m.wdt_file_data_id), std.num.min(r.limits.plan.max_wdt_bytes, MAX_WDT_MEMORY - used), .Wdt, t)? {
+            .File(f) => {
+                let casc.store.VerifiedFile { bytes, .. } = move f
+                used += bytes.len()
+                r.report.wdt_files += 1
+                r.wdts.push(.Some(move bytes))
+            }
+            .Absent => {
+                r.root_absent.push(RootAbsent { map_id: m.id, wdt_file_data_id: m.wdt_file_data_id, encrypted: false })
+                r.wdts.push(.None)
+            }
+            .Encrypted => {
+                r.root_absent.push(RootAbsent { map_id: m.id, wdt_file_data_id: m.wdt_file_data_id, encrypted: true })
+                r.wdts.push(.None)
+            }
+        }
+    }
+}
+
+/// Runs up to the next event. After a failure the run cannot go on.
+pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { std.os.Libc, vmap.Libm } fails { Error } {
+    while true {
+        if r.emitted < r.extractor.models.len() { return .Model(r.count_model()?) }
+        if r.batch.is_some() {
+            let taken: Option<Batch> = .None
+            std.mem.swap(mut taken, mut r.batch)
+            if move taken is .Some(b) {
+                let Batch { context, bytes, records } = move b
+                r.output(bytes.len())?
+                r.report.placement_callbacks += 1
+                r.report.placement_records += records
+                r.report.placement_bytes += bytes.len()
+                return .Placements(context, move bytes, records)
+            }
+        }
+        match r.stage {
+            .Globals => r.next_global(mut store)?
+            .NextMap => r.next_map()?
+            .Cells => r.next_cell(mut store)?
+            .Finish => {
+                same(store)?
+                r.close()?
+                return .Done
+            }
+            _ => fail .State(.Run)
+        }
+    }
+    fail .State(.Run)
+}
+
+fn Run.count_model(mut r: Run) -> u64 fails { Error } {
+    let h = r.emitted
+    let bytes = r.extractor.models[h].raw.len()
+    r.output(bytes)?
+    r.emitted += 1
+    r.report.model_callbacks += 1
+    r.report.model_raw_bytes += bytes
+    match r.extractor.models[h].status {
+        .Collision => r.report.collision_models += 1
+        .DoodadOnly => r.report.doodad_only_models += 1
+        _ => r.report.no_collision_models += 1
+    }
+    h
+}
+
+fn Run.output(mut r: Run, bytes: u64) fails { Error } {
+    if bytes > r.limits.max_output_bytes - r.report.output_bytes { fail .Limit(.Run) }
+    r.report.output_bytes += bytes
+}
+
+fn Run.next_global(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc, vmap.Libm } fails { Error } {
+    if r.at == r.wdts.len() {
+        r.at = 0
+        r.stage = .NextMap
+        return
+    }
+    let i = r.at
+    r.at += 1
+    if r.wdts[i].is_none() { return }
+    let m = r.world.maps.preload[i]
+    let taken: Option<Vec<u8>> = .None
+    std.mem.swap(mut taken, mut r.wdts[i])
+    let .Some(bytes) = taken else { return }
+    let w = Wdt.parse(bytes, r.limits.plan)?
+    w.check_tiles(r.world.maps.directories[m], r.world.maps.name_limit, r.limits.plan)?
+    let id = r.world.maps.rows[m].id
+    let b = r.project(mut store, w.globals.requests, Context { map_id: id, original_map_id: id })?
+    r.batch = .Some(move b)
+    std.mem.swap(mut taken, mut r.wdts[i])
+}
+
+/// Reads the models of these requests and makes their records.
+fn Run.project(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.objects.ModelPlacement], context: Context) -> Batch needs { std.os.Libc, vmap.Libm } fails { Error } {
+    store.set_phase(.Models)
+    let before = r.extractor.facts
+    let handles: Vec<u64> = []
+    for q in requests {
+        let input: Input = match q.target { .FileDataId(id) => .FileDataId(id), .Name(n) => .Name(n) }
+        let class: Class = if q.source is .M2(_) { .M2 } else { .Wmo }
+        handles.push(r.extractor.placed(mut store, class, input, mut r.omissions)?)
+    }
+    r.report.model_reads += r.extractor.facts.reads - before.reads
+    r.report.model_source_bytes += r.extractor.facts.source_bytes - before.source_bytes
+    let Placed { bytes, records } = r.places.project(r.extractor.models, requests, handles, context.map_id)?
+    Batch { context, bytes: move bytes, records }
+}
+
+fn Run.next_map(mut r: Run) fails { Error } {
+    if r.at == r.world.maps.processing.len() {
+        r.stage = .Finish
+        return
+    }
+    let m = r.world.maps.processing[r.at]
+    let i = r.loaded(m)?
+    let .Some(bytes) = r.wdts[i] else {
+        r.at += 1
+        return
+    }
+    let w = Wdt.parse(bytes, r.limits.plan)?
+    r.tiles = w.tiles(r.world.maps.directories[m])
+    r.tile = 0
+    r.cell = 0
+    r.stage = .Cells
+}
+
+/// Where a map stands in `preload`.
+fn Run.loaded(r: Run, map: u64) -> u64 fails { Error } {
+    for i in 0..r.world.maps.preload.len() { if r.world.maps.preload[i] == map { return i } }
+    fail .State(.Run)
+}
+
+/// Goes on to the next cell of the map that yields records.
+fn Run.next_cell(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc, vmap.Libm } fails { Error } {
+    let m = r.world.maps.processing[r.at]
+    let id = r.world.maps.rows[m].id
+    let own = CELLS
+    if r.tile < r.tiles.len() { own = r.tiles[r.tile].x.to_u64() * 64 + r.tiles[r.tile].y.to_u64() }
+    if r.cell < own {
+        if r.world.maps.fallback(m)? is .Some(p) {
+            let parent = r.loaded(p)?
+            let from = r.world.maps.rows[p].id
+            while r.cell < own {
+                let cell = r.cell
+                r.cell += 1
+                if !r.caches[parent].contains(cell) { continue }
+                r.batch = .Some(r.replay(parent, cell, id, from)?)
+                return
+            }
+        }
+        r.cell = own
+    }
+    if own == CELLS {
+        r.at += 1
+        r.stage = .NextMap
+        return
+    }
+    store.set_phase(.Placements)
+    let (x, y) = (r.tiles[r.tile].x, r.tiles[r.tile].y)
+    let f = r.read_tile(mut store)?
+    r.report.object_adts += 1
+    let objects = vmap.objects.Objects.parse_adt(f.bytes, vmap.objects.Limits {}) catch { e => fail .Objects(e) }
+    let b = r.project(mut store, objects.requests, Context { map_id: id, original_map_id: id, tile: .Some((x, y)) })?
+    r.report.own_tiles += 1
+    if r.world.maps.rows[m].is_parent {
+        let kept = vmap.placement.Cached.from_bytes(b.bytes, vmap.placement.CacheLimits {}) catch { e => fail .Placement(e) }
+        let here = r.loaded(m)?
+        r.caches[here].insert(own, move kept)
+        r.report.cached_tiles += 1
+    }
+    r.batch = .Some(move b)
+    r.tile += 1
+    r.cell = own + 1
+}
+
+fn Run.read_tile(mut r: Run, mut store: casc.store.LocalStore) -> casc.store.VerifiedFile needs { std.os.Libc } fails { Error } {
+    let most = vmap.objects.MAX_INPUT_BYTES
+    match r.tiles[r.tile].target {
+        .FileDataId(id) => {
+            prepare(.FileDataId(id), .M2)?
+            r.extractor.file(mut store, .FileDataId(id), most, .TileAdt)?
+        }
+        .Name(n) => {
+            let name = std.bytes.of_str(n).view_of().to_vec()
+            r.extractor.file(mut store, .Name(name), most, .TileAdt)?
+        }
+    }
+}
+
+fn Run.replay(mut r: Run, parent: u64, cell: u64, map_id: u32, from: u32) -> Batch fails { Error } {
+    let kept = r.caches[parent].get(cell) catch { _ => fail .State(.Run) }
+    let bytes = kept.replay(map_id, from, vmap.placement.CacheLimits {}) catch { e => fail .Placement(e) }
+    let records = kept.records
+    r.report.replayed_tiles += 1
+    if records == 0 { r.report.empty_replays += 1 }
+    Batch { context: Context { map_id, original_map_id: from, tile: .Some(((cell / 64).to_u8(), (cell % 64).to_u8())), replayed: true }, bytes: move bytes, records }
+}
+
+/// Sorts what was missing. No file may be missing for two reasons.
+fn Run.close(mut r: Run) fails { Error } {
+    r.stage = .Finished
+    r.omissions.missing_m2.sort()
+    r.omissions.missing_wmo.sort()
+    r.omissions.empty_wmo.sort()
+    r.omissions.unselected_wmo.sort()
+    r.omissions.material_filtered_wmo.sort()
+    if r.policy.wmo.level() < 3 { return }
+    let all: Vec<u32> = []
+    all.append_copy(r.omissions.missing_m2.clone())
+    all.append_copy(r.omissions.missing_wmo.clone())
+    all.append_copy(r.omissions.empty_wmo.clone())
+    all.append_copy(r.omissions.unselected_wmo.clone())
+    all.append_copy(r.omissions.material_filtered_wmo.clone())
+    let count = all.len()
+    if distinct(move all).len() != count { fail .State(.Run) }
+}
