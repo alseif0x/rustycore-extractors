@@ -16,7 +16,7 @@ a new comparison run.
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
 | `forever-navigation` | `forever-navigation` | ported; synthetic comparison identical |
-| `forever-extractor` | `forever-extractor` | plans ported; synthetic comparison identical; checks, runs and commands pending |
+| `forever-extractor` | `forever-extractor` | plans, options and reports ported; synthetic comparison identical; checks and runs pending |
 
 ```bash
 cd blood && blood check && blood test && blood lint

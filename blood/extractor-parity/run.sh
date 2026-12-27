@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Builds both sides and compares them byte for byte: run.sh NEW_WORK_DIR [CASES_PER_SEED]
-# Builds and output stay in NEW_WORK_DIR.
+# Builds and output stay in NEW_WORK_DIR. The programs only see synthetic files.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); mkdir "$1"; work=$(cd "$1" && pwd); count=${2:-3000}
 (cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target") & rust=$!
-(cd "$here/.." && blood build extractor_parity.main -o "$work/blood")
-wait "$rust"
+(cd "$here/../../crates" && cargo build --quiet --release --offline --locked -p forever-extractor --bin forever-extractor --target-dir "$work/target") & program=$!
+(cd "$here/.." && blood build extractor_parity.main -o "$work/blood" && blood build extractor_cli.main -o "$work/forever-extractor")
+wait "$rust"; wait "$program"
 reference="$work/target/release/extractor-parity"
 seed() {
   local name="$work/$1$2"
@@ -17,3 +18,8 @@ seed() {
 pids=(); for s in 1 2 3 4 5 6 7 8; do seed plans "$s" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
 echo "identical: $((count * 8)) plans"
+pids=(); for s in 1 2 3 4; do
+  python3 "$here/commands.py" "$work/target/release/forever-extractor" "$work/forever-extractor" "$work/plans$s.in" "$work/commands$s" "$s" "$count" > "$work/commands$s.txt" & pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+tail -qn1 "$work"/commands[1-4].txt

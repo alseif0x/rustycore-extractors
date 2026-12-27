@@ -1,2 +1,2 @@
 /// The Blood port of the extractor, one package per Rust crate.
-Workspace { members: ["forever-terrain", "forever-platform", "forever-db2", "forever-vmap", "forever-casc", "forever-navigation", "db2-inspect", "terrain-parity", "db2-parity", "vmap-parity", "casc-parity", "navigation-parity", "casc-tools", "forever-extractor", "extractor-parity"], toolchain: "0.0.24" }
+Workspace { members: ["forever-terrain", "forever-platform", "forever-db2", "forever-vmap", "forever-casc", "forever-navigation", "db2-inspect", "terrain-parity", "db2-parity", "vmap-parity", "casc-parity", "navigation-parity", "casc-tools", "forever-extractor", "forever-extractor-cli", "extractor-parity"], toolchain: "0.0.24" }

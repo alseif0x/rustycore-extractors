@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (main.rs).
+/// What a command says about a plan and about a checked package. The order of
+/// the entries is part of the output.
+namespace extractor.report
+
+fn entry(key: str, value: str) -> str { ",\"$key\":\"$value\"" }
+fn count(key: str, value: u64) -> str { ",\"$key\":$value" }
+fn between(v: u8, a: u8, b: u8) -> bool { v >= a && v <= b }
+
+const AVAILABLE: str = "all-available-maps"
+const DERIVED: str = "independently_derived"
+const REPORTED: str = "producer_reported"
+const LIQUIDS: str = "LiquidMaterial+LiquidType_complete"
+const PER_TABLE: str = "per-table-including-Map"
+
+/// The budget that a version with available geometry runs with.
+fn resources(v: u8) -> casc.collision.Resources {
+    match v {
+        37 => .DependencyHeavy
+        38 => .SourceHeavy
+        39 => .ReadHeavy
+        40 => .ModelHeavy
+        41 => .SourceExpanded
+        42 => .ModelOutputExpanded
+        43 => .ModelBytesExpanded
+        44 => .SourceExpandedV2
+        45 => .PlacementExpanded
+        46 => .AssemblyExpanded
+        47 => .GameObjectExpanded
+        48 => .GameObjectMissingRootExpanded
+        49 | 50 | 51 => .GameObjectUnavailableExpanded
+        _ => .RequestHeavy
+    }
+}
+
+fn limits(v: u8) -> str {
+    let l = resources(v).models()
+    let out = ""
+    if v >= 41 { out.push(count("source_bytes_max", l.max_source_bytes)) }
+    if v >= 43 { out.push(count("model_bytes_max", 536_870_912)) }
+    if v >= 45 {
+        out.push(count("placement_bytes_max", 268_435_456))
+        out.push(count("placement_bytes_max_per_map", 67_108_864))
+    }
+    if v >= 40 { out.push(count("models_max", l.max_models)) }
+    if v >= 39 { out.push(count("reads_max", l.max_reads)) }
+    if v >= 45 {
+        out.push(count("request_calls_max", l.max_requests))
+        out.push(count("dependency_requests_max", l.max_dependency_requests))
+        out.push(count("raw_bytes_max", l.max_raw_bytes))
+    }
+    out
+}
+
+/// Versions 28 to 49.
+fn geometry(v: u8, named: bool) -> str {
+    let out = limits(v)
+    if v >= 32 { out.push(entry("resource_profile", resources(v).id())) }
+    let name = extractor.plan.series(v) ?? (if v == 28 { "authenticated-selected-map-geometry" } else { "available-map-geometry" })
+    out.push(entry("collision_source_profile", "linux70450-$name-v1"))
+    if extractor.plan.geometry(v) is .Some(g) { out.push(entry("coverage_profile", g.coverage)) }
+    let derived = DERIVED
+    if v == 48 { derived = "map_godi_domain_and_geometry_independently_derived_except_producer_reported_gameobject_root_absence" }
+    if v == 49 { derived = "map_godi_domain_and_geometry_independently_derived_except_producer_reported_gameobject_absences" }
+    out.push(entry("coverage_authentication", derived))
+    if v >= 30 { out.push(entry("root_absence_authentication", REPORTED)) }
+    if v >= 31 { out.push(entry("model_absence_authentication", REPORTED)) }
+    if v >= 33 { out.push(entry("wmo_absence_authentication", REPORTED)) }
+    if v >= 36 { out.push(entry("material_filtered_wmo_authentication", REPORTED)) }
+    out.push(entry("source_authentication_flags", REPORTED))
+    out.push(entry("map_source_scope", if v >= 30 { "available_sections+vmap_materialization+root_absence_declared" } else { "available_sections+vmap_materialization" }))
+    if v >= 47 {
+        if extractor.plan.geometry(v) is .Some(g) { out.push(entry("model_source_scope", g.models)) }
+    } else if v >= 31 {
+        let models = "wmo-doodad-m2-fdid-root-absence-declared"
+        if v >= 33 { models.push("+vacated-wmo-declared") }
+        if v >= 34 { models.push("+empty-wmo-declared") }
+        if v >= 35 { models.push("+unselected-wmo-declared") }
+        if v >= 36 { models.push("+material-filtered-wmo-declared") }
+        out.push(entry("model_source_scope", models))
+    }
+    out.push(entry("liquid_sources", LIQUIDS))
+    out.push(entry("liquid_object_scope", "out_of_scope"))
+    if v >= 47 {
+        out.push(entry("gameobject_model_tree", "vmaps/GameObjectModels.dtree"))
+        out.push(entry("gameobject_tree_encoding", "VMAP_4.E"))
+    }
+    out.push(",\"complete_global_map_coverage_claim\":false")
+    if v >= 30 { out.push(",\"complete_vmap_component\":false") }
+    out.push(entry("partial_db2_declarations", PER_TABLE))
+    if v >= 46 { out.push(count("assembled_domain_bytes_max", 268_435_456)) }
+    if v >= 47 {
+        out.push(entry("completion", "linux70450-available-$name-collision-v1"))
+        let n = verification(v, false)
+        if named { out.push(entry("verification_profile", n.profile)) }
+        out.push(entry("verification_scope", n.scope))
+    }
+    if v == 48 { out.push(entry("gameobject_root_absence_authentication", REPORTED)) }
+    if v == 49 { out.push(entry("gameobject_absence_authentication", "producer_reported_outcomes")) }
+    if v >= 48 { out.push(count("gameobject_missing_root_max", 4096)) }
+    if v == 49 { out.push(count("gameobject_encrypted_unavailable_max", 4096)) }
+    out
+}
+
+/// Versions 50 and 51, whose liquid objects come whole from the client.
+fn liquid_objects(v: u8, named: bool) -> str {
+    let older = v == 50
+    let n = verification(v, false)
+    let out = limits(v)
+    out.push(count("assembled_domain_bytes_max", 268_435_456))
+    out.push(entry("resource_profile", resources(v).id()))
+    if extractor.plan.geometry(v) is .Some(g) {
+        out.push(entry("collision_source_profile", g.product))
+        out.push(entry("coverage_profile", g.coverage))
+    }
+    out.push(entry("codec_profile", if older { "linux70450-liquid-object-complete-source-v1" } else { "linux70450-db2-terrain-liquid-vmap-geometry-v1" }))
+    out.push(entry("domain_profile", if older { "liquid-object-complete-source-v1" } else { "db2-terrain-liquid-vmap-available-map-domain-v1" }))
+    if named { out.push(entry("verification_profile", n.profile)) }
+    out.push(entry("verification_scope", n.scope))
+    out.push(entry("coverage_authentication", "map_godi_domain_and_geometry_independently_derived;liquid_object_source_facts_bound_to_sealed_db2"))
+    out.push(entry("map_source_scope", "available_sections+vmap_materialization+root_absence_declared"))
+    out.push(entry("liquid_sources", LIQUIDS))
+    out.push(entry("liquid_object_scope", "complete_source"))
+    out.push(",\"complete_global_map_coverage_claim\":false,\"complete_vmap_component\":false")
+    out.push(entry("partial_db2_declarations", if older { PER_TABLE } else { "GameObjectDisplayInfo+Map-only" }))
+    out
+}
+
+const PART_OF_WORLD: str = ",\"whole_client_map_coverage\":false"
+
+fn terrain(v: u8) -> str {
+    let source = match v {
+        12 => "linux70374-full-maps-available-map"
+        13 => "linux70374-compatible-full-maps-available-map"
+        20 => "linux70450-compatible-full-maps-available-map"
+        24 => "linux70450-authenticated-available-map-terrain"
+        25 => "linux70450-authenticated-available-map-terrain-partial-map"
+        27 => "linux70450-partial-catalog-authenticated-map-terrain"
+        61 | 62 => "linux-schema70862-authenticated-available-map-terrain"
+        _ => return ""
+    }
+    let out = entry("terrain_source_profile", "$source-v1")
+    if v <= 20 {
+        out.push(entry("coverage_authentication", REPORTED))
+        if v >= 13 { out.push(entry("omission_policy", "missing-file-only")) }
+        out.push(PART_OF_WORLD)
+        return out
+    }
+    if v == 62 {
+        out.push(entry("collision_source_profile", "linux-schema70862-available-map-geometry-v1"))
+        out.push(collision_domain(v))
+    }
+    out.push(entry("verification_coverage_authentication", DERIVED))
+    if v <= 25 { out.push(",\"db2_output\":[\"Map\"]") }
+    if v == 62 { out.push(entry("wdt_availability", REPORTED)) }
+    if v >= 25 { out.push(entry("partial_encrypted_sections", "declared-skip")) }
+    if v >= 27 { out.push(entry("partial_db2_declarations", PER_TABLE)) }
+    out.push(PART_OF_WORLD)
+    out
+}
+
+fn collision_domain(v: u8) -> str {
+    let out = entry("collision_domain", AVAILABLE)
+    if between(v, 29, 46) {
+        out.push(entry("gameobject_scope", "excluded_by_profile"))
+        out.push(entry("model_scope", "placement_only"))
+    } else if extractor.plan.geometry(v) is .Some(g) {
+        out.push(entry("gameobject_scope", g.objects))
+        out.push(entry("model_scope", g.models))
+    }
+    out
+}
+
+/// Which maps the plan covers.
+fn domain(p: extractor.plan.Plan, v: u8) -> str {
+    if between(v, 29, 50) { return collision_domain(v) }
+    let compatible = v == 14 || v == 15 || v == 18
+    let .Some(id) = p.map_domain else { return if compatible { entry("collision_domain", AVAILABLE) } else { "" } }
+    if compatible { return "${entry("collision_domain", "map-and-ancestors")}${count("requested_map", id.to_u64())}" }
+    if v == 22 || v == 28 { return "${entry("collision_domain", "selected-map-and-active-ancestors")}${count("requested_map", id.to_u64())}${entry("gameobject_scope", "excluded_by_profile")}${entry("model_scope", "placement_only")}" }
+    "${entry("map_domain", extractor.plan.MAP_DOMAIN_PROFILE)}${count("requested_map", id.to_u64())}${entry("gameobject_scope", extractor.plan.GAMEOBJECT_SCOPE_PROFILE)}${entry("placement_ids", extractor.plan.PLACEMENT_ID_DOMAIN_PROFILE)}"
+}
+
+/// All that a plan promises. `named` is false when the caller already named
+/// the profile of the check.
+pub fn capability(p: extractor.plan.Plan, named: bool) -> str {
+    let v = p.version()
+    let out = if p.catalog == db2.catalog.Catalog.Pinned { "" } else { entry("schema_catalog", p.catalog.id()) }
+    if p.keys { out.push(entry("decryption", "provided-salsa20-v1")) } else if v >= 3 { out.push(entry("decryption", "disabled")) }
+    if p.disk.is_some() { out.push(entry("collision_storage", "linux-leased-append-disk-world-v1")) }
+    if v == 51 {
+        out.push(liquid_objects(v, named))
+        out.push(entry("terrain_source_profile", "linux70450-authenticated-available-map-terrain-partial-map-v1"))
+        out.push(entry("terrain_selection", AVAILABLE))
+        out.push(entry("completion", "linux70450-db2-terrain-liquid-vmap-completion-v1"))
+        out.push(entry("collision_domain", AVAILABLE))
+        out.push(PART_OF_WORLD)
+        return out
+    }
+    if p.offmesh is .Some(links) {
+        out.push(entry("offmesh", extractor.plan.OFFMESH_PROFILE))
+        out.push(count("offmesh_connections", links.len()))
+    }
+    out.push(domain(p, v))
+    if v == 50 { out.push(liquid_objects(v, named)) } else if between(v, 28, 49) { out.push(geometry(v, named)) } else { out.push(terrain(v)) }
+    if v == 14 || v == 15 || v == 18 {
+        out.push(entry("collision_source_profile", if v == 14 { "linux70425-compatible-gnu15-v2" } else { "linux70450-compatible-gnu15-v2" }))
+        out.push(entry("coverage_authentication", REPORTED))
+        out.push(PART_OF_WORLD)
+    }
+    if v == 22 {
+        out.push(entry("collision_source_profile", "linux70450-selected-map-geometry-v1"))
+        out.push(entry("coverage_profile", "linux70450-selected-map-geometry-coverage-v1"))
+        out.push(entry("coverage_authentication", REPORTED))
+        out.push(entry("map_source_scope", "available_sections"))
+        out.push(entry("liquid_sources", LIQUIDS))
+        out.push(entry("liquid_object_scope", "out_of_scope"))
+        out.push(",\"complete_global_map_coverage_claim\":false")
+    }
+    if v == 23 {
+        out.push(entry("navigation_source_profile", "linux70450-selected-navigation-v1"))
+        out.push(entry("navigation_inputs", "sealed-v20-terrain-and-v22-vmap"))
+        out.push(entry("input_coverage", REPORTED))
+    }
+    if v == 21 { out.push(entry("navigation_source_profile", "linux70450-map-domain-navigation-v1")) }
+    if v == 21 || v == 23 { out.push(",\"complete_navigation_input_claim\":false") }
+    out
+}
+
+/// What a check of links covers, and the name of that check.
+pub struct Verification { pub scope: str, pub profile: str }
+
+pub fn verification(v: u8, one_domain: bool) -> Verification {
+    let derived = "independently_derived_map_vmap_domain_coverage"
+    if extractor.plan.series(v) is .Some(name) {
+        let objects = std.text.replace(name, "-", "_")
+        if v == 30 { objects = "available_map_geometry_root_omissions" }
+        if v == 49 { objects = "gameobject_root_and_encrypted_unavailable_material_filtered_wmo" }
+        let maps = if v >= 47 { "independently_derived_map_godi_vmap_domain_coverage" } else { derived }
+        return Verification { scope: "artifact_integrity_${objects}_and_$maps", profile: "linux70450-$name-verification-v1" }
+    }
+    let both = match v {
+        12 => ("artifact_integrity_intrinsic_formats_and_declared_available_map_coverage_links", "linux70374-available-map-terrain-product-v1")
+        13 => ("artifact_integrity_intrinsic_formats_and_declared_available_map_omission_coverage_links", "linux70374-compatible-available-map-terrain-product-v1")
+        14 | 15 | 18 => ("artifact_integrity_complete_declared_vmap_associations_and_producer_reported_available_source_coverage", extractor.plan.compatible(v))
+        20 => ("artifact_integrity_intrinsic_formats_and_declared_available_map_omission_coverage_links", "linux70450-compatible-available-map-terrain-product-v1")
+        22 => ("artifact_integrity_selected_map_geometry_associations_and_declared_partial_source_coverage", "linux70450-selected-map-geometry-verification-v1")
+        24 => ("artifact_integrity_and_terrain_coverage_independently_derived_from_sealed_map_db2", "linux70450-authenticated-available-map-terrain-product-v1")
+        25 => ("artifact_integrity_and_terrain_coverage_with_declared_partial_map_section_verification", "linux70450-authenticated-available-map-terrain-partial-map-product-v1")
+        27 => ("artifact_integrity_selected_db2_and_authenticated_terrain_with_per_table_partial_sections", "linux70450-partial-catalog-authenticated-map-terrain-product-v1")
+        28 => ("artifact_integrity_selected_map_geometry_associations_and_$derived", "linux70450-authenticated-selected-map-geometry-verification-v1")
+        29 => ("artifact_integrity_available_map_geometry_associations_and_$derived", "linux70450-authenticated-available-map-geometry-verification-v1")
+        50 => ("sealed_liquid_object_source_facts_and_v49_available_map_geometry", "linux70450-liquid-object-complete-source-verification-v1")
+        51 => ("authenticated_all_available_map_terrain_and_v50_geometry_with_complete_liquid_sources", "linux70450-db2-terrain-liquid-vmap-verification-v1")
+        61 => ("artifact_integrity_db2_gametables_cameras_and_authenticated_terrain", "linux-schema70862-db2-gt-cameras-terrain-product-v1")
+        62 => ("artifact_integrity_db2_gametables_cameras_authenticated_terrain_and_geometry", "linux-schema70862-db2-gt-cameras-terrain-vmap-verification-v1")
+        _ => if one_domain { ("artifact_integrity_intrinsic_formats_and_map_domain_links", "forever-linux-map-domain-v1") } else { ("artifact_integrity_intrinsic_formats_and_terrain_navigation_links", "forever-terrain-navigation-links-v1") }
+    }
+    Verification { scope: both.0.clone(), profile: both.1.clone() }
+}
+
+/// The report about a checked package. `links` is for the check of links.
+pub fn verified(p: extractor.plan.Plan, links: bool, summary: casc.package.Summary) -> str {
+    let v = p.version()
+    let n = verification(v, p.map_domain.is_some())
+    let scope = n.scope.clone()
+    let profile = n.profile.clone()
+    if v == 23 {
+        scope = if links { "selected_navigation_linked_package_identities" } else { "selected_navigation_package_integrity_and_stored_provenance" }
+        profile = if links { "linux70450-selected-navigation-links-v1" } else { "linux70450-selected-navigation-v1" }
+    }
+    let no_reads = ",\"client_reads\":false"
+    let derived = entry("coverage_authentication", DERIVED)
+    let named = v == 51 || (v == 47 && !links)
+    let front = ""
+    if !named && (links || between(v, 23, 25) || between(v, 27, 50)) { front.push(entry("verification_profile", profile)) }
+    if v == 23 && links { front.push(entry("linked_inputs", "offline_verified")) }
+    if v == 23 || between(v, 47, 51) || (!links && (v == 24 || v == 25 || between(v, 27, 46))) { front.push(no_reads) }
+    let terrain = v == 24 || v == 25 || v == 27 || v == 61 || v == 62
+    if if links { terrain } else { v == 24 || v == 25 || between(v, 27, 33) } { front.push(derived) }
+    // Without the links, these versions only say that the files are whole.
+    if !links && (v < 12 || v == 16 || v == 17 || v == 19 || v == 26 || v >= 58) && p.map_domain.is_none() { scope = "artifact_integrity_and_intrinsic_formats" }
+    "{\"contract\":\"${p.contract()}\",\"scope\":\"$scope\"$front${capability(p, named || !between(v, 47, 50))},\"full_extractor_complete\":false,\"package\":${summary.json()}}"
+}
+
+/// The report of a plan that nobody ran.
+pub fn planned(p: extractor.plan.Plan, plan_sha256: [u8; 32]) -> str {
+    "{\"contract\":\"${p.contract()}\",\"status\":\"planned\",\"build\":${p.build},\"locale\":\"${p.locale.name()}\",\"components\":${p.components},\"db2_files\":${p.db2.len()},\"plan_sha256\":\"${casc.hex(plan_sha256)}\",\"offline\":true${capability(p, true)},\"full_extractor_complete\":false}"
+}
+
+/// What the versions say that make navigation for all available maps.
+pub fn available_navigation(v: u8) -> str {
+    let source = if v == 63 { "sealed-v62" } else { "sealed-v51-combined" }
+    "${entry("navigation_selection", AVAILABLE)}${entry("navigation_inputs", source)},\"client_reads\":false,\"full_world_complete\":false,\"runtime_accepted\":false,\"offmesh_connections\":0"
+}

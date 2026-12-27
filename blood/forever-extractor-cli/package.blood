@@ -1,0 +1,10 @@
+/// `forever-extractor`: plans, runs and checks whole packages of client data. Offline.
+Package {
+    name: "forever-extractor-cli"
+    version: "0.1.0"
+    src: "."
+    entry: "extractor_cli.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "forever-extractor", caps: [.Fs, .Clock], allow_ffi: true }]
+}

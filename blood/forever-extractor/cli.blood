@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (main.rs).
+/// The commands of the program: their options, reports and exit codes.
+namespace extractor.cli
+
+/// What the program prints and how it ends. A failure goes to the error stream.
+pub struct Answer { pub text: str, pub exit: u8 }
+
+const PAIRS: [str; 4] = ["--terrain-package", "--terrain-plan", "--vmap-package", "--vmap-plan"]
+const COMMANDS: [str; 9] = ["inspect", "extract", "resume", "verify", "verify-links", "verify-trinity-compat", "probe-encoding", "census-db2", "inspect-db2"]
+
+/// The code of a command that this port does not have yet.
+pub const PENDING: str = "blood_port_pending"
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+
+fn is_one_of(t: str, list: [str]) -> bool {
+    for x in list { if x == t { return true } }
+    false
+}
+fn takes_ids(command: str) -> bool { command == "probe-encoding" || command == "inspect-db2" }
+fn runs(command: str) -> bool { command == "extract" || command == "resume" }
+fn checks(command: str) -> bool { command == "verify" || command == "verify-links" }
+fn studies(command: str) -> bool { takes_ids(command) || command == "census-db2" }
+
+fn allows(command: str, option: str) -> bool {
+    if command == "verify-trinity-compat" { return is_one_of(option, ["--terrain-package", "--terrain-plan", "--navigation-package", "--navigation-plan"]) }
+    match option {
+        "--plan" => true
+        "--client" | "--keys" => !checks(command)
+        "--output" => command != "inspect"
+        "--expect-context" => checks(command)
+        "--scratch" => runs(command)
+        _ => is_one_of(option, PAIRS) && (runs(command) || command == "verify-links")
+    }
+}
+
+/// The options in the order given, each at most once.
+struct Options { names: Vec<str>, values: Vec<str>, ids: Vec<u32> }
+
+fn Options.get(o: Options, name: str) -> Option<str> {
+    for i in 0..o.names.len() { if o.names[i] == name { return .Some(o.values[i].clone()) } }
+    .None
+}
+fn Options.has(o: Options, name: str) -> bool { is_one_of(name, o.names) }
+fn Options.need(o: Options, name: str, code: str) -> str fails { extractor.Error } { o.get(name) ?? fail no(code) }
+
+fn read_options(command: str, args: [str]) -> Options fails { extractor.Error } {
+    let o = Options { names: [], values: [], ids: [] }
+    let bad_id = if command == "inspect-db2" { "product_db2_inspection_file_data_id" } else { "product_probe_file_data_id" }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        let value = args[i + 1].clone()
+        i += 2
+        if takes_ids(command) && name == "--file-data-id" {
+            if o.ids.len() == 64 { fail no(bad_id) }
+            let .Some(id) = casc.number(value) else { fail no(bad_id) }
+            o.ids.push(id)
+            continue
+        }
+        if !allows(command, name) || value.is_empty() || o.has(name) { fail no("product_usage") }
+        o.names.push(name)
+        o.values.push(value)
+    }
+    if takes_ids(command) {
+        if o.ids.is_empty() { fail no(bad_id) }
+        o.ids.sort_unstable()
+        for k in 1..o.ids.len() { if o.ids[k] == o.ids[k - 1] { fail no(bad_id) } }
+    }
+    o
+}
+
+fn read_plan(path: str) -> (extractor.plan.Plan, [u8; 32]) needs { std.os.Libc } fails { extractor.Error } {
+    let b = extractor.input.bytes(path, extractor.MAX_PLAN_BYTES)?
+    let text = std.bytes.to_str(b) ?? fail no("product_plan_format")
+    (extractor.plan.parse(text)?, casc.sha256(b))
+}
+
+fn read_context(o: Options) -> Option<casc.package.Context> needs { std.os.Libc } fails { extractor.Error } {
+    let .Some(path) = o.get("--expect-context") else { return .None }
+    let b = extractor.input.bytes(path, 1024)?
+    let _ = std.bytes.to_str(b) catch { _ => fail no("product_context") }
+    .Some(casc.package.Context.parse(b) catch { e => fail no(e.code()) })
+}
+
+/// Only one version takes finished packages here, and then it needs both.
+fn check_pairs(command: str, p: extractor.plan.Plan, o: Options) fails { extractor.Error } {
+    let single = p.version() == 23
+    if single && command == "inspect" && o.has("--client") { fail no("product_v23_client_inspect_unsupported") }
+    let given: u64 = 0
+    for name in PAIRS { if o.has(name) { given += 1 } }
+    let needed = single && (runs(command) || command == "verify-links")
+    if needed && given != 4 { fail no("product_navigation_inputs_required") }
+    if !needed && given != 0 { fail no("product_navigation_inputs_forbidden") }
+}
+
+/// Versions that make navigation for all available maps from a finished package.
+fn available_navigation(command: str, p: extractor.plan.Plan, o: Options) -> str needs { std.os.Libc } fails { extractor.Error } {
+    let about = extractor.report.available_navigation(p.version())
+    if command == "inspect" && o.names.len() == 1 { return "{\"contract\":\"${p.contract()}\",\"status\":\"planned\",\"components\":32$about,\"full_extractor_complete\":false}" }
+    let good = runs(command) || checks(command)
+    for name in o.names { good = good && (is_one_of(name, ["--plan", "--output", "--expect-context"]) || (command != "verify" && (name == "--terrain-package" || name == "--terrain-plan"))) }
+    if !good { fail no("product_usage") }
+    let _ = read_context(o)?
+    for name in ["--terrain-package", "--terrain-plan", "--output"] { if command != "verify" || name == "--output" { let _ = o.need(name, "product_navigation_inputs_required")? } }
+    fail no(PENDING)
+}
+
+fn run(args: [str], mut contract: str) -> str needs { std.os.Libc } fails { extractor.Error } {
+    if args.is_empty() { fail no("product_usage") }
+    let command = args[0].clone()
+    let most: u64 = if takes_ids(command) { 137 } else { 16 }
+    if !is_one_of(command, COMMANDS) || args.len() > most || args.len() % 2 != 1 { fail no("product_usage") }
+    let o = read_options(command, args[1..])?
+    if command == "verify-trinity-compat" {
+        contract = "forever-trinity-compat-v1"
+        if o.names.len() != 4 { fail no("product_navigation_inputs_required") }
+        let _ = read_plan(o.need("--terrain-plan", "product_usage")?)?
+        let _ = read_plan(o.need("--navigation-plan", "product_usage")?)?
+        fail no(PENDING)
+    }
+    let (p, plan_sha256) = read_plan(o.need("--plan", "product_usage")?)?
+    contract = p.contract()
+    let v = p.version()
+    if extractor.plan.is_available_navigation(v) { return available_navigation(command, p, o)? }
+    if v >= 47 && v <= 51 && command == "inspect" && o.has("--client") { fail no("product_platform") }
+    check_pairs(command, p, o)?
+    let has_keys = o.has("--keys")
+    if studies(command) && has_keys { fail no("product_keys_forbidden") }
+    if runs(command) || studies(command) { let _ = o.need("--client", "product_usage")? }
+    if command != "inspect" { let _ = o.need("--output", "product_usage")? }
+    if runs(command) && p.disk.is_some() != o.has("--scratch") { fail no(if p.disk.is_some() { "product_scratch_required" } else { "product_scratch_forbidden" }) }
+    if has_keys && !p.keys { fail no("product_keys_forbidden") }
+    let client = runs(command) || (command == "inspect" && o.has("--client"))
+    if p.keys && client && !has_keys { fail no("product_keys_required") }
+    if command == "inspect" && !client {
+        if has_keys { fail no("product_usage") }
+        return extractor.report.planned(p, plan_sha256)
+    }
+    if checks(command) { let _ = read_context(o)? }
+    fail no(PENDING)
+}
+
+fn exit_of(code: str) -> u8 {
+    if code.contains("incomplete") { return 8 }
+    if code.starts_with("product_plan_") || code.starts_with("product_db2_inspection_") { return 2 }
+    let usage = is_one_of(code, ["product_usage", "product_platform", "product_keys_required", "product_keys_forbidden", "product_probe_profile", "product_probe_file_data_id", "product_census_limit", "product_scratch_required", "product_scratch_forbidden", "product_disk_unsupported", "product_navigation_inputs_required", "product_navigation_inputs_forbidden", "product_v23_client_inspect_unsupported"])
+    if usage { 2 } else { 9 }
+}
+
+fn help() -> str {
+    let out = USAGE.clone()
+    for n in NOTES { out.push("$n\n") }
+    out
+}
+
+pub fn answer(args: [str]) -> Answer needs { std.os.Libc } {
+    if args.len() == 1 && args[0] == "--help" { return Answer { text: help(), exit: 0 } }
+    let contract = extractor.CONTRACT
+    match move (try run(args, mut contract)) {
+        .Ok(t) => Answer { text: "$t\n", exit: 0 }
+        .Err(e) => {
+            let component = if e.component is .Some(c) { "\"${c.name()}\"" } else { "null" }
+            Answer { text: "{\"contract\":\"$contract\",\"status\":\"failed\",\"code\":\"${e.code}\",\"component\":$component,\"full_extractor_complete\":false}\n", exit: exit_of(e.code) }
+        }
+    }
+}

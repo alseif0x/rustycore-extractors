@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (input.rs).
+/// Small files that the caller names: plans, contexts and keys.
+namespace extractor.input
+
+pub struct SuppliedKeys {
+    pub keyring: casc.keys.Keyring
+    /// Where the keys came from, so that no output goes there.
+    pub source: str
+}
+
+/// Opens a regular file; a final link is refused and a pipe does not block.
+fn open(path: str) -> std.os.Fd needs { std.os.Libc } fails { extractor.Error } {
+    let f = std.os.open(path, platform.files.O_NONBLOCK | platform.files.O_NOFOLLOW | platform.files.O_CLOEXEC, 0) catch { _ => fail extractor.failure("product_input_io") }
+    let i = platform.files.held(f) catch {
+        _ => {
+            std.os.close(move f) catch { _ => {} }
+            fail extractor.failure("product_input_io")
+        }
+    }
+    if !i.is_file() {
+        std.os.close(move f) catch { _ => {} }
+        fail extractor.failure("product_input_type")
+    }
+    f
+}
+
+/// Up to `room` bytes from the start.
+fn read(f: std.os.Fd, room: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled<u8>(room, 0)
+    let at: u64 = 0
+    while at < room {
+        let n = f.read(mut out[at..room])?
+        if n == 0 { break }
+        at += n
+    }
+    out.truncate(at)
+    out
+}
+
+pub fn bytes(path: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    let f = open(path)?
+    defer std.os.close(move f) catch { _ => {} }
+    let size = (platform.files.held(f) catch { _ => fail extractor.failure("product_input_io") }).size()
+    if size > limit { fail extractor.failure("product_input_limit") }
+    let out = read(f, size + 1) catch { _ => fail extractor.failure("product_input_io") }
+    if out.len() != size { fail extractor.failure("product_input_changed") }
+    out
+}
+
+pub fn keys(path: str) -> SuppliedKeys needs { std.os.Libc } fails { extractor.Error } {
+    let f = open(path) catch { e => fail extractor.failure(if e.code == "product_input_type" { "product_keys_input_type" } else { "product_keys_input_io" }) }
+    defer std.os.close(move f) catch { _ => {} }
+    let before = platform.files.held(f) catch { _ => fail extractor.failure("product_keys_input_io") }
+    if before.size() > casc.keys.MAX_BYTES { fail extractor.failure("product_keys_input_limit") }
+    let b = read(f, before.size() + 1) catch { _ => fail extractor.failure("product_keys_input_io") }
+    let changed = extractor.failure("product_keys_input_changed")
+    if b.len() != before.size() { fail changed }
+    let after = platform.files.held(f) catch { _ => fail extractor.failure("product_keys_input_changed") }
+    let named = platform.files.look_path(path) catch { _ => fail extractor.failure("product_keys_input_changed") }
+    if after != before || named != before { fail changed }
+    let source = casc.output.canonical(path) catch { _ => fail extractor.failure("product_keys_input_changed") }
+    let there = platform.files.look_path(source) catch { _ => fail extractor.failure("product_keys_input_changed") }
+    if there != before { fail changed }
+    let keyring = casc.keys.Keyring.parse(b) catch { e => fail extractor.failure(e.code()) }
+    SuppliedKeys { keyring: move keyring, source }
+}
