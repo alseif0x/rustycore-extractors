@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (verify.rs).
+/// Checks the contents of the files of a package, one after the other.
+namespace extractor.verify
+
+const MAX_DOMAIN_MAPS: u64 = 1024
+
+fn between(v: u8, a: u8, b: u8) -> bool { v >= a && v <= b }
+/// Versions whose packages declare the encrypted parts of each table.
+fn declares_tables(v: u8) -> bool { v == 26 || v == 27 || between(v, 58, 62) }
+/// Versions for any later build with the same tables.
+fn is_schema_bound(v: u8) -> bool { between(v, 59, 63) }
+fn has_authenticated_terrain(v: u8) -> bool { v == 24 || v == 25 || v == 27 || v == 61 || v == 62 }
+fn is_available_terrain(v: u8) -> bool { v == 12 || v == 13 || v == 20 || has_authenticated_terrain(v) }
+
+/// Everything that was learnt from the files.
+struct Facts {
+    plan: extractor.plan.Plan
+    version: u8
+    /// The first fault, with the names that the product uses.
+    failure: Option<extractor.Error> = .None
+    terrain: extractor.terrain.Facts
+    source: Option<extractor.terrain.Source> = .None
+    sections: Vec<casc.package.EncryptedSection>
+    declared: Vec<casc.package.EncryptedTable>
+    /// The encrypted parts that the Map table really has, only for version 25.
+    map_sizes: Option<Vec<u64>> = .None
+    structures: Vec<extractor.tables.Structure>
+    db2: Set<str>
+    games: u64 = 0
+    cameras: Set<u32>
+    camera_source: Option<Set<u32>> = .None
+    trees: Map<u32, u64>
+    dtree: bool = false
+    domain: Option<extractor.domain.Domain> = .None
+    domain_tiles: Set<u32>
+    domain_lists: Set<u32>
+    domain_collision: Set<u32>
+    domain_payloads: Set<u32>
+    domain_globals: Set<u32>
+    linked: bool
+    links: Links
+}
+
+fn Facts.new(p: extractor.plan.Plan, links: bool) -> Facts {
+    let v = p.version()
+    let linked = !is_available_terrain(v) && (links || p.map_domain.is_some())
+    Facts { plan: p.clone(), version: v, terrain: extractor.terrain.Facts.new(), sections: [], declared: [], structures: [], db2: Set.new(), cameras: Set.new(), trees: Map.new(), domain_tiles: Set.new(), domain_lists: Set.new(), domain_collision: Set.new(), domain_payloads: Set.new(), domain_globals: Set.new(), linked, links: Links.new() }
+}
+
+impl casc.package.Inspector for Facts {
+    fn admit(mut s: Self, files: [casc.package.Artifact], sections: [casc.package.EncryptedSection], tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        s.admit_all(files, sections, tables) catch { e => {
+            s.failure = .Some(e)
+            fail .Schema
+        } }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        s.inspect_all(a, bytes) catch { e => {
+            s.failure = .Some(extractor.Error { code: e.code.clone(), component: .Some(a.component) })
+            fail .Schema
+        } }
+    }
+}
+
+fn Facts.admit_all(mut s: Facts, files: [casc.package.Artifact], sections: [casc.package.EncryptedSection], tables: [casc.package.EncryptedTable]) fails { extractor.Error } {
+    let v = s.version
+    for x in sections { s.sections.push(x.clone()) }
+    for t in tables { s.declared.push(t.clone()) }
+    match v {
+        9 | 11 | 19 | 60 => admit_files(s.plan, files)?
+        10 | 16 | 17 => admit_tables(s.plan, files)?
+        12 | 13 | 20 => extractor.terrain.admit(s.plan, files)?
+        24 | 25 | 27 => extractor.terrain.admit_with_tables(s.plan, files)?
+        61 | 62 => {
+            let terrain: Vec<casc.package.Artifact> = []
+            let others: Vec<casc.package.Artifact> = []
+            for a in files {
+                if v == 62 && a.component == casc.package.Component.Collision { continue }
+                if a.component == casc.package.Component.Terrain { terrain.push(a.clone()) } else { others.push(a.clone()) }
+            }
+            admit_files(s.plan, others)?
+            extractor.terrain.admit(s.plan, terrain)?
+        }
+        _ => {}
+    }
+}
+
+fn Facts.inspect_all(mut s: Facts, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    let v = s.version
+    // The geometry of this version has its own check, after this one.
+    if v == 62 && a.component == casc.package.Component.Collision { return }
+    if b.is_empty() { fail no("product_empty_artifact") }
+    s.inspect_file(a, b)?
+    if s.linked { s.links.inspect(a, b)? }
+}
+
+fn Facts.inspect_file(mut s: Facts, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    let v = s.version
+    let of_terrain = a.component == casc.package.Component.Terrain
+    if v == 12 || v == 13 || v == 20 || (has_authenticated_terrain(v) && of_terrain) { return s.terrain.inspect(a.path, b, s.plan.build, extractor.terrain.form(v))? }
+    if declares_tables(v) && (a.component == casc.package.Component.Db2 || !between(v, 60, 62)) { return s.declared_table(a, b)? }
+    if v == 24 || v == 25 { return s.map_table(a, b)? }
+    match a.component {
+        .Db2 => s.table(a.path, b)?
+        .GameTables => {
+            let .Some(t) = game_table(a.path) else { fail no("product_artifact_name") }
+            if b.len() > casc.gametables.MAX_FILE_BYTES { fail no("product_file_limit") }
+            if t.columns != 0 { let _ = casc.gametables.parse(b, t.columns) catch { e => fail no(e.code()) } }
+            s.games += 1
+        }
+        .Cameras => {
+            let .Some(id) = camera_id(a.path) else { fail no("product_artifact_name") }
+            if b.len() > casc.cameras.MAX_FILE_BYTES { fail no("product_artifact_name") }
+            let _ = s.cameras.insert(id)
+        }
+        .Terrain => s.terrain_file(a.path, b)?
+        .Collision => s.collision_file(a.path, b)?
+        .Navigation => s.navigation_file(a.path, b)?
+    }
+}
+
+/// A table that may have encrypted parts, if the package says so.
+fn Facts.declared_table(mut s: Facts, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    let v = s.version
+    if a.component != casc.package.Component.Db2 || b.len() > extractor.tables.MAX_TABLE_BYTES { fail no("product_inventory") }
+    let .Some(name) = extractor.terrain.middle(a.path, "dbc/${s.plan.locale.name()}/", ".db2") else { fail no("product_artifact_name") }
+    if !s.plan.has_table(name) { fail no("product_inventory") }
+    if is_schema_bound(v) { extractor.tables.require_schema_bound(b, name)? }
+    let declared = false
+    for t in s.declared { declared = declared || t.path == a.path }
+    let sizes: Vec<u64> = []
+    if declared {
+        let whole = db2.available.Whole { bytes: b }
+        let shape = db2.available.shape(if v == 58 { .Build70862 } else { .Build70450 }, name)
+        let read = if is_schema_bound(v) { try db2.available.read_structure_schema_bound(whole, name) } else { try db2.available.read_structure(whole, shape) }
+        match read {
+            .Ok(f) => { sizes = f.tact_payload_sizes.clone() }
+            .Err(e) => fail no(e.code())
+        }
+    } else {
+        let m = db2.Metadata.parse(b) catch { e => fail no(e.code()) }
+        for x in m.sections { if x.tact_declared { fail no("product_partial_undeclared") } }
+    }
+    if between(v, 60, 62) && name == "CinematicCamera" { s.cameras_of(b, .Build70862)? }
+    if has_authenticated_terrain(v) && name == "Map" {
+        if s.source.is_some() { fail no("product_inventory") }
+        s.source = .Some(extractor.terrain.read_source(b, s.plan.build)?)
+    }
+    for x in s.structures { if x.path == a.path { fail no("product_inventory") } }
+    s.structures.push(extractor.tables.Structure { path: a.path.clone(), sizes: move sizes })
+    let _ = s.db2.insert(name)
+}
+
+/// The only table of a terrain package.
+fn Facts.map_table(mut s: Facts, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    if a.component != casc.package.Component.Db2 || a.path != "dbc/${s.plan.locale.name()}/Map.db2" || b.len() > extractor.tables.MAX_TABLE_BYTES || s.source.is_some() { fail no("product_inventory") }
+    if s.version == 25 { s.map_sizes = .Some(extractor.tables.partial_map(b)?) } else { extractor.tables.validate(s.plan.catalog, "Map", b)? }
+    s.source = .Some(extractor.terrain.read_source(b, s.plan.build)?)
+    let _ = s.db2.insert("Map")
+}
+
+fn Facts.cameras_of(mut s: Facts, b: [u8], catalog: db2.catalog.Catalog) fails { extractor.Error } {
+    let found = casc.cameras.discover(b, catalog) catch { e => fail no(e.code) }
+    let ids: Set<u32> = Set.new()
+    for id in found.ids { ids.insert(id) }
+    s.camera_source = .Some(move ids)
+}
+
+fn Facts.table(mut s: Facts, path: str, b: [u8]) fails { extractor.Error } {
+    let p = s.plan.clone()
+    let .Some(name) = extractor.terrain.middle(path, "dbc/${p.locale.name()}/", ".db2") else { fail no("product_artifact_name") }
+    if !p.has_table(name) || b.len() > extractor.tables.MAX_TABLE_BYTES { fail no("product_inventory") }
+    extractor.tables.validate(p.catalog, name, b)?
+    if name == "Map" {
+        let catalog = if s.version == 21 { db2.catalog.Catalog.Build70450 } else { db2.catalog.Catalog.Pinned }
+        if p.map_domain is .Some(id) { s.domain = .Some(extractor.domain.derive(b, id, p.contains(.Navigation), catalog)?) }
+        let linked = false
+        if p.offmesh is .Some(links) { linked = !links.is_empty() }
+        if linked {
+            let rows = db2.sources.read<db2.sources.NavigationMapFields>(b, catalog) catch { e => fail no(e.code()) }
+            if rows.direct.is_empty() { fail no("product_offmesh_empty_map") }
+        }
+    }
+    if name == "CinematicCamera" && p.contains(.Cameras) { s.cameras_of(b, match s.version { 11 => .Build70374, 9 => .Build70338, _ => .Pinned })? }
+    let _ = s.db2.insert(name)
+}
+
+/// Whether the plan asked for this map, or for this tile of it.
+fn check_selection(chosen: extractor.plan.Selection, map: u32, tile: Option<(u32, u32)>, global: bool) fails { extractor.Error } {
+    let good = match chosen {
+        .None => false
+        .All => true
+        .Map(id) => id == map
+        .Tile(id, x, y) => id == map && (if tile is .Some(t) { t.0 == x.to_u32() && t.1 == y.to_u32() } else { global })
+    }
+    if !good { fail no("product_selection_mismatch") }
+}
+
+fn add_map(mut maps: Set<u32>, id: u32) fails { extractor.Error } {
+    if maps.contains(id) { return }
+    if maps.len() >= MAX_DOMAIN_MAPS { fail no("product_map_domain_limit") }
+    let _ = maps.insert(id)
+}
+
+fn Facts.terrain_file(mut s: Facts, path: str, b: [u8]) fails { extractor.Error } {
+    let build = s.plan.build
+    let gate = if build == 70450 { terrain.maps.Gate.Build70450 } else { terrain.maps.Gate.Legacy }
+    let domain = s.plan.map_domain.is_some()
+    if extractor.terrain.middle(path, "maps/", ".tilelist") is .Some(name) {
+        let id = decimal(name)?
+        if domain { add_map(mut s.domain_lists, id)? } else { check_selection(s.plan.terrain, id, .None, false)? }
+        if path != extractor.terrain.list_path(id) { fail no("product_artifact_name") }
+        casc.terrain.verify_list(b, gate, build) catch { _ => fail no("product_tilelist") }
+        return
+    }
+    let t = tile_name(path)?
+    if domain { add_map(mut s.domain_tiles, t.map)? } else { check_selection(s.plan.terrain, t.map, .Some((t.x.to_u32(), t.y.to_u32())), false)? }
+    terrain.maps.verify(gate, b, build, terrain.maps.MAX_MAP_BYTES) catch { e => fail no(e.code()) }
+}
+
+fn digits2(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn Facts.collision_file(mut s: Facts, path: str, b: [u8]) fails { extractor.Error } {
+    if path == "vmaps/GameObjectModels.dtree" {
+        let _ = vmap.lists.List.parse(b, true, vmap.lists.Limits {}) catch { e => fail no(e.code()) }
+        s.dtree = true
+        return
+    }
+    let .Some(rest) = extractor.terrain.middle(path, "vmaps/", "") else { fail no("product_artifact_name") }
+    let bytes = std.bytes.of_str(rest)
+    let cut = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
+    if cut >= bytes.len() {
+        if !rest.ends_with(".vmo") { fail no("product_artifact_name") }
+        let _ = vmap.vmo.View.parse(b, vmap.vmo.Limits {}) catch { e => fail no(e.code()) }
+        return
+    }
+    let folder = rest[0..cut].clone()
+    let file = rest[cut + 1..rest.len()].clone()
+    let map = decimal(folder)?
+    let domain = s.plan.map_domain.is_some()
+    if domain { add_map(mut s.domain_collision, map)? }
+    let front = extractor.terrain.digits4(map)
+    if folder != front { fail no("product_artifact_name") }
+    let l = vmap.assembly.Limits {}
+    if file == "$front.vmtree" {
+        let t = vmap.assembly.Tree.parse_intrinsic(b, l) catch { e => fail no(e.code()) }
+        s.trees.insert(map, t.bih.stats.primitive_count)
+        return
+    }
+    let .Some(count) = s.trees.lookup(map) else { fail no("product_vmap_tree") }
+    let index = file.ends_with(".vmtileidx")
+    let end = if index { ".vmtileidx" } else { ".vmtile" }
+    let .Some(body) = extractor.terrain.middle(file, "", end) else { fail no("product_artifact_name") }
+    // The first part is only compared, so it may be anything here.
+    let parts: Vec<str> = []
+    for x in body.split("_") { parts.push(x.clone()) }
+    if parts.len() != 3 { fail no("product_artifact_name") }
+    let x = decimal(parts[1])?
+    let y = decimal(parts[2])?
+    if x > 32767 || y > 255 || file != "${front}_${digits2(x)}_${digits2(y)}$end" { fail no("product_artifact_name") }
+    if index {
+        let _ = vmap.assembly.IndexView.parse(b, count, l) catch { e => fail no(e.code()) }
+    } else {
+        let _ = vmap.assembly.TileView.parse(b, l) catch { e => fail no(e.code()) }
+        if domain { add_map(mut s.domain_payloads, map)? }
+    }
+}
+
+fn Facts.navigation_file(mut s: Facts, path: str, b: [u8]) fails { extractor.Error } {
+    let .Some(name) = extractor.terrain.middle(path, "mmaps/", "") else { fail no("product_artifact_name") }
+    let domain = s.plan.map_domain.is_some()
+    if extractor.terrain.middle(name, "", ".mmap") is .Some(map) {
+        let id = decimal(map)?
+        if domain { add_map(mut s.domain_globals, id)? } else { check_selection(s.plan.navigation, id, .None, true)? }
+        if path != navigation.mmap.global_path(id) { fail no("product_artifact_name") }
+        let global = navigation.mmap.parse_global(b, id, navigation.mmap.Limits {}) catch { e => fail no(e.code()) }
+        return check_connections(s.plan, id, global.sources)?
+    }
+    let .Some(body) = extractor.terrain.middle(name, "", ".mmtile") else { fail no("product_artifact_name") }
+    let n = three(body)?
+    if !domain { check_selection(s.plan.navigation, n[0], .Some((n[2], n[1])), true)? }
+    if n[1] >= 64 || n[2] >= 64 { fail no("product_artifact_name") }
+    let exact = navigation.mmap.tile_path(n[0], n[1].to_u8(), n[2].to_u8()) catch { e => fail no(e.code()) }
+    if exact != path { fail no("product_artifact_name") }
+    let _ = navigation.mmap.parse_tile(b, navigation.mmap.Limits {}) catch { e => fail no(e.code()) }
+}
+
+fn bits(v: [f32; 3]) -> [u32; 3] { [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()] }
+
+/// The connections of a map must be those of the plan, in the same order.
+fn check_connections(p: extractor.plan.Plan, map: u32, found: [navigation.offmesh.Source]) fails { extractor.Error } {
+    if p.offmesh is .Some(links) {
+        let at: u64 = 0
+        for c in links {
+            if c.map_id != map { continue }
+            if at >= found.len() { fail no("product_offmesh_mismatch") }
+            let f = found[at]
+            let same = f.map_id == map && f.row == c.row.to_u32() && f.column == c.column.to_u32() && bits(f.from) == c.from_bits && bits(f.to) == c.to_bits && f.radius.to_bits() == c.radius_bits && f.connection_flags == c.direction && f.area == c.area && f.flags == c.flags
+            if !same { fail no("product_offmesh_mismatch") }
+            at += 1
+        }
+        if at != found.len() { fail no("product_offmesh_mismatch") }
+    } else if !found.is_empty() { fail no("product_offmesh_unsupported") }
+}
+
+/// All the maps that belong together must be there, and no other.
+fn Facts.finish_domain(s: Facts) fails { extractor.Error } {
+    let .Some(id) = s.plan.map_domain else { return }
+    let .Some(d) = s.domain.clone() else { fail no("product_map_domain_source") }
+    if d.requested != id { fail no("product_map_domain_source") }
+    let ids = d.ids()
+    let terrain = s.domain_lists.len() == ids.len()
+    let collision = s.trees.len() == ids.len()
+    let globals: u64 = 0
+    let navigation = true
+    for i in ids {
+        terrain = terrain && s.domain_lists.contains(i)
+        collision = collision && s.trees.lookup(i).is_some()
+        if s.domain_tiles.contains(i) || s.domain_payloads.contains(i) {
+            globals += 1
+            navigation = navigation && s.domain_globals.contains(i)
+        }
+    }
+    for i in s.domain_tiles.items_view() { terrain = terrain && d.contains(i) }
+    for i in s.domain_collision.items_view() { collision = collision && d.contains(i) }
+    if !terrain { fail of("product_map_domain_terrain", .Terrain) }
+    if !collision { fail of("product_map_domain_collision", .Collision) }
+    if s.plan.contains(.Navigation) && (!navigation || globals != s.domain_globals.len()) { fail of("product_map_domain_navigation", .Navigation) }
+}
+
+/// Everything that needs all files to have been seen.
+fn Facts.finish(s: Facts, summary: casc.package.Summary) fails { extractor.Error } {
+    let p = s.plan
+    let v = s.version
+    let c = summary.context
+    if c.build != p.build || c.locale != p.locale || c.components != p.components || c.plan_sha256 != casc.sha256(std.bytes.of_str(p.render())) { fail no("product_plan_mismatch") }
+    let whole = s.db2.len() == p.db2.len()
+    for e in p.db2 { whole = whole && s.db2.contains(e.name) }
+    if !whole || (p.contains(.GameTables) && s.games != 20) { fail no("product_inventory") }
+    if p.contains(.Cameras) {
+        if s.camera_source is .Some(ids) {
+            let same = ids.len() == s.cameras.len()
+            for i in ids.items_view() { same = same && s.cameras.contains(i) }
+            if !same { fail no("product_inventory") }
+        } else { fail no("product_camera_source") }
+    }
+    if p.contains(.Collision) && v != 62 && !s.dtree { fail no("product_inventory") }
+    if v == 25 {
+        if s.map_sizes is .Some(sizes) {
+            if !s.sections.is_empty() && sizes.is_empty() { fail no("product_partial_tact_sections") }
+            if s.sections.is_empty() && !sizes.is_empty() { fail no("product_partial_undeclared") }
+            if s.sections.len() != sizes.len() { fail no("product_partial_section_count") }
+            for i in 0..sizes.len() { if s.sections[i].decoded_size != sizes[i] { fail no("product_partial_section_count") } }
+        } else { fail no("product_partial_map_db2") }
+    }
+    if declares_tables(v) { extractor.tables.check_declarations(s.structures, s.sections.len(), s.declared)? }
+    if is_available_terrain(v) {
+        if has_authenticated_terrain(v) && s.source.is_none() { fail no("product_terrain_coverage_authentication") }
+        s.terrain.finish(p, c, s.source)?
+    }
+    s.finish_domain()?
+    if s.linked { s.links.finish(p.terrain)? }
+}
+
+/// Checks a whole package against its plan. `links` also compares its files
+/// with one another.
+pub fn general(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>, links: bool) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    let v = p.version()
+    let limits = casc.package.Limits {}
+    if is_available_terrain(v) { limits = extractor.terrain.package_limits(v, p.disk) } else if p.disk is .Some(d) { limits.total_bytes = d.output_bytes }
+    let facts = Facts.new(p, links)
+    let summary = casc.package.verify(output, expected, limits, mut facts) catch { e => {
+        if facts.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    facts.finish(summary)?
+    summary
+}
+
+/// Checks a package with the rules of its version.
+pub fn package(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>, links: bool) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    let v = p.version()
+    if v == 14 || v == 15 || v == 18 || v == 22 || v == 23 || between(v, 28, 57) || v == 63 { fail no("blood_port_pending") }
+    let summary = general(p, output, expected, links)?
+    if v == 62 { fail no("blood_port_pending") }
+    summary
+}

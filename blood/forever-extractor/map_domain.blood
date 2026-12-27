@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (map_domain.rs).
+/// One map and the maps that it builds on, taken from a complete map list.
+namespace extractor.domain
+
+pub const MAX_MAPS: u64 = 1024
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+
+@derive(Copy, Eq)
+struct Entry { id: u32, parent: Option<u32>, wdt: u32 }
+
+pub struct Domain { pub requested: u32, source_sha256: [u8; 32], entries: Vec<Entry> }
+
+pub fn Domain.contains(d: Domain, id: u32) -> bool {
+    for e in d.entries { if e.id == id { return true } }
+    false
+}
+pub fn Domain.ids(d: Domain) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in d.entries { out.push(e.id) }
+    out
+}
+
+/// Reads the list three ways, as the terrain, the collision and the navigation
+/// readers do, and makes sure that all of them see the same maps.
+pub fn derive(b: [u8], requested: u32, navigation: bool, catalog: db2.catalog.Catalog) -> Domain fails { extractor.Error } {
+    if b.len() > extractor.tables.MAX_TABLE_BYTES { fail no("product_map_domain_limit") }
+    let source = db2.sources.read<db2.sources.VMapFields>(b, catalog) catch { e => fail no(e.code()) }
+    let direct = source.direct.len()
+    let rows = db2.sources.vmap_maps(move source) catch { e => fail no(e.code()) }
+    let maps = casc.collision.Maps.new(rows, direct, .MapAndAncestors(requested), casc.collision.PlanLimits {}) catch { e => fail no(e.code()) }
+    let d = Domain { requested, source_sha256: casc.sha256(b), entries: [] }
+    for i in maps.preload {
+        let m = maps.rows[i]
+        d.entries.push(Entry { id: m.id, parent: m.parent_map_id, wdt: m.wdt_file_data_id })
+    }
+    let table = db2.sources.read<db2.sources.MapFields>(b, catalog) catch { e => fail no(e.code()) }
+    let terrain = db2.sources.terrain_maps(move table) catch { e => fail no(e.code()) }
+    for e in d.entries {
+        let found: u64 = 0
+        for r in terrain {
+            if r.id != e.id { continue }
+            found += 1
+            if (r.fields.wdt_file_data_id.to_i64() & 0xFFFF_FFFF).to_u32() != e.wdt { found = 2 }
+        }
+        if found != 1 { fail no("product_map_domain_projection") }
+    }
+    if !navigation { return d }
+    let last = db2.sources.read<db2.sources.NavigationMapFields>(b, catalog) catch { e => fail no(e.code()) }
+    let _ = d.navigation_rows(last)?
+    d
+}
+
+/// The rows of these maps, in file order.
+pub fn Domain.navigation_rows(d: Domain, s: db2.sources.SourceRecords<db2.sources.NavigationMapFields>) -> Vec<db2.sources.DirectRecord<db2.sources.NavigationMapFields>> fails { extractor.Error } {
+    let out: Vec<db2.sources.DirectRecord<db2.sources.NavigationMapFields>> = []
+    let seen: Set<u32> = Set.new()
+    for r in s.direct {
+        let parent = r.fields.effective_parent()
+        for e in d.entries {
+            if e.id != r.id { continue }
+            let same = if e.parent is .Some(p) { parent >= 0 && parent.to_u32() == p } else { parent < 0 }
+            if seen.contains(r.id) || !same { fail no("product_map_domain_projection") }
+            seen.insert(r.id)
+            out.push(db2.sources.DirectRecord<db2.sources.NavigationMapFields> { id: r.id, fields: r.fields })
+        }
+    }
+    if out.len() != d.entries.len() { fail no("product_map_domain_projection") }
+    out
+}
+
+pub fn Domain.verify_source(d: Domain, b: [u8]) fails { extractor.Error } { if casc.sha256(b) != d.source_sha256 { fail no("product_map_domain_changed") } }

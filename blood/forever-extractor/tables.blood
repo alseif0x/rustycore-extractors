@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver.rs, verify.rs, driver/liquid_object_v23.rs).
+/// Checks of whole DB2 tables, and of the parts of them that stay encrypted.
+namespace extractor.tables
+
+pub const MAX_TABLE_BYTES: u64 = 16_777_216
+pub const MAX_TOTAL_BYTES: u64 = 17_179_869_184
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+
+/// Decodes a complete table with the schema of the plan.
+pub fn validate(catalog: db2.catalog.Catalog, name: str, b: [u8]) fails { extractor.Error } {
+    let .Some(table) = db2.catalog.table(catalog, name) else { fail no("product_db2_schema") }
+    let targeted = catalog != db2.catalog.Catalog.Pinned && catalog != db2.catalog.Catalog.Build70862
+    match try decode(catalog, name, table, b, targeted) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // The original bytes are kept, so text of another encoding is fine.
+            if targeted && e == db2.RecordError.String { return db2.validate_raw(b, catalog, name) catch { x => fail no(x.code()) } }
+            let collectable = name == "CollectableSourceEncounterSparse" || name == "CollectableSourceQuestSparse" || name == "CollectableSourceVendorSparse"
+            if !targeted || !collectable || e != db2.RecordError.Unsupported { fail no(e.code()) }
+            if catalog == db2.catalog.Catalog.Build70450 { db2.validate_raw_70450(b, name) catch { x => fail no(x.code()) } } else { db2.validate_raw(b, catalog, name) catch { x => fail no(x.code()) } }
+        }
+    }
+}
+
+fn decode(catalog: db2.catalog.Catalog, name: str, table: db2.catalog.Table, b: [u8], targeted: bool) fails { db2.RecordError } {
+    if targeted && b.len() >= db2.HEADER_SIZE {
+        let h = db2.Header.parse(b[..db2.HEADER_SIZE]) catch { _ => fail .Metadata }
+        if h.section_count > 1 {
+            let _ = db2.read_catalog_sections(b, catalog, name, 16)?
+            return
+        }
+        if db2.read_high_volume(b, catalog, name)?.is_some() { return }
+    }
+    let _ = db2.read(b, table)?
+}
+
+/// The size of each encrypted part of the map list. Their bytes must be zero.
+pub fn partial_map(b: [u8]) -> Vec<u64> fails { extractor.Error } {
+    let bad = no("product_partial_map_db2")
+    let s = db2.available.Whole { bytes: b }
+    let read = db2.available.read<db2.sources.MapFields, db2.available.Whole>(s, .Build70450) catch { _ => fail no("product_partial_map_db2") }
+    let db2.available.AvailableRecords { records, .. } = move read
+    let _ = db2.sources.terrain_maps(move records) catch { _ => fail no("product_partial_map_db2") }
+    let facts = db2.available.read_structure(s, db2.available.Shape {}) catch { e => fail if e == db2.RecordError.PartialZerofill { no(e.code()) } else { bad } }
+    facts.tact_payload_sizes.clone()
+}
+
+/// The table must have the layout that is pinned for it, whatever the build.
+pub fn require_schema_bound(b: [u8], name: str) fails { extractor.Error } {
+    if b.len() < db2.HEADER_SIZE { fail no("product_db2_schema_mismatch") }
+    db2.available.require_schema_70862(b[..db2.HEADER_SIZE], name) catch { _ => fail no("product_db2_schema_mismatch") }
+}
+
+/// The encrypted parts of one table of a finished package.
+struct Structure { path: str, sizes: Vec<u64> }
+
+/// Whether the declared frames fill the parts exactly, in order.
+fn frames_match(sizes: [u64], frames: [casc.package.EncryptedSection]) -> bool {
+    let i: u64 = 0
+    for size in sizes {
+        let left = size
+        if left == 0 { while i < frames.len() && frames[i].decoded_size == 0 { i += 1 } }
+        while left > 0 {
+            if i == frames.len() || frames[i].decoded_size == 0 || frames[i].decoded_size > left { return false }
+            left -= frames[i].decoded_size
+            i += 1
+        }
+    }
+    i == frames.len()
+}
+
+/// Every table with encrypted parts must declare them, and no other may.
+fn check_declarations(found: [Structure], global: u64, tables: [casc.package.EncryptedTable]) fails { extractor.Error } {
+    if global != 0 { fail no("product_partial_manifest_scope") }
+    let at: Map<str, u64> = Map.new()
+    let known: Set<str> = Set.new()
+    for f in found { known.insert(f.path.clone()) }
+    for i in 0..tables.len() {
+        if !known.contains(tables[i].path) { fail no("product_partial_declared_file_missing") }
+        if at.lookup(tables[i].path).is_some() { fail no("product_partial_declaration_extra") }
+        at.insert(tables[i].path.clone(), i)
+    }
+    // The order decides which fault is reported.
+    let paths: Vec<str> = []
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..found.len() {
+        paths.push(found[i].path.clone())
+        by_path.insert(found[i].path.clone(), i)
+    }
+    paths.sort_unstable_by { a, b => std.text.cmp(a, b) }
+    for p in paths {
+        let k = by_path.lookup(p) ?? 0
+        let declared = at.lookup(p)
+        if found[k].sizes.is_empty() {
+            if declared.is_some() { fail no("product_partial_overdeclared") }
+            continue
+        }
+        let .Some(i) = declared else { fail no("product_partial_undeclared") }
+        if !frames_match(found[k].sizes, tables[i].sections) { fail no("product_partial_section_count") }
+    }
+}
+
+// The proof that the liquid objects were read whole.
+
+pub const LIQUID_OBJECT_PATH: str = "vmaps/liquid-object-complete-source-v1.bin"
+pub const LIQUID_OBJECT_BYTES: u64 = 112
+
+/// Describes a complete LiquidObject table; fails if any part of it is encrypted.
+pub fn liquid_object_evidence(b: [u8]) -> Vec<u8> fails { extractor.Error } {
+    if b.is_empty() || b.len() > MAX_TABLE_BYTES { fail no("product_liquid_object_source_limit") }
+    let shape = db2.available.shape(.Build70450, "LiquidObject")
+    let facts = db2.available.read_structure(db2.available.Whole { bytes: b }, shape) catch { _ => fail no("product_liquid_object_source") }
+    if !db2.available.all_admitted(facts.sections) { fail no("product_liquid_object_source_partial") }
+    let source = db2.sources.read<db2.sources.LiquidObjectFields>(b, .Build70450) catch { _ => fail no("product_liquid_object_source") }
+    let f = std.bytes.Bytes.new()
+    f.push_bytes(b"liquid-object-complete-source-facts-v1\0")
+    f.push_u64_le(source.direct.len())
+    for r in source.direct {
+        f.push_u32_le(r.id)
+        f.push_u16_le(r.fields.liquid_type_id)
+    }
+    f.push_u64_le(source.copies.len())
+    for c in source.copies {
+        f.push_u32_le(c.new_id)
+        f.push_u32_le(c.source_id)
+    }
+    let rows = db2.sources.liquid_objects(source) catch { _ => fail no("product_liquid_object_source") }
+    f.push_u64_le(rows.len())
+    for (id, r) in rows.entries_cloned() {
+        f.push_u32_le(id)
+        f.push_u16_le(r.liquid_type_id)
+    }
+    let o = std.bytes.Bytes.with_capacity(LIQUID_OBJECT_BYTES)
+    o.push_bytes(b"RCLIQ01\0")
+    o.push_u32_le(1)
+    o.push_u32_le(casc.terrain.OBJECT_ID)
+    o.push_u64_le(b.len())
+    o.push_bytes(casc.sha256(b))
+    o.push_u64_le(source.direct.len())
+    o.push_u64_le(source.copies.len())
+    o.push_u64_le(rows.len())
+    o.push_bytes(casc.sha256(f.view_of()))
+    o.into_vec()
+}

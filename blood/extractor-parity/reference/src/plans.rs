@@ -31,7 +31,7 @@ fn connection(r: &mut Dice, map: u32) -> OffMeshConnection {
     let f = |r: &mut Dice| if r.chance(1) { r.pick(&[f32::NAN, f32::INFINITY]) } else { r.below(9000) as f32 / 7. - 600. }.to_bits();
     OffMeshConnection { map_id: if r.chance(1) { 9 } else { map }, row: if r.chance(1) { 64 } else { r.below(64) as u8 }, column: if r.chance(1) { 200 } else { r.below(64) as u8 }, from_bits: std::array::from_fn(|_| f(r)), to_bits: std::array::from_fn(|_| f(r)), radius_bits: if r.chance(1) { 0 } else { (0.5 + r.below(9) as f32).to_bits() }, direction: if r.chance(1) { 2 } else { r.below(2) as u8 }, area: if r.chance(1) { 64 } else { r.below(64) as u8 }, flags: r.below(65536) as u16 }
 }
-fn plan(r: &mut Dice) -> Plan {
+pub fn plan(r: &mut Dice) -> Plan {
     let (version, publication_profile, build, schema_catalog, components) = r.pick(ALL); let v = u32::from(version); let map = r.pick(&[0u32, 1, 530, 9999]);
     let has = |bit: u8| components & bit != 0; let one = Selection::Map(map);
     let domain = matches!(v, 8 | 21 | 22 | 28) || matches!(v, 14 | 15 | 18) && r.chance(50);

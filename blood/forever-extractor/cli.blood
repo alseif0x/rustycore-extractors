@@ -138,7 +138,12 @@ fn run(args: [str], mut contract: str) -> str needs { std.os.Libc } fails { extr
         if has_keys { fail no("product_usage") }
         return extractor.report.planned(p, plan_sha256)
     }
-    if checks(command) { let _ = read_context(o)? }
+    if checks(command) {
+        let expected = read_context(o)?
+        let links = command == "verify-links"
+        let summary = extractor.verify.package(p, o.need("--output", "product_usage")?, expected, links)?
+        return extractor.report.verified(p, links, summary)
+    }
     fail no(PENDING)
 }
 

@@ -2,7 +2,10 @@
 //! The Rust side of the comparison: `pack` writes the cases, `run` answers them.
 use std::path::Path;
 
+mod packages;
 mod plans;
+#[path = "../../../navigation-parity/reference/src/shapes.rs"]
+mod shapes;
 
 pub struct Words { pub v: Vec<u32>, pub at: usize }
 impl Words {
@@ -31,6 +34,8 @@ pub fn blob(s: &mut Vec<u8>, b: &[u8]) { all(s, &[b.len() as u32]); s.extend(b);
 
 fn main() {
     let a: Vec<String> = std::env::args().collect(); let kind = a[2].as_str();
+    if a[1] == "pool" { return packages::pool(kind.parse().unwrap(), Path::new(&a[3])) }
+    if a[1] == "make" { return packages::make(Path::new(kind), Path::new(&a[3])) }
     if a[1] == "pack" {
         let (mut r, count, dir) = (Dice::new(a[3].parse().unwrap()), a[4].parse::<usize>().unwrap(), Path::new(&a[5])); let mut cases = vec![];
         for case in 0..count { let s = match kind { "plans" => plans::pack(&mut r, case, dir), _ => panic!() }; all(&mut cases, &[s.len() as u32 / 4]); cases.extend(s) }

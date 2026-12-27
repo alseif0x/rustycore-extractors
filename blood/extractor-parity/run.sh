@@ -21,5 +21,15 @@ echo "identical: $((count * 8)) plans"
 pids=(); for s in 1 2 3 4; do
   python3 "$here/commands.py" "$work/target/release/forever-extractor" "$work/forever-extractor" "$work/plans$s.in" "$work/commands$s" "$s" "$count" > "$work/commands$s.txt" & pids+=($!)
 done
+"$reference" pool 1 "$work/pool"; checked=$((count / 5))
+# A package cannot be made inside a Git checkout, so they may need another place.
+places=$(mktemp -d "${PACKAGE_DIR:-/tmp}/extractor-parity.XXXXXX"); trap 'rm -rf "$places"' EXIT
+packages() {
+  local name="$places/$1"; mkdir "$name"
+  python3 "$here/packages.py" "$1" "$checked" "$name.in" "$work/pool"
+  "$reference" make "$name.in" "$name"
+  python3 "$here/packages.py" "$1" "$checked" "$name" "$work/target/release/forever-extractor" "$work/forever-extractor" compare
+}
+for s in 1 2 3 4; do packages "$s" > "$work/packages$s.txt" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
-tail -qn1 "$work"/commands[1-4].txt
+tail -qn1 "$work"/{commands,packages}[1-4].txt

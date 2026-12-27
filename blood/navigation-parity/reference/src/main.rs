@@ -4,6 +4,7 @@ use forever_navigation::{detour, mmap, offmesh, recast::*};
 
 mod packages;
 mod sealed;
+mod shapes;
 
 pub struct Words { pub v: Vec<u32>, pub at: usize }
 impl Words {

@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/terrain_v12.rs, terrain_v13.rs and terrain_v20.rs).
+/// Terrain for all the maps that a client has: the record of what was covered,
+/// and the check of a finished package against it.
+namespace extractor.terrain
+
+pub const MAX_MAPS: u64 = 4096
+pub const COVERAGE_BYTES: u64 = 1_048_576
+pub const OUTPUT_BYTES: u64 = 68_719_476_736
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+fn require(ok: bool) fails { extractor.Error } { if !ok { fail no("product_terrain_coverage") } }
+fn unproven() -> extractor.Error { no("product_terrain_coverage_authentication") }
+
+/// Which text the record has. The third also says where each map came from.
+@derive(Copy, Eq)
+pub enum Form { Full, Compatible, Authenticated }
+
+pub fn form(version: u8) -> Form { if version == 12 { .Full } else if version == 13 || version == 20 { .Compatible } else { .Authenticated } }
+pub fn coverage_path(f: Form) -> str {
+    match f { .Full => "maps/selected-terrain-coverage-v1.tsv", .Compatible => "maps/compatible-terrain-coverage-v2.tsv", .Authenticated => "maps/compatible-terrain-coverage-v3.tsv" }
+}
+
+pub fn target(build: u32) -> casc.terrain.Target { if build == 70374 { .Build70374 } else if terrain.maps.is_schema_bound_build(build) { .SchemaBound } else { .Build70450 } }
+fn gate(build: u32) -> terrain.maps.Gate { if build == 70374 { .Build70374 } else if terrain.maps.is_schema_bound_build(build) { .SchemaBound } else { .Build70450 } }
+fn mode(f: Form) -> casc.terrain.Mode { if f == Form.Full { .Full } else { .Compatible } }
+
+/// What a package of this version may hold.
+pub fn package_limits(version: u8, disk: Option<extractor.plan.DiskBudget>) -> casc.package.Limits {
+    let l = casc.package.Limits { total_bytes: OUTPUT_BYTES }
+    if version == 27 || version == 61 { l.total_bytes += extractor.tables.MAX_TOTAL_BYTES }
+    if version == 51 || version == 62 { if disk is .Some(d) { l.total_bytes += d.output_bytes + extractor.tables.MAX_TOTAL_BYTES + extractor.tables.LIQUID_OBJECT_BYTES } }
+    l
+}
+
+// ---------------------------------------------------------------- names
+
+/// A number as Rust reads it from a name: a plus sign is read, and then the
+/// comparison with the exact name refuses it.
+fn loose(t: str, most: u32) -> Option<u32> {
+    let b = std.bytes.of_str(t)
+    let at: u64 = if b.len() > 1 && b[0] == '+' { 1 } else { 0 }
+    if at == b.len() { return .None }
+    let v: u64 = 0
+    while at < b.len() {
+        if !casc.is_digit(b[at]) { return .None }
+        v = v * 10 + (b[at] - 48).to_u64()
+        if v > most.to_u64() { return .None }
+        at += 1
+    }
+    .Some(v.to_u32())
+}
+
+/// The part of a name between its ends.
+pub fn middle(path: str, front: str, back: str) -> Option<str> {
+    if path.len() < front.len() + back.len() || !path.starts_with(front) || !path.ends_with(back) { return .None }
+    .Some(path[front.len()..path.len() - back.len()].clone())
+}
+pub fn digits4(id: u32) -> str {
+    let t = "$id"
+    while t.len() < 4 { t = "0$t" }
+    t
+}
+pub fn list_path(id: u32) -> str { "maps/${digits4(id)}.tilelist" }
+
+fn parse_list(path: str) -> u32 fails { extractor.Error } {
+    let .Some(name) = middle(path, "maps/", ".tilelist") else { fail no("product_artifact_name") }
+    let .Some(id) = loose(name, u32.MAX) else { fail no("product_artifact_name") }
+    require(list_path(id) == path)?
+    id
+}
+
+pub struct TileName { pub map: u32, pub x: u8, pub y: u8 }
+
+fn parse_tile(path: str) -> TileName fails { extractor.Error } {
+    let .Some(name) = middle(path, "maps/", ".map") else { fail no("product_artifact_name") }
+    let parts: Vec<str> = []
+    for p in name.split("_") { parts.push(p.clone()) }
+    require(parts.len() == 3)?
+    let .Some(map) = loose(parts[0], u32.MAX) else { fail no("product_artifact_name") }
+    let .Some(y) = loose(parts[1], 255) else { fail no("product_artifact_name") }
+    let .Some(x) = loose(parts[2], 255) else { fail no("product_artifact_name") }
+    let exact = casc.terrain.map_relative_path(map, x.to_u8(), y.to_u8()) catch { _ => fail no("product_artifact_name") }
+    require(exact == path)?
+    TileName { map, x: x.to_u8(), y: y.to_u8() }
+}
+
+// ---------------------------------------------------------------- the record
+
+pub struct Coverage {
+    pub form: Form
+    pub context: casc.package.Context
+    pub selection: extractor.plan.Selection
+    pub pack: bool
+    pub map: casc.terrain.MapFacts
+    pub maps: Vec<casc.terrain.MapOutcome>
+    /// The WDT of each map, only in the third form.
+    pub files: Vec<u32>
+}
+
+fn selection_text(s: extractor.plan.Selection) -> str fails { extractor.Error } {
+    match s {
+        .All => "all-available-maps"
+        .Map(id) => "map:$id"
+        _ => fail no("product_terrain_selection")
+    }
+}
+
+fn Coverage.validate(c: Coverage) fails { extractor.Error } {
+    c.context.validate() catch { e => fail no(e.code()) }
+    let build = c.context.build
+    let parts = c.context.components
+    let later = terrain.maps.is_schema_bound_build(build)
+    require(match c.form {
+        .Full => build == 70374 && parts == 8
+        .Compatible => (build == 70374 || build == 70450) && parts == 8
+        .Authenticated => (build == 70450 && (parts == 9 || parts == 25)) || (later && (parts == 15 || parts == 31))
+    })?
+    let _ = selection_text(c.selection)?
+    let m = c.map
+    require(c.maps.len() <= MAX_MAPS && m.declared_bytes > 0 && m.declared_bytes <= extractor.tables.MAX_TABLE_BYTES && m.available_bytes <= m.declared_bytes && (m.full_ckey_verified || m.encoded_key_authenticated) && (!m.full_ckey_verified || m.available_bytes == m.declared_bytes))?
+    let rows: u64 = 0
+    let copies: u64 = 0
+    let read_rows: u64 = 0
+    let read_copies: u64 = 0
+    for i in 0..m.sections.len() {
+        let s = m.sections[i]
+        require(s.ordinal.to_u64() == i)?
+        rows += s.declared_records.to_u64()
+        copies += s.declared_copies.to_u64()
+        if s.state == db2.available.SectionState.Admitted {
+            read_rows += s.declared_records.to_u64()
+            read_copies += s.declared_copies.to_u64()
+        }
+    }
+    require(rows <= 100_000 && copies <= 100_000 && m.direct_rows == read_rows && m.copy_records == read_copies && m.materialized_rows <= read_rows + read_copies && c.maps.len() <= m.materialized_rows)?
+    let seen: Set<u32> = Set.new()
+    for i in 0..c.maps.len() {
+        let o = c.maps[i]
+        require(o.plan_index == i && !seen.contains(o.map_id))?
+        seen.insert(o.map_id)
+        // The first form has its maps by number, the others in file order.
+        if c.form == Form.Full { require(i == 0 || c.maps[i - 1].map_id < o.map_id)? } else { require(o.ordinal < m.materialized_rows && (i == 0 || c.maps[i - 1].ordinal < o.ordinal))? }
+        if o.known_present_tiles is .Some(present) {
+            require(o.wdt == casc.terrain.WdtDisposition.Loaded && present <= 4096 && o.converted_tiles <= present && o.missing_root_adts == present - o.converted_tiles)?
+        } else {
+            require((o.wdt == casc.terrain.WdtDisposition.Unavailable || (o.wdt == casc.terrain.WdtDisposition.Encrypted && later)) && o.converted_tiles == 0 && o.missing_root_adts == 0)?
+        }
+    }
+    if c.form == Form.Authenticated {
+        require(c.files.len() == c.maps.len())?
+        for id in c.files { require(id != 0)? }
+    }
+    match c.selection {
+        .Map(id) => require(c.maps.len() == 1 && c.maps[0].map_id == id)?
+        _ => require(c.maps.len() == m.materialized_rows)?
+    }
+}
+
+pub fn Coverage.render(c: Coverage) -> str fails { extractor.Error } {
+    c.validate()?
+    let m = c.map
+    let number: u8 = match c.form { .Full => 1, .Compatible => 2, .Authenticated => 3 }
+    let out = "terrain-coverage\t$number\nprofile\t${target(c.context.build).profile(mode(c.form))}\ncontext\t${c.context.json()}\nselection\t${selection_text(c.selection)?}\npack\t${c.pack}\nmap-bytes\t${m.declared_bytes}\t${m.available_bytes}\nmap-auth\t${m.full_ckey_verified}\t${m.encoded_key_authenticated}\nmap-rows\t${m.direct_rows}\t${m.copy_records}\t${m.materialized_rows}\n"
+    for s in m.sections {
+        let state = if s.state == db2.available.SectionState.Admitted { "admitted" } else { "unknown-tact" }
+        out.push("section\t${s.ordinal}\t${s.declared_records}\t${s.declared_copies}\t$state\n")
+    }
+    let known: u64 = 0
+    let converted: u64 = 0
+    let missing: u64 = 0
+    let gone: u64 = 0
+    for i in 0..c.maps.len() {
+        let o = c.maps[i]
+        known += o.known_present_tiles ?? 0
+        converted += o.converted_tiles
+        missing += o.missing_root_adts
+        if o.known_present_tiles.is_none() { gone += 1 }
+        let list = list_path(o.map_id)
+        if c.form == Form.Full {
+            out.push("map\t${o.map_id}\t${o.converted_tiles}\t${o.converted_tiles}\t$list\n")
+            continue
+        }
+        let wdt = match o.wdt { .Loaded => "loaded", .Unavailable => "unavailable", .Encrypted => "encrypted" }
+        let present = if o.known_present_tiles is .Some(n) { "$n" } else { "unknown" }
+        let file = if c.form == Form.Authenticated { "\t${c.files[i]}" } else { "" }
+        out.push("map\t${o.plan_index}\t${o.ordinal}\t${o.map_id}$file\t$wdt\t$present\t${o.converted_tiles}\t${o.missing_root_adts}\t$list\n")
+    }
+    let maps = c.maps.len()
+    let loaded = maps - gone
+    if c.form == Form.Full { out.push("finish\t$maps\t${maps * 4096}\t$known\t${maps * 4096 - known}\t$known\t$maps\n") } else { out.push("finish\t$maps\t${maps * 4096}\t$loaded\t$gone\t$known\t${loaded * 4096 - known}\t${gone * 4096}\t$converted\t$missing\t$maps\n") }
+    require(out.len() <= COVERAGE_BYTES)?
+    out
+}
+
+/// The fields of each line.
+struct Rows { rows: Vec<Vec<str>>, at: u64 = 0 }
+
+fn Rows.next(mut r: Rows, name: str, count: u64) -> Vec<str> fails { extractor.Error } {
+    require(r.at < r.rows.len())?
+    let f = r.rows[r.at].clone()
+    r.at += 1
+    require(f.len() == count && f[0] == name)?
+    f
+}
+
+fn number(t: str) -> u64 fails { extractor.Error } {
+    let b = std.bytes.of_str(t)
+    require(!b.is_empty() && (b.len() == 1 || b[0] != '0'))?
+    let v: u64 = 0
+    for x in b {
+        require(casc.is_digit(x))?
+        let d = (x - 48).to_u64()
+        require(v <= (u64.MAX - d) / 10)?
+        v = v * 10 + d
+    }
+    v
+}
+fn number32(t: str) -> u32 fails { extractor.Error } {
+    let v = number(t)?
+    require(v <= u32.MAX.to_u64())?
+    v.to_u32()
+}
+fn boolean(t: str) -> bool fails { extractor.Error } {
+    require(t == "true" || t == "false")?
+    t == "true"
+}
+
+fn split_rows(t: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for line in t.split("\n") {
+        let f: Vec<str> = []
+        for w in line.split("\t") { f.push(w.clone()) }
+        out.push(move f)
+    }
+    if t.ends_with("\n") { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Reads a record; only the one exact text of its contents is good. The first
+/// two forms of build 70374 must say so before their context is looked at.
+pub fn Coverage.parse(b: [u8], older: Option<Form>) -> Coverage fails { extractor.Error } {
+    require(b.len() <= COVERAGE_BYTES)?
+    for x in b { require(x < 128)? }
+    let t = std.bytes.to_str(b) catch { _ => fail no("product_terrain_coverage") }
+    let r = Rows { rows: split_rows(t) }
+    let version = r.next("terrain-coverage", 2)?[1].clone()
+    let form = match version { "1" => Form.Full, "2" => Form.Compatible, "3" => Form.Authenticated, _ => fail no("product_terrain_coverage") }
+    require(older == .Some(form) || (older.is_none() && form != Form.Full))?
+    let profile = r.next("profile", 2)?[1].clone()
+    if older.is_some() { require(profile == casc.terrain.Target.Build70374.profile(mode(form)))? }
+    let line = r.next("context", 2)?[1].clone()
+    let context = casc.package.Context.parse(std.bytes.of_str(line)) catch { e => fail no(e.code()) }
+    require(older.is_some() == (context.build == 70374))?
+    let chosen = r.next("selection", 2)?[1].clone()
+    let selection = extractor.plan.Selection.All
+    if chosen != "all-available-maps" {
+        require(chosen.starts_with("map:"))?
+        selection = .Map(number32(chosen[4..chosen.len()])?)
+    }
+    let pack = boolean(r.next("pack", 2)?[1])?
+    let size = r.next("map-bytes", 3)?
+    let proof = r.next("map-auth", 3)?
+    let rows = r.next("map-rows", 4)?
+    let map = casc.terrain.MapFacts { declared_bytes: number(size[1])?, available_bytes: number(size[2])?, full_ckey_verified: boolean(proof[1])?, encoded_key_authenticated: boolean(proof[2])?, work: casc.store.Work {}, direct_rows: number(rows[1])?, copy_records: number(rows[2])?, materialized_rows: number(rows[3])?, sections: [] }
+    let c = Coverage { form, context, selection, pack, map: move map, maps: [], files: [] }
+    let columns: u64 = match form { .Full => 5, .Compatible => 9, .Authenticated => 10 }
+    while r.at < r.rows.len() {
+        let f = r.rows[r.at].clone()
+        r.at += 1
+        match f[0].clone() {
+            "section" => {
+                require(c.maps.is_empty() && f.len() == 5 && c.map.sections.len() < 16 && (f[4] == "admitted" || f[4] == "unknown-tact"))?
+                c.map.sections.push(db2.available.SectionCoverage { ordinal: number32(f[1])?, declared_records: number32(f[2])?, declared_copies: number32(f[3])?, state: if f[4] == "admitted" { .Admitted } else { .UnknownTact } })
+            }
+            "map" => {
+                require(f.len() == columns && c.maps.len() < MAX_MAPS)?
+                c.push_map(f)?
+            }
+            "finish" => {}
+            _ => fail no("product_terrain_coverage")
+        }
+    }
+    require(c.render()? == t)?
+    c
+}
+
+fn Coverage.push_map(mut c: Coverage, f: [str]) fails { extractor.Error } {
+    let at = c.maps.len()
+    if c.form == Form.Full {
+        let n = number(f[2])?
+        c.maps.push(casc.terrain.MapOutcome { map_id: number32(f[1])?, plan_index: at, ordinal: at, wdt: .Loaded, known_present_tiles: .Some(n), converted_tiles: n, missing_root_adts: 0 })
+        return
+    }
+    let s: u64 = if c.form == Form.Authenticated { 1 } else { 0 }
+    if s == 1 { c.files.push(number32(f[4])?) }
+    let wdt = match f[4 + s] { "loaded" => casc.terrain.WdtDisposition.Loaded, "unavailable" => casc.terrain.WdtDisposition.Unavailable, "encrypted" => casc.terrain.WdtDisposition.Encrypted, _ => fail no("product_terrain_coverage") }
+    let known: Option<u64> = if f[5 + s] == "unknown" { .None } else { .Some(number(f[5 + s])?) }
+    c.maps.push(casc.terrain.MapOutcome { map_id: number32(f[3])?, plan_index: number(f[1])?, ordinal: number(f[2])?, wdt, known_present_tiles: known, converted_tiles: number(f[6 + s])?, missing_root_adts: number(f[7 + s])? })
+}
+
+// ---------------------------------------------------------------- the tiles seen
+
+/// One bit for each tile of a map: those made, and those in its list.
+pub struct Tiles { pub id: u32, pub made: [u64; 64] = [0; 64], pub listed: [u64; 64] = [0; 64], pub has_list: bool = false }
+
+pub fn Tiles.count(t: Tiles) -> u64 {
+    let n: u64 = 0
+    for w in t.made { n += w.popcount() }
+    n
+}
+pub fn Tiles.make(mut t: Tiles, x: u8, y: u8) { t.made[y.to_u64()] = t.made[y.to_u64()] | (1u64 << x.to_u32()) }
+fn Tiles.has(t: Tiles, x: u8, y: u8) -> bool { t.made[y.to_u64()] >> x.to_u32() & 1 == 1 }
+/// Takes the tiles of a list that was already checked. The last tile is first.
+pub fn Tiles.list(mut t: Tiles, b: [u8]) {
+    t.has_list = true
+    for i in 0..4096u64 {
+        if b[12 + i] != '1' { continue }
+        let n = 4095 - i
+        t.listed[n / 64] = t.listed[n / 64] | (1u64 << (n % 64).to_u32())
+    }
+}
+pub fn Tiles.agrees(t: Tiles) -> bool { t.has_list && t.made == t.listed }
+
+/// Where a map is in the list, or where it belongs.
+pub fn place(maps: [Tiles], id: u32) -> u64 {
+    let low: u64 = 0
+    let high = maps.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if maps[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+/// Finds the map or adds it; None if there are already `most`.
+pub fn admit_map(mut maps: Vec<Tiles>, id: u32, most: u64) -> Option<u64> {
+    let i = place(maps, id)
+    if i < maps.len() && maps[i].id == id { return .Some(i) }
+    if maps.len() >= most { return .None }
+    maps.push(Tiles { id })
+    let k = maps.len() - 1
+    while k > i {
+        maps.swap(k, k - 1)
+        k -= 1
+    }
+    .Some(i)
+}
+
+/// What a finished run or a finished package holds.
+pub struct Seen { pub maps: Vec<Tiles> }
+
+fn Seen.map(mut s: Seen, id: u32) -> u64 fails { extractor.Error } { admit_map(mut s.maps, id, MAX_MAPS) ?? fail no("product_terrain_coverage") }
+
+pub fn Seen.tile(mut s: Seen, map: u32, x: u8, y: u8) fails { extractor.Error } {
+    let i = s.map(map)?
+    require(!s.maps[i].has(x, y))?
+    s.maps[i].make(x, y)
+}
+pub fn Seen.list(mut s: Seen, map: u32, b: [u8], build: u32) fails { extractor.Error } {
+    let i = s.map(map)?
+    casc.terrain.verify_list(b, gate(build), build) catch { _ => fail no("product_tilelist") }
+    require(!s.maps[i].has_list)?
+    s.maps[i].list(b)
+}
+
+// ---------------------------------------------------------------- the check of a package
+
+/// The map list of the package itself.
+pub struct Source { declared_bytes: u64, direct_rows: u64, copy_records: u64, sections: Vec<db2.available.SectionCoverage>, pub rows: Vec<SourceMap> }
+@derive(Copy, Eq)
+pub struct SourceMap { pub id: u32, pub file: u32 }
+
+pub fn read_source(b: [u8], build: u32) -> Source fails { extractor.Error } { source_of(db2.available.Whole { bytes: b }, build)? }
+
+/// Every map of the list, each with its WDT.
+pub fn source_of<S: db2.available.Source>(s: S, build: u32) -> Source fails { extractor.Error } {
+    let read = db2.available.read<db2.sources.MapFields, S>(s, if terrain.maps.is_schema_bound_build(build) { .Build70862 } else { .Build70450 }) catch { _ => fail unproven() }
+    let db2.available.AvailableRecords { records, sections } = move read
+    let out = Source { declared_bytes: s.declared_bytes(), direct_rows: records.direct.len(), copy_records: records.copies.len(), sections: move sections, rows: [] }
+    let rows = db2.sources.terrain_maps(move records) catch { _ => fail unproven() }
+    for r in rows {
+        if r.fields.wdt_file_data_id <= 0 { fail unproven() }
+        out.rows.push(SourceMap { id: r.id, file: r.fields.wdt_file_data_id.to_u32() })
+    }
+    out
+}
+
+/// The record must be about exactly this list.
+fn Coverage.authenticate(c: Coverage, s: Source) fails { extractor.Error } {
+    let m = c.map
+    let same = m.declared_bytes == s.declared_bytes && m.direct_rows == s.direct_rows && m.copy_records == s.copy_records && m.materialized_rows == s.rows.len() && m.sections.len() == s.sections.len()
+    if !same { fail unproven() }
+    for i in 0..m.sections.len() { if m.sections[i] != s.sections[i] { fail unproven() } }
+    let next: u64 = 0
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if c.selection is .Map(id) { if r.id != id { continue } }
+        if next == c.maps.len() || c.maps[next].plan_index != next || c.maps[next].ordinal != i || c.maps[next].map_id != r.id || c.files[next] != r.file { fail unproven() }
+        next += 1
+    }
+    if next != c.maps.len() { fail unproven() }
+}
+
+/// Follows the terrain files of a package while they are read.
+pub struct Facts { pub coverage: Option<Coverage>, pub seen: Seen }
+pub fn Facts.new() -> Facts { Facts { coverage: .None, seen: Seen { maps: [] } } }
+
+pub fn Facts.inspect(mut f: Facts, path: str, b: [u8], build: u32, form: Form) fails { extractor.Error } {
+    if path == coverage_path(form) {
+        require(f.coverage.is_none())?
+        let c = Coverage.parse(b, if build == 70374 { .Some(form) } else { .None })?
+        if c.form != form { fail unproven() }
+        f.coverage = .Some(move c)
+    } else if path.ends_with(".tilelist") {
+        f.seen.list(parse_list(path)?, b, build)?
+    } else {
+        let t = parse_tile(path)?
+        terrain.maps.verify(gate(build), b, build, terrain.maps.MAX_MAP_BYTES) catch { e => fail no(e.code()) }
+        f.seen.tile(t.map, t.x, t.y)?
+    }
+}
+
+pub fn Facts.finish(f: Facts, p: extractor.plan.Plan, context: casc.package.Context, source: Option<Source>) fails { extractor.Error } {
+    if f.coverage is .Some(c) {
+        require(c.context == context && c.selection == p.terrain && c.pack == p.pack && f.seen.maps.len() == c.maps.len())?
+        for o in c.maps {
+            let i = place(f.seen.maps, o.map_id)
+            require(i < f.seen.maps.len() && f.seen.maps[i].id == o.map_id && f.seen.maps[i].agrees() && f.seen.maps[i].count() == o.converted_tiles)?
+        }
+        if source is .Some(s) { c.authenticate(s)? }
+    } else { fail no("product_terrain_coverage") }
+}
+
+/// The names and sizes of the terrain files, before any of them is read.
+pub fn admit(p: extractor.plan.Plan, files: [casc.package.Artifact]) fails { extractor.Error } {
+    let record = coverage_path(form(p.version()))
+    let found = false
+    let lists: Set<u32> = Set.new()
+    let count: u64 = 0
+    let tiles: Set<u32> = Set.new()
+    let total: u64 = 0
+    for a in files {
+        require(a.component == casc.package.Component.Terrain && a.bytes > 0)?
+        total += a.bytes
+        require(total <= OUTPUT_BYTES)?
+        if a.path == record {
+            require(!found && a.bytes <= COVERAGE_BYTES)?
+            found = true
+        } else if a.path.ends_with(".tilelist") {
+            require(a.bytes == casc.terrain.LIST_BYTES && count < MAX_MAPS)?
+            lists.insert(parse_list(a.path)?)
+            count += 1
+        } else {
+            require(a.bytes <= terrain.maps.MAX_MAP_BYTES)?
+            tiles.insert(parse_tile(a.path)?.map)
+            require(tiles.len() <= MAX_MAPS)?
+        }
+    }
+    require(found && lists.len() == count)?
+    for id in tiles.items_view() { require(lists.contains(id))? }
+    if p.terrain is .Map(id) { require(count == 1 && lists.contains(id))? }
+}
+
+/// The same for a package that also has tables.
+pub fn admit_with_tables(p: extractor.plan.Plan, files: [casc.package.Artifact]) fails { extractor.Error } {
+    let v = p.version()
+    let front = "dbc/${p.locale.name()}/"
+    let rest: Vec<casc.package.Artifact> = []
+    let names: Set<str> = Set.new()
+    for a in files {
+        match a.component {
+            .Db2 => {
+                require(a.bytes > 0 && a.bytes <= extractor.tables.MAX_TABLE_BYTES)?
+                let .Some(name) = middle(a.path, front, ".db2") else { fail no("product_terrain_coverage") }
+                require(if v == 24 || v == 25 { name == "Map" } else { p.has_table(name) })?
+                require(!names.contains(name))?
+                names.insert(name)
+            }
+            .Terrain => rest.push(a.clone())
+            _ => fail no("product_terrain_coverage")
+        }
+    }
+    require(names.contains("Map") || v == 51)?
+    if v == 51 { require(names.len() == p.db2.len())? }
+    admit(p, rest)?
+}

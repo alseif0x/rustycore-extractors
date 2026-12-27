@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (verify/links.rs, verify/v9.rs, verify/v10.rs).
+/// Checks that compare the files of a package with one another.
+namespace extractor.verify
+
+const MAX_LINK_MAPS: u64 = 8192
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+fn of(code: str, c: casc.package.Component) -> extractor.Error { extractor.Error { code: code.clone(), component: .Some(c) } }
+
+/// Digits only, as many as there are.
+fn decimal(t: str) -> u32 fails { extractor.Error } { casc.number(t) ?? fail no("product_artifact_name") }
+
+/// The tiles of each map, and which maps have navigation.
+struct Links { maps: Vec<extractor.terrain.Tiles>, tiles: Set<u32>, globals: Set<u32> }
+fn Links.new() -> Links { Links { maps: [], tiles: Set.new(), globals: Set.new() } }
+
+fn Links.map(mut l: Links, id: u32) -> u64 fails { extractor.Error } { extractor.terrain.admit_map(mut l.maps, id, MAX_LINK_MAPS) ?? fail no("product_links_map_limit") }
+
+/// Takes a file whose name and contents are already good.
+fn Links.inspect(mut l: Links, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    if a.component == casc.package.Component.Terrain {
+        if extractor.terrain.middle(a.path, "maps/", ".tilelist") is .Some(name) {
+            let i = l.map(decimal(name)?)?
+            l.maps[i].list(b)
+        } else {
+            let t = tile_name(a.path)?
+            let i = l.map(t.map)?
+            l.maps[i].make(t.x, t.y)
+        }
+    } else if a.component == casc.package.Component.Navigation {
+        let .Some(name) = extractor.terrain.middle(a.path, "mmaps/", "") else { fail no("product_artifact_name") }
+        let global = name.ends_with(".mmap")
+        let id = decimal(if global { name[0..name.len() - 5] } else { name[0..std.bytes.find_byte(std.bytes.of_str(name), 0, name.len(), '_')] })?
+        let _ = l.map(id)?
+        if global { l.globals.insert(id) } else { l.tiles.insert(id) }
+        return
+    }
+}
+
+fn Links.finish(l: Links, terrain: extractor.plan.Selection) fails { extractor.Error } {
+    let whole = match terrain { .All => true, .Map(_) => true, _ => false }
+    if whole {
+        for m in l.maps {
+            if m.count() != 0 && !m.has_list { fail of("product_links_terrain_missing_list", .Terrain) }
+            if m.has_list && !m.agrees() { fail of("product_links_terrain_tile_set", .Terrain) }
+        }
+    }
+    for id in l.tiles.items_view() { if !l.globals.contains(id) { fail of("product_links_navigation_missing_global", .Navigation) } }
+}
+
+fn tile_name(path: str) -> extractor.terrain.TileName fails { extractor.Error } {
+    let .Some(name) = extractor.terrain.middle(path, "maps/", ".map") else { fail no("product_artifact_name") }
+    let n = three(name)?
+    if n[1] >= 64 || n[2] >= 64 { fail no("product_artifact_name") }
+    let exact = casc.terrain.map_relative_path(n[0], n[2].to_u8(), n[1].to_u8()) catch { e => fail no(e.code()) }
+    if exact != path { fail no("product_artifact_name") }
+    extractor.terrain.TileName { map: n[0], x: n[2].to_u8(), y: n[1].to_u8() }
+}
+
+/// Three numbers with a line between them.
+fn three(t: str) -> [u32; 3] fails { extractor.Error } {
+    let parts: Vec<str> = []
+    for p in t.split("_") { parts.push(p.clone()) }
+    if parts.len() != 3 { fail no("product_artifact_name") }
+    [decimal(parts[0])?, decimal(parts[1])?, decimal(parts[2])?]
+}
+
+// ---------------------------------------------------------------- names and sizes, before reading
+
+fn game_table(path: str) -> Option<casc.gametables.Table> {
+    for t in casc.gametables.Selection.tables(.Catalog) { if path == "gt/${t.name()}.txt" { return .Some(t) } }
+    .None
+}
+
+/// The number in the name of a camera file, if the name is exact.
+fn camera_id(path: str) -> Option<u32> {
+    let .Some(t) = extractor.terrain.middle(path, "cameras/FILE", ".xxx") else { return .None }
+    if t.len() != 8 { return .None }
+    let v: u32 = 0
+    for b in std.bytes.of_str(t) { v = (v << 4) | (casc.nibble(b) ?? return .None).to_u32() }
+    if path == "cameras/${casc.cameras.file_name(v)}" { .Some(v) } else { .None }
+}
+
+/// Tables, game tables and cameras of a package that has them all.
+fn admit_files(p: extractor.plan.Plan, files: [casc.package.Artifact]) fails { extractor.Error } {
+    let front = "dbc/${p.locale.name()}/"
+    let tables: Set<str> = Set.new()
+    let games: Set<str> = Set.new()
+    let cameras: Set<u32> = Set.new()
+    let table_bytes: u64 = 0
+    let game_bytes: u64 = 0
+    let camera_bytes: u64 = 0
+    let source: Option<u64> = .None
+    for a in files {
+        let c = a.component
+        if a.bytes == 0 { fail of("product_empty_artifact", c) }
+        match c {
+            .Db2 => {
+                let .Some(name) = extractor.terrain.middle(a.path, front, ".db2") else { fail of("product_artifact_name", c) }
+                if !p.has_table(name) || tables.contains(name) { fail of("product_inventory", c) }
+                if a.bytes > extractor.tables.MAX_TABLE_BYTES { fail of("product_file_limit", c) }
+                table_bytes += a.bytes
+                if table_bytes > extractor.tables.MAX_TOTAL_BYTES { fail of("product_db2_total_limit", c) }
+                if name == "CinematicCamera" { source = .Some(a.bytes) }
+                tables.insert(name)
+            }
+            .GameTables => {
+                if game_table(a.path).is_none() || games.contains(a.path) { fail of("product_artifact_name", c) }
+                games.insert(a.path.clone())
+                game_bytes += a.bytes
+                if a.bytes > casc.gametables.MAX_FILE_BYTES || game_bytes > 83_886_080 { fail of("product_file_limit", c) }
+            }
+            .Cameras => {
+                let .Some(id) = camera_id(a.path) else { fail of("product_artifact_name", c) }
+                if cameras.contains(id) { fail of("product_artifact_name", c) }
+                cameras.insert(id)
+                if a.bytes > casc.cameras.MAX_FILE_BYTES { fail of("product_file_limit", c) }
+                camera_bytes += a.bytes
+                if cameras.len() > casc.cameras.MAX_FILES || camera_bytes > casc.cameras.MAX_TOTAL_BYTES { fail of("camera_policy_limit", c) }
+            }
+            _ => fail of("product_inventory", c)
+        }
+    }
+    let .Some(size) = source else { fail of("product_camera_source", .Cameras) }
+    if camera_bytes + size > casc.cameras.MAX_TOTAL_BYTES { fail of("camera_policy_limit", .Cameras) }
+    if tables.len() != p.db2.len() || games.len() != 20 { fail no("product_inventory") }
+}
+
+/// A package with tables only.
+fn admit_tables(p: extractor.plan.Plan, files: [casc.package.Artifact]) fails { extractor.Error } {
+    let names: Set<str> = Set.new()
+    let total: u64 = 0
+    for a in files {
+        if a.component != casc.package.Component.Db2 { fail no("product_inventory") }
+        if a.bytes == 0 { fail no("product_empty_artifact") }
+        if a.bytes > extractor.tables.MAX_TABLE_BYTES { fail no("product_file_limit") }
+        let .Some(name) = extractor.terrain.middle(a.path, "dbc/${p.locale.name()}/", ".db2") else { fail no("product_artifact_name") }
+        if !p.has_table(name) || names.contains(name) { fail no("product_inventory") }
+        names.insert(name)
+        total += a.bytes
+        if total > extractor.tables.MAX_TOTAL_BYTES { fail no("product_db2_total_limit") }
+    }
+    if names.len() != p.db2.len() { fail no("product_inventory") }
+}
