@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust binary `forever-source-probe`; same arguments, output and exit codes.
+/// The program `forever-source-probe`: which source tables of a client can be
+/// read, and on request the first tiles of one map. The report contains no path.
+namespace casc_tools.source_probe
+
+const MAX_BYTES: u32 = 134_217_728
+const DEFAULT_TILE_BYTES: u32 = 1_048_576
+const MAX_MAP_TILES: u64 = 4
+
+struct Options { client: str, locale: casc.Locale, build: u32, max_bytes: u32, map: Option<u32>, tile_bytes: u32 }
+
+struct Bad {}
+
+/// A number as Rust reads it: one leading plus sign is allowed.
+fn number(t: str) -> u32 fails { Bad } {
+    let b = std.bytes.of_str(t)
+    let from: u64 = if b.len() > 1 && b[0] == 43 { 1 } else { 0 }
+    let .Some(v) = casc.number(b.view_of()[from..]) else { fail Bad {} }
+    v
+}
+
+fn number_option(args: [str], name: str) -> Option<u32> fails { Bad } {
+    let .Some(t) = casc.acquisition.option(args, name) else { return .None }
+    .Some(number(t)?)
+}
+
+fn options(args: [str]) -> Options fails { Bad } {
+    if args.len() % 2 != 0 { fail Bad {} }
+    for i in 0..args.len() / 2 {
+        let name = args[i * 2]
+        if args[i * 2 + 1].is_empty() || args[i * 2 + 1].starts_with("--") { fail Bad {} }
+        if !casc.json.contains(["--client", "--locale", "--build", "--max-bytes", "--map", "--tile-bytes"], name) { fail Bad {} }
+        for j in 0..i { if args[j * 2] == name { fail Bad {} } }
+    }
+    let .Some(client) = casc.acquisition.option(args, "--client") else { fail Bad {} }
+    let .Some(language) = casc.acquisition.option(args, "--locale") else { fail Bad {} }
+    let .Some(locale) = casc.Locale.parse(language) else { fail Bad {} }
+    let .Some(build) = number_option(args, "--build")? else { fail Bad {} }
+    if build != 70374 && build != 70425 && build != 70450 && build != 70862 { fail Bad {} }
+    let max_bytes = number_option(args, "--max-bytes")? ?? MAX_BYTES
+    let map = number_option(args, "--map")?
+    let tile = number_option(args, "--tile-bytes")?
+    let tile_bytes = tile ?? DEFAULT_TILE_BYTES
+    if max_bytes == 0 || max_bytes > MAX_BYTES || tile_bytes == 0 || tile_bytes > MAX_BYTES || (tile.is_some() && map.is_none()) { fail Bad {} }
+    Options { client: move client, locale, build, max_bytes, map, tile_bytes }
+}
+
+fn catalog(build: u32) -> db2.catalog.Catalog { match build { 70374 => .Build70374, 70425 => .Build70425, 70450 => .Build70450, _ => .Build70862 } }
+/// Build 70374 reads its liquid tables with the first schema.
+fn liquid_catalog(build: u32) -> db2.catalog.Catalog { if build == 70374 { .Pinned } else { catalog(build) } }
+
+fn quoted(code: str) -> str { "\"$code\"" }
+
+/// One read inside the map part: `None` for a good one.
+fn read_status(code: Option<str>) -> str {
+    match code { .Some(c) => "{\"status\":\"error\",\"code\":\"$c\"}", .None => "{\"status\":\"success\"}" }
+}
+
+/// The map part when the map itself could not be resolved.
+fn unresolved(map: u32, status: str, code: str) -> str { "{\"map\":$map,\"status\":\"$status\",\"code\":\"$code\",\"wdt\":null,\"tiles\":[]}" }
+
+fn resolved(map: u32, wdt: Option<str>, tiles: [str]) -> str {
+    let out = "{\"map\":$map,\"status\":\"resolved\",\"wdt\":${read_status(wdt)},\"tiles\":["
+    for i in 0..tiles.len() { out = "$out${if i == 0 { "" } else { "," }}${tiles[i]}" }
+    "$out]}"
+}
+
+/// How one table was read. `proof` is known once its bytes were.
+struct Probe { name: str, code: Option<str> = .None, proof: Option<(bool, bool)> = .None }
+
+fn Probe.json(p: Probe) -> str {
+    let status = if p.code is .Some(c) { "\"status\":\"error\",\"code\":\"$c\"" } else { "\"status\":\"success\"" }
+    let proof = if p.proof is .Some(x) { ",\"full_ckey_verified\":${x.0},\"encoded_key_authenticated\":${x.1}" } else { "" }
+    "{\"name\":\"${p.name}\",$status$proof}"
+}
+
+struct Report { requested: u32, resolved: Option<u32> = .None, admitted: bool = false, admission: str, build_info: Option<str> = .None, sources: Vec<str> = [], map: Option<str> = .None, exit: u8 = 0 }
+
+fn Report.json(r: Report) -> str {
+    let sources = ""
+    for i in 0..r.sources.len() { sources = "$sources${if i == 0 { "" } else { "," }}${r.sources[i]}" }
+    let build = if r.resolved is .Some(n) { "$n" } else { "null" }
+    let info = if r.build_info is .Some(c) { quoted(c) } else { "null" }
+    let map = if r.map is .Some(m) { ",\"map\":$m" } else { "" }
+    "{\"report_version\":1,\"requested_build\":${r.requested},\"resolved_build\":$build,\"admitted\":${r.admitted},\"admission_code\":\"${r.admission}\",\"build_info_code\":$info,\"source_policy\":\"continue_in_product_order\",\"sources\":[$sources]$map,\"paths_redacted\":true}"
+}
+
+struct MapRows { rows: Vec<db2.sources.DirectRecord<db2.sources.VMapFields>>, direct: u64 }
+
+fn read_objects(mut store: casc.store.LocalStore, o: Options) -> Probe needs { std.os.Libc } {
+    let p = Probe { name: "gameobject_display_info" }
+    let f: casc.store.AvailableSource = match move (try store.read_available(.Exact(o.build), casc.collision.GAME_OBJECTS_ID, casc.store.Bounds { max_decoded: o.max_bytes.to_u64() })) {
+        .Ok(f) => f
+        .Err(e) => { p.code = .Some(e.code()); return p }
+    }
+    p.proof = .Some((f.data.full_ckey_verified, f.encoded_key_authenticated))
+    db2.available.read<db2.sources.GameObjectFields, casc.store.AvailableSource>(f, catalog(o.build)) catch { e => { p.code = .Some(e.code()); return p } }
+    p
+}
+
+/// Reads the map list. The rows are kept only if one map was asked for.
+fn read_maps(mut store: casc.store.LocalStore, o: Options, mut rows: Option<MapRows>) -> Probe needs { std.os.Libc } {
+    let p = Probe { name: "map" }
+    let f: casc.store.AvailableSource = match move (try store.read_available(.Exact(o.build), casc.collision.MAPS_ID, casc.store.Bounds { max_decoded: o.max_bytes.to_u64() })) {
+        .Ok(f) => f
+        .Err(e) => { p.code = .Some(e.code()); return p }
+    }
+    p.proof = .Some((f.data.full_ckey_verified, f.encoded_key_authenticated))
+    db2.available.read<db2.sources.MapFields, casc.store.AvailableSource>(f, catalog(o.build)) catch { e => { p.code = .Some(e.code()); return p } }
+    if o.map.is_none() { return p }
+    let read = db2.available.read<db2.sources.VMapFields, casc.store.AvailableSource>(f, catalog(o.build)) catch { e => { p.code = .Some(e.code()); return p } }
+    let db2.available.AvailableRecords { records, .. } = move read
+    let direct = records.direct.len()
+    let all = db2.sources.vmap_maps(move records) catch { e => { p.code = .Some(e.code()); return p } }
+    rows = .Some(MapRows { rows: move all, direct })
+    p
+}
+
+fn read_liquid<T: db2.sources.Project>(mut store: casc.store.LocalStore, o: Options, name: str, id: u32) -> Probe needs { std.os.Libc } {
+    let p = Probe { name: name.clone() }
+    let f = store.read_file(id, casc.store.Bounds { max_decoded: o.max_bytes.to_u64() }) catch { e => { p.code = .Some(e.code()); return p } }
+    db2.sources.read<T>(f.bytes, liquid_catalog(o.build)) catch { e => { p.code = .Some(e.code()); return p } }
+    p
+}
+
+/// Reads the WDT of one map and its first tiles.
+fn read_map(mut store: casc.store.LocalStore, id: u32, tile_bytes: u32, list: MapRows) -> str needs { std.os.Libc } {
+    let at: Option<u64> = .None
+    let copied = false
+    for i in 0..list.rows.len() {
+        if list.rows[i].id != id { continue }
+        if i < list.direct { if at.is_none() { at = .Some(i) } } else { copied = true }
+    }
+    let .Some(row) = at else {
+        return if copied { unresolved(id, "error", "collision_plan_copied_selection") } else { unresolved(id, "not_present", "map_not_present") }
+    }
+    if list.rows[row].fields.wdt_file_data_id == 0 { return unresolved(id, "inactive", "map_inactive") }
+    let l = casc.collision.PlanLimits {}
+    let maps = casc.collision.Maps.new(list.rows, list.direct, .MapAndAncestors(id), l) catch { e => return unresolved(id, "error", e.code()) }
+    let .Some(entry) = maps.get(id) else { return unresolved(id, "not_present", "map_not_present") }
+    // No default file limit of a collision run is below the largest cap here.
+    let bounds = casc.store.Bounds { max_decoded: std.num.min(tile_bytes.to_u64(), 67_108_864) }
+    let file = store.read_file(entry.wdt_file_data_id, bounds) catch { e => return resolved(id, .Some(e.code()), []) }
+    let wdt = casc.collision.Wdt.parse(file.bytes, l) catch { e => return resolved(id, .Some(e.code()), []) }
+    let directory = maps.directories[entry.ordinal].clone()
+    wdt.check_tiles(directory, maps.name_limit, l) catch { e => return resolved(id, .Some(e.code()), []) }
+    let out: Vec<str> = []
+    for t in wdt.tiles(directory) {
+        if out.len() == MAX_MAP_TILES { break }
+        match t.target {
+            .FileDataId(n) => match try store.read_file(n, bounds) { .Ok(_) => out.push(read_status(.None)), .Err(e) => out.push(read_status(.Some(e.code()))) }
+            .Name(_) => out.push(read_status(.Some("collision_tile_target_not_file_data_id")))
+        }
+    }
+    resolved(id, .None, out)
+}
+
+/// The report of a client that was refused before any table was read.
+fn stopped(o: Options, code: str, opened: bool, exit: u8) -> Report {
+    let r = Report { requested: o.build, admission: if opened { "ok" } else { code.clone() }, admitted: opened, exit }
+    if opened { r.resolved = .Some(o.build); r.build_info = .Some(code.clone()) }
+    if o.map is .Some(m) { r.map = .Some(unresolved(m, "not_attempted", code)) }
+    r
+}
+
+fn probe(o: Options) -> Report needs { std.os.Libc } {
+    let gate: casc.admission.Gate = .Exact(o.build)
+    casc.admission.admit(o.client, gate) catch { e => return stopped(o, e.code(), false, e.exit_code().to_u8()) }
+    let options = casc.store.Options { locale: o.locale, index_layouts: [casc.index.Layout.Contiguous; 16], root_layout: .Header50893V2, limits: casc.store.Limits.standard() }
+    let store = casc.store.LocalStore.open(o.client, options, .None, gate) catch { x => {
+        let e: casc.Error = .LocalStore(x)
+        return stopped(o, e.code(), true, e.exit_code().to_u8())
+    } }
+    let r = Report { requested: o.build, resolved: .Some(store.build.build), admitted: true, admission: "ok", build_info: .Some("ok") }
+    let rows: Option<MapRows> = .None
+    r.sources.push(read_objects(mut store, o).json())
+    let list = read_maps(mut store, o, mut rows)
+    r.sources.push(list.json())
+    r.sources.push(read_liquid<db2.sources.LiquidMaterialFields>(mut store, o, "liquid_material", casc.collision.MATERIALS_ID).json())
+    r.sources.push(read_liquid<db2.sources.LiquidTypeFields>(mut store, o, "liquid_type", casc.collision.TYPES_ID).json())
+    if o.map is .Some(id) {
+        r.map = .Some(if rows is .Some(found) { read_map(mut store, id, o.tile_bytes, found) } else { unresolved(id, "error", list.code ?? "map_source_not_available") })
+    }
+    r
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = options(std.os.args()) catch { _ => {
+        std.sys.Stdio.write_out("{\"report_version\":1,\"status\":\"error\",\"code\":\"invalid_invocation\",\"paths_redacted\":true}\n")?
+        return 2
+    } }
+    let r = probe(o)
+    std.sys.Stdio.write_out("${r.json()}\n")?
+    r.exit
+}

@@ -158,7 +158,7 @@ pub fn Wdt.parse(b: [u8], l: PlanLimits) -> Wdt fails { Error } {
 fn Wdt.by_id(w: Wdt) -> bool { w.flags & 0x200 != 0 }
 
 /// Refuses a directory from which no tile name can be made.
-fn Wdt.check_tiles(w: Wdt, directory: str, name_limit: u64, l: PlanLimits) fails { Error } {
+pub fn Wdt.check_tiles(w: Wdt, directory: str, name_limit: u64, l: PlanLimits) fails { Error } {
     if w.by_id() || w.present == 0 { return }
     let d = std.bytes.of_str(directory)
     for b in d.view_of() { if b == 0 || b > 127 { fail .DirectoryName } }
@@ -169,7 +169,7 @@ pub enum TileTarget { FileDataId(u32), Name(str) }
 pub struct Tile { x: u8, y: u8, target: TileTarget }
 
 /// The tiles with placements, by column and then row.
-fn Wdt.tiles(w: Wdt, directory: str) -> Vec<Tile> {
+pub fn Wdt.tiles(w: Wdt, directory: str) -> Vec<Tile> {
     let out: Vec<Tile> = []
     let .Some(main) = w.main else { return out }
     for x in 0..64u64 {

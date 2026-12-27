@@ -14,7 +14,7 @@ a new comparison run.
 | `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
-| `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs and collision ported, synthetic comparison identical; the source probe pending |
+| `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
 | `forever-navigation` | | pending |
 | `forever-extractor` | | pending |
 
@@ -23,6 +23,8 @@ cd blood && blood check && blood test && blood lint
 terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
+casc-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR   # the second outside any Git checkout
+casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 ```
 
 Known differences: the Rust crate counts every byte a collision run holds, and

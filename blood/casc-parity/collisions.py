@@ -114,9 +114,8 @@ def build_world(scope, named):
         elif R.random() < .004: files[i] = damage(files[i]); seal.pop(i, 0)
     return build, files, names, seal, lost, locked, order
 
-def one(path):
-    scope = R.choice([0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22), 25, 25, 26, 26, 27, 27, 27, 27, 28, 29]); named = R.random() < .5
-    build, files, names, seal, lost, locked, order = build_world(scope, named); routes = {}; records = []; rows = []
+def write_world(path, scope, build, files, names, seal, lost, locked):
+    routes = {}; records = []; rows = []
     for i, d in sorted(files.items()):
         ck = md5(d); sealed = seal.get(i); rows.append((i, ck, names.get(i, i)))
         if i in lost: continue
@@ -126,6 +125,10 @@ def one(path):
         if all(x[0] != k for x in records): records.append((k, b, 0))
     blocks = [(2, 0, [(i, k, None) for i, k, _ in rows if i not in names])] + ([(2, 0, [r for r in rows if r[0] in names])] if names else [])
     write_client(path, list(routes.values()), records, root_file([b for b in blocks if b[2]], 3), 'wowf' if scope == 24 else 'wow_classic_beta', f'1.60.1.{build}')
+def one(path):
+    scope = R.choice([0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22), 25, 25, 26, 26, 27, 27, 27, 27, 28, 29]); named = R.random() < .5
+    build, files, names, seal, lost, locked, order = build_world(scope, named)
+    write_world(path, scope, build, files, names, seal, lost, locked)
     limits = []
     if R.random() < .12: limits = [R.randrange(26 if scope > 24 else 16), R.choice([0, 1, 2, 3, 5, 9, R.randrange(40), R.randrange(3000), R.randrange(60000)])]
     return [scope, build, named, R.choice(order) if R.random() < .97 else 424242, *limits], [os.path.basename(path).encode()]
