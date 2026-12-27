@@ -2,6 +2,7 @@
 //! Runs the synthetic cases through the Rust crate. main.blood writes the same layout.
 use forever_vmap::{M2Collision, RawM2, bih, vmo, wmo::{self, doodads, liquid::LiquidLookup, raw}};
 mod places;
+mod stores;
 type Out = Vec<u8>;
 type Fail = &'static str;
 fn p(o: &mut Out, v: u32) { o.extend_from_slice(&v.to_le_bytes()) }
@@ -61,7 +62,7 @@ fn model(o: &mut Out, m: Result<vmo::Model, vmo::Error>, c: &Case) -> Result<(),
     blob(o, m.bytes()); vstats(o, m.stats());
     read(o, &change(m.bytes(), c), c)
 }
-fn run(o: &mut Out, c: &Case) -> Result<(), Fail> {
+fn run(o: &mut Out, c: &Case, base: &std::path::Path) -> Result<(), Fail> {
     match c.op {
         0 => {
             let Some(m) = M2Collision::parse(c.data, Default::default()).map_err(|e| e.code())? else { o.extend_from_slice(b"none"); return Ok(()) };
@@ -77,7 +78,7 @@ fn run(o: &mut Out, c: &Case) -> Result<(), Fail> {
             let r = RawM2::parse(&raw, Default::default()).map_err(|e| e.code())?;
             blob(o, vmo::convert_m2(&r, vlimits(c)).map_err(|e| e.code())?.bytes()); Ok(())
         }
-        7 => places::object_file(o, c), 8 => places::numbers(o, c), 9 => places::map(o, c), 10 => places::model_lists(o, c), 11 => places::rays(o, c),
+        7 => places::object_file(o, c), 8 => places::numbers(o, c), 9 => places::map(o, c), 10 => places::model_lists(o, c), 11 => places::rays(o, c), 12 => stores::run(o, c, base),
         2 | 3 | 6 => {
             let mut at = 0; let mut parts = vec![];
             while at < c.data.len() { let n = w(c.data, at) as usize; parts.push(&c.data[at + 4..at + 4 + n]); at += 4 + n }
@@ -120,6 +121,9 @@ fn run(o: &mut Out, c: &Case) -> Result<(), Fail> {
 }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    // pack SEED COUNT NEW_DIR CASES, or CASES OUTPUT [PACKAGES]
+    if a[1] == "pack" { return stores::pack(a[2].parse().unwrap(), a[3].parse().unwrap(), a[4].as_ref(), a[5].as_ref()) }
+    let base = std::path::Path::new(a.get(3).map_or("", |v| v));
     let d = std::fs::read(&a[1]).unwrap();
     let mut o = vec![]; let mut at = 0;
     while at < d.len() {
@@ -127,7 +131,7 @@ fn main() {
         let body = at + 20 + k;
         let c = Case { op: w(&d, at + 4), arg: w(&d, at + 8), memory: w(&d, at + 12) as usize, changes: &d[at + 20..body], data: &d[body..body + n] };
         // Output before a failure stays, so every stage is compared.
-        match run(&mut o, &c) { Ok(()) => o.extend_from_slice(b"ok\n"), Err(e) => { o.extend_from_slice(e.as_bytes()); o.push(b'\n') } }
+        match run(&mut o, &c, base) { Ok(()) => o.extend_from_slice(b"ok\n"), Err(e) => { o.extend_from_slice(e.as_bytes()); o.push(b'\n') } }
         at = body + n;
         o.extend_from_slice(format!("#{at}\n").as_bytes());
     }

@@ -1,0 +1,938 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (store: load, loaded, manager, memory, source).
+/// The finished files of a package, loaded tile by tile and queried in memory.
+/// A load either works completely or changes nothing. Loading a tile again adds
+/// one more reference; one unload removes all of them. The source is passed to
+/// each call that reads. If it reports a changed file, the store stops working.
+namespace vmap.store
+
+pub const MAX_FILE_BYTES: u64 = 134_217_728
+pub const MAX_MEMORY_BYTES: u64 = 1_073_741_824
+pub const MAX_MAPS: u64 = 4096
+pub const MAX_TILES: u64 = 65_536
+pub const MAX_MODELS: u64 = 65_536
+pub const MAX_SLOTS: u64 = 1_000_000
+pub const MAX_REFERENCES: u64 = 16_000_000
+pub const MAX_PARENT_DEPTH: u64 = 1024
+pub const MAX_LOAD_BYTES: u64 = 1_073_741_824
+pub const MAX_LOAD_WORK: u64 = 128_000_000
+/// Half the map width, where the server mirrors X and Y.
+pub const WORLD_MIDPOINT: u32 = 0x4685_5555
+pub const INVALID_HEIGHT: f32 = -200000.0
+/// What one item of each list costs in the Rust structures.
+const PARENT_BYTES: u64 = 20
+const MAP_BYTES: u64 = 176
+const MODEL_BYTES: u64 = 256
+const SLOT_BYTES: u64 = 152
+const TILE_BYTES: u64 = 40
+const PENDING_BYTES: u64 = 144
+const ADDED_BYTES: u64 = 264
+
+@derive(Copy)
+pub struct Limits {
+    max_file_bytes: u64 = MAX_FILE_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+    max_maps: u64 = MAX_MAPS
+    max_tiles: u64 = MAX_TILES
+    max_models: u64 = MAX_MODELS
+    max_slots: u64 = MAX_SLOTS
+    max_references: u64 = MAX_REFERENCES
+    max_parent_depth: u64 = MAX_PARENT_DEPTH
+    max_load_bytes: u64 = MAX_LOAD_BYTES
+    max_load_work: u64 = MAX_LOAD_WORK
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_file_bytes > MAX_FILE_BYTES || l.max_memory_bytes > MAX_MEMORY_BYTES || l.max_maps > MAX_MAPS || l.max_tiles > MAX_TILES || l.max_models > MAX_MODELS || l.max_slots > MAX_SLOTS || l.max_references > MAX_REFERENCES || l.max_parent_depth > MAX_PARENT_DEPTH || l.max_load_bytes > MAX_LOAD_BYTES || l.max_load_work > MAX_LOAD_WORK { fail .InvalidLimits }
+}
+
+@derive(Copy)
+pub struct Options { load_path_only_models: bool = false, enable_line_of_sight: bool = true, enable_height: bool = true }
+
+/// Both parent columns as the client has them; None stands for its -1.
+@derive(Copy)
+pub struct MapParent { map_id: u32, parent: Option<u32>, cosmetic_parent: Option<u32> }
+
+fn MapParent.effective(p: MapParent) -> Option<u32> { if p.parent.is_some() { p.parent } else { p.cosmetic_parent } }
+
+@derive(Copy, Eq)
+pub enum SourceError { Io, InputChanged, Limit }
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLimits
+    Limit
+    WorkLimit
+    Allocation
+    Topology
+    UnknownMap
+    Coordinates
+    Disabled
+    Poisoned
+    MissingTree
+    MissingTile
+    MissingIndex
+    MissingModel
+    EmptyTree
+    Association
+    Name
+    Source(SourceError)
+    Assembly(vmap.assembly.Error)
+    Model(vmap.vmo.Error)
+    Query(vmap.query.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "store_invalid_limits"
+        .Limit => "store_policy_limit"
+        .WorkLimit => "store_work_limit"
+        .Allocation => "store_allocation"
+        .Topology => "store_parent_topology"
+        .UnknownMap => "store_unknown_map"
+        .Coordinates => "store_tile_coordinates"
+        .Disabled => "store_disabled"
+        .Poisoned => "store_input_changed"
+        .MissingTree => "store_missing_tree"
+        .MissingTile => "store_missing_tile"
+        .MissingIndex => "store_missing_index"
+        .MissingModel => "store_missing_model"
+        .EmptyTree => "store_empty_tree"
+        .Association => "store_association"
+        .Name => "store_model_name"
+        .Source(_) => "store_source"
+        .Assembly(_) => "store_assembly"
+        .Model(_) => "store_model"
+        .Query(_) => "store_query"
+    }
+}
+
+// ---------------------------------------------------------------- source
+
+@derive(Copy)
+pub enum Artifact { Tree(u32), Tile(u32, u16, u8), Index(u32, u16, u8), Model([u8]) }
+
+@derive(Copy, Eq)
+pub enum Presence { Missing, Present }
+
+/// Where a source puts the bytes. Each growth is admitted before it happens.
+pub struct ReadBuffer { bytes: Vec<u8>, room: u64, limit: u64, memory: Memory }
+
+pub fn ReadBuffer.append(mut r: ReadBuffer, b: [u8]) fails { SourceError } {
+    let wanted = r.bytes.len() + b.len()
+    if wanted > r.limit { fail .Limit }
+    if wanted > r.room {
+        let growth = std.num.min(std.num.max(wanted, r.room * 2), r.limit)
+        r.memory.reserve(mut r.room, growth, 1) catch { _ => fail .Limit }
+        r.bytes.reserve(growth - r.bytes.len())
+    }
+    r.bytes.push_bytes(b)
+}
+
+/// Memory in use, counted as the Rust structures would need it.
+@derive(Copy)
+pub struct Memory { live: u64, peak: u64, limit: u64 }
+
+fn Memory.free(m: Memory) -> u64 { if m.live > m.limit { 0 } else { m.limit - m.live } }
+fn Memory.observe(mut m: Memory, extra: u64) fails { Error } {
+    if m.live + extra > m.limit { fail .Limit }
+    m.peak = std.num.max(m.peak, m.live + extra)
+}
+fn Memory.charge(mut m: Memory, bytes: u64) fails { Error } {
+    m.observe(bytes)?
+    m.live += bytes
+}
+/// Grows a list from `room` to `desired` items; both exist for a moment.
+fn Memory.reserve(mut m: Memory, mut room: u64, desired: u64, width: u64) fails { Error } {
+    if desired <= room { return }
+    m.observe(desired * width)?
+    m.live += (desired - room) * width
+    room = desired
+}
+/// Grows by doubling when one more item does not fit.
+fn Memory.one_more(mut m: Memory, held: u64, mut room: u64, width: u64, ceiling: u64) fails { Error } {
+    if held + 1 > ceiling { fail .Limit }
+    if held + 1 <= room { return }
+    m.reserve(mut room, std.num.min(std.num.max(held + 1, room * 2), ceiling), width)?
+}
+
+struct Work { reads: u64, bytes: u64, used: u64, cap: u64, byte_cap: u64 }
+
+fn Work.charge(mut w: Work, n: u64) fails { Error } {
+    if n > w.cap - w.used { fail .WorkLimit }
+    w.used += n
+}
+
+/// A complete file and the memory counted for it, or None when it is missing.
+struct Loaded { bytes: Vec<u8>, room: u64 }
+
+fn fetch(mut source: RootedSource, a: Artifact, limits: Limits, mut memory: Memory, mut work: Work) -> Option<Loaded> needs { std.os.Libc } fails { Error } {
+    work.charge(1)?
+    work.reads += 1
+    let out = ReadBuffer { bytes: [], room: 0, limit: std.num.min(limits.max_file_bytes, work.byte_cap - work.bytes), memory }
+    let result = try source.read(a, mut out)
+    memory = out.memory
+    work.bytes += out.bytes.len()
+    match result {
+        .Err(e) => fail .Source(e)
+        .Ok(.Missing) => {
+            if !out.bytes.is_empty() { fail .Source(.Io) }
+            memory.live -= out.room
+            .None
+        }
+        .Ok(.Present) => .Some(Loaded { bytes: move out.bytes, room: out.room })
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+@derive(Copy)
+pub struct Stats {
+    maps: u64 = 0
+    tiles: u64 = 0
+    models: u64 = 0
+    primitive_slots: u64 = 0
+    active_instances: u64 = 0
+    model_references: u64 = 0
+    tile_references: u64 = 0
+    resident_bytes: u64 = 0
+    peak_bytes: u64 = 0
+    source_reads: u64 = 0
+    source_bytes: u64 = 0
+    load_work: u64 = 0
+}
+
+@derive(Copy)
+pub struct MapStats { primitive_slots: u64, active_instances: u64, tiles: u64, tile_references: u64 }
+
+@derive(Copy)
+pub struct LoadReport { used_map_id: u32, records: u64, references_added: u64, new_models: u64, repeated: bool }
+
+@derive(Copy)
+pub struct StoreHit { spawn_id: u32, slot: u32, hit: vmap.query.Hit }
+
+struct Binding { record: Vec<u8>, instance: vmap.query.Instance }
+fn Binding.id(b: Binding) -> u32 { vmap.word(b.record, 2) }
+
+/// `bounds` is the region of the tree that leads to this position.
+/// `model` is None while no loaded tile uses the binding.
+struct Slot { bounds: [f32; 6], binding: Option<Binding>, model: Option<u64>, references: u64 }
+struct Tile { x: u16, y: u8, references: Vec<u32>, room: u64, loads: u64 }
+struct Map { id: u32, tree: vmap.assembly.OwnedTree, slots: Vec<Slot>, tiles: Vec<Tile>, tile_room: u64 }
+struct Model { name: Vec<u8>, model: vmap.vmo.Owned }
+
+/// Maps and parents are sorted by id. A model keeps its place in `models`;
+/// `model_index` lists those places by name.
+struct Core { parents: Vec<MapParent>, maps: Vec<Map>, map_room: u64, models: Vec<Option<Model>>, model_uses: Vec<u64>, model_room: u64, model_index: Vec<u64>, index_room: u64 }
+
+fn Core.parent(c: Core, id: u32) -> Option<u32> fails { Error } {
+    let at = find_parent(c.parents, id)
+    if at == c.parents.len() { fail .UnknownMap }
+    c.parents[at].effective()
+}
+
+fn find_parent(rows: [MapParent], id: u32) -> u64 {
+    let low: u64 = 0
+    let high = rows.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if rows[middle].map_id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < rows.len() && rows[low].map_id == id { low } else { rows.len() }
+}
+
+/// The map's position, or None.
+fn Core.map(c: Core, id: u32) -> Option<u64> {
+    for i in 0..c.maps.len() { if c.maps[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Negative, zero or positive, as the first difference between two names.
+fn order(a: [u8], b: [u8]) -> i32 {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+fn Core.compare(c: Core, handle: u64, name: [u8]) -> i32 { if c.models[handle] is .Some(m) { order(m.name, name) } else { -1 } }
+
+/// Where a name is in `model_index`, or where it belongs.
+fn Core.name_place(c: Core, name: [u8]) -> u64 {
+    let low: u64 = 0
+    let high = c.model_index.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if c.compare(c.model_index[middle], name) < 0 { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn Core.model(c: Core, name: [u8]) -> Option<u64> {
+    let at = c.name_place(name)
+    if at < c.model_index.len() && c.compare(c.model_index[at], name) == 0 { .Some(c.model_index[at]) } else { .None }
+}
+
+fn Core.stats(c: Core) -> Stats {
+    let s = Stats { maps: c.maps.len(), resident_bytes: c.parents.len() * PARENT_BYTES + c.map_room * MAP_BYTES + c.model_room * MODEL_BYTES + c.index_room * 8 }
+    for m in c.maps {
+        s.primitive_slots += m.slots.len()
+        s.tiles += m.tiles.len()
+        s.resident_bytes += m.tree.capacity + m.slots.len() * SLOT_BYTES + m.tile_room * TILE_BYTES
+        for slot in m.slots {
+            if slot.binding is .Some(b) {
+                s.resident_bytes += b.record.len()
+                if slot.references != 0 { s.active_instances += 1 }
+            }
+        }
+        for t in m.tiles {
+            s.tile_references += t.references.len()
+            s.resident_bytes += t.room * 4
+        }
+    }
+    for n in c.model_uses { s.model_references += n }
+    for held in c.models {
+        if held is .Some(m) {
+            s.models += 1
+            s.resident_bytes += m.name.len() + m.model.stats.resident_bytes
+        }
+    }
+    s
+}
+
+pub struct StaticStore { core: Core, options: Options, limits: Limits, poisoned: bool, counters: Stats }
+
+pub fn StaticStore.new(parents: [MapParent], options: Options, limits: Limits) -> StaticStore fails { Error } {
+    limits.validate()?
+    if parents.len() > limits.max_maps || parents.len() * PARENT_BYTES > limits.max_memory_bytes { fail .Limit }
+    let rows: Vec<MapParent> = parents.to_vec()
+    rows.sort_unstable_by(|a, b| a.map_id.cmp(b.map_id))
+    for i in 1..rows.len() { if rows[i - 1].map_id == rows[i].map_id { fail .Topology } }
+    for p in rows {
+        if p.parent == .Some(u32.MAX) || p.cosmetic_parent == .Some(u32.MAX) { fail .Topology }
+        if p.parent.is_some() && p.cosmetic_parent.is_some() && p.parent != p.cosmetic_parent { fail .Topology }
+        let next = p.effective()
+        let depth: u64 = 0
+        while next is .Some(id) {
+            depth += 1
+            if id == p.map_id || depth > limits.max_parent_depth { fail .Topology }
+            let at = find_parent(rows, id)
+            if at == rows.len() { fail .Topology }
+            next = rows[at].effective()
+        }
+    }
+    let counters = Stats { peak_bytes: rows.len() * PARENT_BYTES }
+    StaticStore { core: Core { parents: move rows, maps: [], map_room: 0, models: [], model_uses: [], model_room: 0, model_index: [], index_room: 0 }, options, limits, poisoned: false, counters }
+}
+
+pub fn StaticStore.contains_map(s: StaticStore, id: u32) -> bool { s.core.map(id).is_some() }
+pub fn StaticStore.is_declared(s: StaticStore, id: u32) -> bool { find_parent(s.core.parents, id) != s.core.parents.len() }
+
+pub fn StaticStore.stats(s: StaticStore) -> Stats {
+    let out = s.core.stats()
+    out.peak_bytes = s.counters.peak_bytes
+    out.source_reads = s.counters.source_reads
+    out.source_bytes = s.counters.source_bytes
+    out.load_work = s.counters.load_work
+    out
+}
+
+pub fn StaticStore.map_stats(s: StaticStore, id: u32) -> Option<MapStats> {
+    let .Some(at) = s.core.map(id) else { return .None }
+    let out = MapStats { primitive_slots: s.core.maps[at].slots.len(), active_instances: 0, tiles: s.core.maps[at].tiles.len(), tile_references: 0 }
+    for slot in s.core.maps[at].slots { if slot.references != 0 { out.active_instances += 1 } }
+    for t in s.core.maps[at].tiles { out.tile_references += t.references.len() }
+    .Some(out)
+}
+
+pub fn StaticStore.model_references(s: StaticStore, name: [u8]) -> Option<u64> {
+    let .Some(at) = s.core.model(name) else { return .None }
+    .Some(s.core.model_uses[at])
+}
+
+fn StaticStore.ready(s: StaticStore, id: u32) fails { Error } {
+    if s.poisoned { fail .Poisoned }
+    let _ = s.core.parent(id)?
+}
+
+pub fn StaticStore.effective_parent(s: StaticStore, id: u32) -> Option<u32> fails { Error } {
+    if s.poisoned { fail .Poisoned }
+    s.core.parent(id)?
+}
+
+pub fn StaticStore.verify_source(mut s: StaticStore, mut source: RootedSource) needs { std.os.Libc } fails { Error } {
+    if s.poisoned { fail .Poisoned }
+    source.verify_unchanged() catch { e => fail s.noted(.Source(e)) }
+}
+
+/// Remembers a changed input for good.
+fn StaticStore.noted(mut s: StaticStore, e: Error) -> Error {
+    if e == Error.Source(SourceError.InputChanged) { s.poisoned = true }
+    e
+}
+
+pub fn StaticStore.init_map(mut s: StaticStore, mut source: RootedSource, map: u32) needs { std.os.Libc, vmap.Libm } fails { Error } {
+    let _ = s.load(mut source, map, .None, false)?
+}
+
+pub fn StaticStore.load_tile(mut s: StaticStore, mut source: RootedSource, map: u32, x: u16, y: u8) -> LoadReport needs { std.os.Libc, vmap.Libm } fails { Error } {
+    if x > 32767 { fail .Coordinates }
+    let .Some(r) = s.load(mut source, map, .Some((x, y)), false)? else { fail .Association }
+    r
+}
+
+/// None when the map has no tree, an empty one, or neither file for this tile.
+/// A package with only part of what it needs is still an error.
+pub fn StaticStore.load_optional_tile(mut s: StaticStore, mut source: RootedSource, map: u32, x: u16, y: u8) -> Option<LoadReport> needs { std.os.Libc, vmap.Libm } fails { Error } {
+    if x > 32767 { fail .Coordinates }
+    match try s.load(mut source, map, .Some((x, y)), true) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e != Error.MissingTree && e != Error.EmptyTree { fail e }
+            s.verify_source(mut source)?
+            .None
+        }
+    }
+}
+
+fn StaticStore.load(mut s: StaticStore, mut source: RootedSource, map: u32, tile: Option<(u16, u8)>, optional: bool) -> Option<LoadReport> needs { std.os.Libc, vmap.Libm } fails { Error } {
+    s.ready(map)?
+    if !s.options.enable_line_of_sight && !s.options.enable_height { fail .Disabled }
+    s.verify_source(mut source)?
+    let resident = s.core.stats().resident_bytes
+    let memory = Memory { live: resident, peak: resident, limit: s.limits.max_memory_bytes }
+    let work = Work { reads: 0, bytes: 0, used: 0, cap: s.limits.max_load_work, byte_cap: s.limits.max_load_bytes }
+    let made = try prepare(mut source, s.core, map, tile, optional, s.options, s.limits, mut memory, mut work)
+    s.counters.peak_bytes = std.num.max(s.counters.peak_bytes, memory.peak)
+    s.counters.source_reads += work.reads
+    s.counters.source_bytes += work.bytes
+    s.counters.load_work += work.used
+    match move made {
+        .Err(e) => fail s.noted(e)
+        .Ok(plan) => {
+            source.verify_unchanged() catch { e => fail s.noted(.Source(e)) }
+            commit(mut s.core, move plan)
+        }
+    }
+}
+
+pub fn StaticStore.unload_tile(mut s: StaticStore, map: u32, x: u16, y: u8) -> bool fails { Error } {
+    s.ready(map)?
+    if x > 32767 { fail .Coordinates }
+    let .Some(mi) = s.core.map(map) else { return false }
+    let ti: u64 = 0
+    while ti < s.core.maps[mi].tiles.len() && (s.core.maps[mi].tiles[ti].x != x || s.core.maps[mi].tiles[ti].y != y) { ti += 1 }
+    if ti == s.core.maps[mi].tiles.len() { return false }
+    let tile = s.core.maps[mi].tiles.remove(ti) catch { _ => return false }
+    for ordinal in tile.references {
+        let released: Option<u64> = .None
+        let at = ordinal.to_u64()
+        s.core.maps[mi].slots[at].references -= 1
+        if s.core.maps[mi].slots[at].references == 0 {
+            released = s.core.maps[mi].slots[at].model
+            s.core.maps[mi].slots[at].model = .None
+        }
+        if released is .Some(handle) { release(mut s.core, handle) }
+    }
+    if s.core.maps[mi].tiles.is_empty() { drop_at(mut s.core.maps, mi) }
+    true
+}
+
+pub fn StaticStore.unload_map(mut s: StaticStore, map: u32) -> bool fails { Error } {
+    s.ready(map)?
+    let .Some(mi) = s.core.map(map) else { return false }
+    let removed = s.core.maps.remove(mi) catch { _ => return false }
+    for slot in removed.slots {
+        if slot.model is .Some(handle) { release(mut s.core, handle) }
+    }
+    true
+}
+
+/// A wrong position stops the program instead of being reported.
+fn drop_at<T>(mut v: Vec<T>, at: u64) requires at < v.len() { let _ = v.remove(at) catch { _ => return } }
+fn put_at<T>(mut v: Vec<T>, at: u64, move x: T) requires at <= v.len() { v.insert(at, move x) catch { _ => return } }
+
+fn release(mut c: Core, handle: u64) {
+    c.model_uses[handle] -= 1
+    if c.model_uses[handle] != 0 { return }
+    for i in 0..c.model_index.len() {
+        if c.model_index[i] == handle {
+            drop_at(mut c.model_index, i)
+            break
+        }
+    }
+    c.models[handle] = .None
+}
+
+// ---------------------------------------------------------------- loading
+
+struct Pending { ordinal: u64, binding: Option<Binding>, handle: u64 }
+struct Added { handle: u64, value: Model }
+
+/// Everything a load will change, complete and checked.
+struct Plan { map_id: u32, new_map: Option<Map>, pending: Vec<Pending>, added: Vec<Added>, index: Option<Vec<u64>>, appended: u64, tile: Option<Tile>, report: Option<LoadReport> }
+
+fn commit(mut c: Core, move plan: Plan) -> Option<LoadReport> {
+    let Plan { map_id, new_map, pending, added, index, appended, tile, report } = move plan
+    if appended != 0 {
+        c.model_room = c.models.len() + appended
+        for _ in 0..appended {
+            c.models.push(.None)
+            c.model_uses.push(0)
+        }
+    }
+    for a in move added {
+        let Added { handle, value } = move a
+        c.models[handle] = .Some(move value)
+    }
+    if move index is .Some(v) {
+        c.index_room = v.len()
+        c.model_index = move v
+    }
+    if move new_map is .Some(m) {
+        let at: u64 = 0
+        while at < c.maps.len() && c.maps[at].id < m.id { at += 1 }
+        c.map_room = c.maps.len() + 1
+        put_at(mut c.maps, at, move m)
+    }
+    let .Some(mi) = c.map(map_id) else { return report }
+    for p in move pending {
+        let Pending { ordinal, binding, handle } = move p
+        if binding.is_some() { c.maps[mi].slots[ordinal].binding = move binding }
+        if c.maps[mi].slots[ordinal].references == 0 {
+            c.maps[mi].slots[ordinal].model = .Some(handle)
+            c.model_uses[handle] += 1
+        }
+        c.maps[mi].slots[ordinal].references += 1
+    }
+    if move tile is .Some(t) {
+        let at: u64 = 0
+        while at < c.maps[mi].tiles.len() && (c.maps[mi].tiles[at].x != t.x || c.maps[mi].tiles[at].y != t.y) { at += 1 }
+        if at < c.maps[mi].tiles.len() { c.maps[mi].tiles[at] = move t } else {
+            c.maps[mi].tile_room = c.maps[mi].tiles.len() + 1
+            c.maps[mi].tiles.push(move t)
+        }
+    }
+    report
+}
+
+fn component(limits: Limits, memory: Memory) -> vmap.assembly.Limits {
+    vmap.assembly.Limits {
+        max_spawns: limits.max_slots
+        max_associations: std.num.min(limits.max_references, vmap.assembly.MAX_ASSOCIATIONS)
+        max_tile_bytes: std.num.min(limits.max_file_bytes, vmap.assembly.MAX_TILE_BYTES)
+        max_output_bytes: limits.max_file_bytes
+        max_memory_bytes: std.num.min(memory.free(), vmap.assembly.MAX_MEMORY_BYTES)
+        bih: vmap.bih.Limits { max_memory_bytes: std.num.min(memory.free(), vmap.bih.MAX_MEMORY_BYTES) }
+    }
+}
+
+fn load_map(mut source: RootedSource, core: Core, id: u32, limits: Limits, mut memory: Memory, mut work: Work) -> Map needs { std.os.Libc } fails { Error } {
+    if core.maps.len() >= limits.max_maps { fail .Limit }
+    let .Some(file) = fetch(mut source, Artifact.Tree(id), limits, mut memory, mut work)? else { fail .MissingTree }
+    let Loaded { bytes, room } = move file
+    work.charge(bytes.len())?
+    let c = component(limits, memory)
+    c.max_memory_bytes = std.num.min(memory.free() + room, vmap.assembly.MAX_MEMORY_BYTES)
+    c.bih.max_memory_bytes = std.num.min(c.max_memory_bytes, vmap.bih.MAX_MEMORY_BYTES)
+    let tree = vmap.assembly.OwnedTree.parse(move bytes, room, c) catch { e => fail .Assembly(e) }
+    memory.live -= room
+    memory.observe(tree.peak_bytes)?
+    memory.charge(room)?
+    if core.stats().primitive_slots + tree.count > limits.max_slots { fail .Limit }
+    let slots = regions(tree, mut memory, mut work)?
+    Map { id, tree: move tree, slots: move slots, tiles: [], tile_room: 0 }
+}
+
+/// For every position of the tree, the region a placement there must fit in.
+fn regions(tree: vmap.assembly.OwnedTree, mut memory: Memory, mut work: Work) -> Vec<Slot> fails { Error } {
+    let room: u64 = 0
+    memory.reserve(mut room, tree.count, SLOT_BYTES)?
+    let v = tree.view()
+    let root: [f32; 6] = [0.0; 6]
+    for i in 0..6u64 { root[i] = f32.from_bits(v.bounds[i]) }
+    let slots = Vec.with_capacity<Slot>(tree.count)
+    for _ in 0..tree.count { slots.push(Slot { bounds: root, binding: .None, model: .None, references: 0 }) }
+    if tree.count == 0 { return slots }
+    let stack: [(u64, [f32; 6]); 65] = [(0, root); 65]
+    let used: u64 = 1
+    while used != 0 {
+        used -= 1
+        let (node, box): (u64, [f32; 6]) = stack[used]
+        work.charge(1)?
+        let .Some(head) = v.query_word(node) else { fail .Association }
+        let .Some(a) = v.query_word(node + 1) else { fail .Association }
+        let .Some(b) = v.query_word(node + 2) else { fail .Association }
+        let axis = (head >> 30).to_u64()
+        let offset = (head & 0x1FFF_FFFF).to_u64()
+        if axis == 3 {
+            work.charge(a.to_u64())?
+            for at in offset..offset + a.to_u64() {
+                let .Some(o) = v.query_object(at) else { fail .Association }
+                if o.to_u64() >= slots.len() { fail .Association }
+                slots[o.to_u64()].bounds = box
+            }
+            continue
+        }
+        let low = f32.from_bits(a)
+        let high = f32.from_bits(b)
+        let left = box
+        let right = box
+        if head & 0x2000_0000 != 0 {
+            left[axis] = larger(left[axis], low)
+            left[axis + 3] = smaller(left[axis + 3], high)
+            if used >= 65 { fail .Association }
+            stack[used] = (offset, left)
+            used += 1
+            continue
+        }
+        if high != f32.from_bits(0x7F80_0000) {
+            right[axis] = larger(right[axis], high)
+            if used >= 65 { fail .Association }
+            stack[used] = (offset + 3, right)
+            used += 1
+        }
+        if low != f32.from_bits(0xFF80_0000) {
+            left[axis + 3] = smaller(left[axis + 3], low)
+            if used >= 65 { fail .Association }
+            stack[used] = (offset, left)
+            used += 1
+        }
+    }
+    slots
+}
+
+fn larger(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+fn smaller(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+/// A model name must be usable as one file name.
+fn check_name(b: [u8]) fails { Error } {
+    if b.is_empty() || b.len() > vmap.placement.MAX_NAME_BYTES || b == b"." || b == b".." { fail .Name }
+    for c in b { if c < 32 || c > 126 || c == 47 || c == 92 || c == 58 { fail .Name } }
+}
+
+/// Two records of one placement may differ only in the parent flag.
+fn equivalent(a: [u8], b: [u8]) -> bool { a.len() == b.len() && a[0] & 0xFD == b[0] & 0xFD && a[1..] == b[1..] }
+
+/// The models this load adds. `names` lists them by name.
+struct Models { added: Vec<Added>, added_room: u64, names: Vec<u64>, names_room: u64, free: u64, appended: u64 }
+
+fn Models.obtain(mut m: Models, core: Core, name: [u8], mut source: RootedSource, limits: Limits, mut memory: Memory, mut work: Work) -> u64 needs { std.os.Libc } fails { Error } {
+    work.charge(1)?
+    if core.model(name) is .Some(handle) { return handle }
+    let place: u64 = 0
+    let end = m.names.len()
+    while place < end {
+        let middle = (place + end) / 2
+        let c = order(m.added[m.names[middle]].value.name, name)
+        if c == 0 { return m.added[m.names[middle]].handle }
+        if c < 0 { place = middle + 1 } else { end = middle }
+    }
+    if core.model_index.len() + m.added.len() >= limits.max_models { fail .Limit }
+    let .Some(file) = fetch(mut source, Artifact.Model(name), limits, mut memory, mut work)? else { fail .MissingModel }
+    let Loaded { bytes, room } = move file
+    work.charge(bytes.len())?
+    let available = std.num.min(memory.free() + room, vmap.vmo.MAX_MEMORY_BYTES)
+    let l = vmap.vmo.Limits { max_bytes: limits.max_file_bytes, max_memory_bytes: available, bih: vmap.bih.Limits { max_memory_bytes: std.num.min(available, vmap.bih.MAX_MEMORY_BYTES) } }
+    let model = vmap.vmo.Owned.parse(move bytes, room, l) catch { e => fail .Model(e) }
+    memory.live -= room
+    memory.observe(model.stats.peak_bytes)?
+    memory.charge(model.stats.resident_bytes)?
+    memory.charge(name.len())?
+    // Free places first, each looked at once per load.
+    while m.free < core.models.len() && core.models[m.free].is_some() {
+        work.charge(1)?
+        m.free += 1
+    }
+    let handle = m.free
+    if m.free < core.models.len() { m.free += 1 } else {
+        handle = core.models.len() + m.appended
+        m.appended += 1
+    }
+    memory.one_more(m.added.len(), mut m.added_room, ADDED_BYTES, limits.max_models)?
+    memory.one_more(m.names.len(), mut m.names_room, 8, limits.max_models)?
+    work.charge(m.names.len() - place)?
+    put_at(mut m.names, place, m.added.len())
+    m.added.push(Added { handle, value: Model { name: name.to_vec(), model: move model } })
+    handle
+}
+
+fn prepare(mut source: RootedSource, core: Core, id: u32, tile: Option<(u16, u8)>, optional: bool, options: Options, limits: Limits, mut memory: Memory, mut work: Work) -> Plan needs { std.os.Libc, vmap.Libm } fails { Error } {
+    let plan = Plan { map_id: id, new_map: .None, pending: [], added: [], index: .None, appended: 0, tile: .None, report: .None }
+    if core.map(id) is .Some(at) {
+        if tile is .Some(place) { prepare_tile(mut source, core, core.maps[at], place, optional, options, limits, mut memory, mut work, mut plan)? }
+        return plan
+    }
+    let map = load_map(mut source, core, id, limits, mut memory, mut work)?
+    memory.charge((core.maps.len() + 1) * MAP_BYTES)?
+    if tile is .Some(place) { prepare_tile(mut source, core, map, place, optional, options, limits, mut memory, mut work, mut plan)? }
+    plan.new_map = .Some(move map)
+    plan
+}
+
+fn prepare_tile(mut source: RootedSource, core: Core, map: Map, place: (u16, u8), optional: bool, options: Options, limits: Limits, mut memory: Memory, mut work: Work, mut plan: Plan) needs { std.os.Libc, vmap.Libm } fails { Error } {
+    let (x, y): (u16, u8) = place
+    if map.slots.is_empty() { fail .EmptyTree }
+    let prior = map.tiles.len()
+    for i in 0..map.tiles.len() { if map.tiles[i].x == x && map.tiles[i].y == y { prior = i } }
+    let repeated = prior != map.tiles.len()
+    let before = core.stats()
+    if !repeated && before.tiles >= limits.max_tiles { fail .Limit }
+    let payload = fetch(mut source, Artifact.Tile(map.id, x, y), limits, mut memory, mut work)?
+    let index_file = fetch(mut source, Artifact.Index(map.id, x, y), limits, mut memory, mut work)?
+    if optional && payload.is_none() && index_file.is_none() { return }
+    let .Some(indices) = move index_file else { fail .MissingIndex }
+    let used_map = map.id
+    while payload.is_none() {
+        work.charge(1)?
+        let .Some(parent) = core.parent(used_map)? else { fail .MissingTile }
+        used_map = parent
+        payload = fetch(mut source, Artifact.Tile(used_map, x, y), limits, mut memory, mut work)?
+    }
+    let .Some(file) = move payload else { fail .MissingTile }
+    work.charge(file.bytes.len() + indices.bytes.len())?
+    let c = component(limits, memory)
+    let view = vmap.assembly.TileView.parse(file.bytes, c) catch { e => fail .Assembly(e) }
+    let index = vmap.assembly.IndexView.parse(indices.bytes, map.slots.len(), c) catch { e => fail .Assembly(e) }
+    memory.observe(index.peak_bytes())?
+    if view.count != index.count { fail .Association }
+    let models = Models { added: [], added_room: 0, names: [], names_room: 0, free: 0, appended: 0 }
+    let references: Vec<u32> = []
+    if repeated { references = map.tiles[prior].references.clone() }
+    // Room for every record, even those that are left out below.
+    let room: u64 = 0
+    memory.reserve(mut room, references.len() + view.count, 4)?
+    let pending_room: u64 = 0
+    memory.reserve(mut pending_room, view.count, PENDING_BYTES)?
+    let pending: Vec<Pending> = []
+    let at: u64 = 0
+    let added: u64 = 0
+    let newly_active: u64 = 0
+    for i in 0..view.count {
+        work.charge(1)?
+        let start = 12 + at
+        let .Some(record) = view.records.next(mut at) else { fail .Association }
+        let wire = file.bytes.view_of()[start..12 + at]
+        let ordinal = index.at(i)
+        let allowed = map.slots[ordinal.to_u64()].bounds
+        let .Some(b) = record.bounds else { fail .Association }
+        for axis in 0..3u64 {
+            if f32.from_bits(b[axis]) < allowed[axis] || f32.from_bits(b[axis + 3]) > allowed[axis + 3] { fail .Association }
+        }
+        if record.flags & 4 != 0 && !options.load_path_only_models { continue }
+        check_name(record.name)?
+        let known = false
+        let held: Option<u64> = .None
+        let active = false
+        if map.slots[ordinal.to_u64()].binding is .Some(old) {
+            if !equivalent(old.record, wire) { fail .Association }
+            known = true
+            held = map.slots[ordinal.to_u64()].model
+            active = map.slots[ordinal.to_u64()].references != 0
+        }
+        let binding: Option<Binding> = .None
+        if !known {
+            let instance = vmap.query.Instance.new(record) catch { e => fail .Query(e) }
+            binding = .Some(Binding { record: wire.to_vec(), instance })
+        }
+        let handle = if held is .Some(h) { h } else { models.obtain(core, record.name, mut source, limits, mut memory, mut work)? }
+        if !known { memory.charge(wire.len())? }
+        if !active { newly_active += 1 }
+        pending.push(Pending { ordinal: ordinal.to_u64(), binding: move binding, handle })
+        references.push(ordinal)
+        added += 1
+    }
+    if before.tile_references + added > limits.max_references { fail .Limit }
+    // Known placements must have rising ids along the tree's positions.
+    work.charge(map.slots.len())?
+    pending.sort_unstable_by(|a, b| a.ordinal.cmp(b.ordinal))
+    let next: u64 = 0
+    let last: u64 = 0
+    for ordinal in 0..map.slots.len() {
+        let id: Option<u32> = if map.slots[ordinal].binding is .Some(old) { .Some(old.id()) } else { .None }
+        if next < pending.len() && pending[next].ordinal == ordinal {
+            if pending[next].binding is .Some(new) { id = .Some(new.id()) }
+            next += 1
+        }
+        if id is .Some(v) {
+            if last >= v.to_u64() + 1 { fail .Association }
+            last = v.to_u64() + 1
+        }
+    }
+    let count = view.count
+    memory.live -= file.room + indices.room
+    if !repeated { memory.charge((map.tiles.len() + 1) * TILE_BYTES)? }
+    plan.tile = .Some(Tile { x, y, references: move references, room, loads: if repeated { map.tiles[prior].loads + 1 } else { 1 } })
+    plan.report = .Some(LoadReport { used_map_id: used_map, records: count, references_added: added, new_models: models.added.len(), repeated })
+    if !models.added.is_empty() {
+        let total = core.model_index.len() + models.added.len()
+        memory.charge(total * 8)?
+        let merged = Vec.with_capacity<u64>(total)
+        let a: u64 = 0
+        let b: u64 = 0
+        while a < core.model_index.len() && b < models.names.len() {
+            work.charge(1)?
+            if core.compare(core.model_index[a], models.added[models.names[b]].value.name) < 0 {
+                merged.push(core.model_index[a])
+                a += 1
+            } else {
+                merged.push(models.added[models.names[b]].handle)
+                b += 1
+            }
+        }
+        for i in a..core.model_index.len() { merged.push(core.model_index[i]) }
+        for i in b..models.names.len() { merged.push(models.added[models.names[i]].handle) }
+        plan.index = .Some(move merged)
+        if models.appended != 0 { memory.charge((core.models.len() + models.appended) * MODEL_BYTES)? }
+        plan.appended = models.appended
+    }
+    if before.active_instances + newly_active > limits.max_slots { fail .Limit }
+    plan.pending = move pending
+    plan.added = move models.added
+}
+
+// ---------------------------------------------------------------- geometry of a loaded map
+
+/// One placed model of a loaded map. `StaticStore.geometry` gives the model.
+@derive(Copy)
+pub struct LoadedModel { slot: u32, placement: vmap.placement.Placement, model: u64, instance: vmap.query.Instance }
+
+/// The next placed model from tree position `at`, which moves on; None at the end.
+/// The order does not depend on how the tiles were loaded.
+pub fn StaticStore.next_loaded(s: StaticStore, map: u32, mut at: u64) -> Option<LoadedModel> fails { Error } {
+    s.ready(map)?
+    let .Some(mi) = s.core.map(map) else { return .None }
+    while at < s.core.maps[mi].slots.len() {
+        let slot = at
+        at += 1
+        let .Some(b) = s.core.maps[mi].slots[slot].binding else { continue }
+        let .Some(model) = s.core.maps[mi].slots[slot].model else { continue }
+        let d = vmap.placement.DirBin.parse(b.record, vmap.placement.Limits {}) catch { _ => fail .Association }
+        let start: u64 = 0
+        let .Some(p) = d.next(mut start) else { fail .Association }
+        return .Some(LoadedModel { slot: slot.to_u32(), placement: p, model, instance: b.instance })
+    }
+    .None
+}
+
+pub fn StaticStore.geometry(s: StaticStore, handle: u64) -> Option<view vmap.vmo.Owned> {
+    if handle >= s.core.models.len() { return .None }
+    if s.core.models[handle] is .Some(m) { .Some(m.model) } else { .None }
+}
+
+// ---------------------------------------------------------------- queries
+
+pub fn StaticStore.intersect(s: StaticStore, map: u32, ray: vmap.query.Ray, maximum: f32, mode: vmap.query.Mode, ignore_m2: bool, mut budget: vmap.query.Budget) -> Option<StoreHit> fails { Error } {
+    s.ready(map)?
+    vmap.query.validate_distance(maximum) catch { e => fail .Query(e) }
+    let .Some(mi) = s.core.map(map) else { return .None }
+    if s.core.maps[mi].slots.is_empty() { return .None }
+    let distance = maximum
+    let hit: Option<StoreHit> = .None
+    let tree = s.core.maps[mi].tree.view()
+    let .Some(w) = vmap.query.Walk.start(tree, ray, distance) else { return .None }
+    while true {
+        let found = w.next(tree, ray, distance, mut budget) catch { e => fail .Query(e) }
+        let .Some(ordinal) = found else { break }
+        if ordinal.to_u64() >= s.core.maps[mi].slots.len() { fail .Query(.InvalidTree) }
+        let .Some(b) = s.core.maps[mi].slots[ordinal.to_u64()].binding else { continue }
+        let .Some(handle) = s.core.maps[mi].slots[ordinal.to_u64()].model else { continue }
+        let .Some(m) = s.core.models[handle] else { fail .Query(.InvalidModel) }
+        let near = b.instance.intersect<vmap.vmo.Owned>(m.model, ray, distance, mode, ignore_m2, mut budget) catch { e => fail .Query(e) }
+        if near is .Some(h) {
+            distance = h.distance
+            hit = .Some(StoreHit { spawn_id: b.id(), slot: ordinal, hit: h })
+            if mode == vmap.query.Mode.Any { break }
+        }
+    }
+    hit
+}
+
+@derive(Copy)
+pub struct ObjectHit { hit: bool, position: [f32; 3] }
+
+fn check(p: [f32; 3]) fails { Error } { if !vmap.query.all_finite(p) { fail .Query(.NonFinite) } }
+
+/// Between world positions and the ones stored in the files.
+pub fn reflect(p: [f32; 3]) -> [f32; 3] {
+    let m = f32.from_bits(WORLD_MIDPOINT)
+    [m - p[0], m - p[1], p[2]]
+}
+
+fn advance(p: [f32; 3], d: [f32; 3], t: f32) -> [f32; 3] { [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t] }
+
+pub fn StaticStore.line_of_sight_world(s: StaticStore, map: u32, start: [f32; 3], end: [f32; 3], ignore_m2: bool, mut budget: vmap.query.Budget) -> bool fails { Error } {
+    s.ready(map)?
+    check(start)?
+    check(end)?
+    s.line_of_sight_internal(map, reflect(start), reflect(end), ignore_m2, mut budget)?
+}
+
+pub fn StaticStore.line_of_sight_internal(s: StaticStore, map: u32, start: [f32; 3], end: [f32; 3], ignore_m2: bool, mut budget: vmap.query.Budget) -> bool fails { Error } {
+    s.ready(map)?
+    check(start)?
+    check(end)?
+    let same = start[0] == end[0] && start[1] == end[1] && start[2] == end[2]
+    if !s.options.enable_line_of_sight || !s.contains_map(map) || same { return true }
+    let offset = vmap.query.subtract(end, start)
+    let distance = vmap.query.length(offset)
+    if !vmap.query.is_finite(distance) || distance == f32.from_bits(0x7F7F_FFFF) { return false }
+    if distance < 0.0000000001f32 { return true }
+    let ray = along(start, offset, distance)?
+    s.intersect(map, ray, distance, vmap.query.Mode.Any, ignore_m2, mut budget)?.is_none()
+}
+
+fn along(start: [f32; 3], offset: [f32; 3], distance: f32) -> vmap.query.Ray fails { Error } {
+    let k = 1.0 / distance
+    vmap.query.Ray.new(start, [offset[0] * k, offset[1] * k, offset[2] * k]) catch { e => fail .Query(e) }
+}
+
+pub fn StaticStore.height_world(s: StaticStore, map: u32, position: [f32; 3], maximum: f32, mut budget: vmap.query.Budget) -> Option<f32> fails { Error } {
+    s.ready(map)?
+    check(position)?
+    s.height_internal(map, reflect(position), maximum, mut budget)?
+}
+
+pub fn StaticStore.height_internal(s: StaticStore, map: u32, position: [f32; 3], maximum: f32, mut budget: vmap.query.Budget) -> Option<f32> fails { Error } {
+    s.ready(map)?
+    check(position)?
+    vmap.query.validate_distance(maximum) catch { e => fail .Query(e) }
+    if !s.options.enable_height || !s.contains_map(map) { return .None }
+    let ray = vmap.query.Ray.new(position, [0.0, 0.0, -1.0]) catch { e => fail .Query(e) }
+    let .Some(h) = s.intersect(map, ray, maximum, vmap.query.Mode.Nearest, false, mut budget)? else { return .None }
+    let height = position[2] - h.hit.distance
+    if !vmap.query.is_finite(height) { fail .Query(.NonFiniteResult) }
+    .Some(height)
+}
+
+/// A miss on a loaded map is mirrored twice, as in the server.
+pub fn StaticStore.object_hit_world(s: StaticStore, map: u32, start: [f32; 3], end: [f32; 3], modify: f32, mut budget: vmap.query.Budget) -> ObjectHit fails { Error } {
+    s.ready(map)?
+    check(start)?
+    check(end)?
+    if !vmap.query.is_finite(modify) { fail .Query(.NonFinite) }
+    if !s.options.enable_line_of_sight || !s.contains_map(map) { return ObjectHit { hit: false, position: end } }
+    let r = s.object_hit_internal(map, reflect(start), reflect(end), modify, mut budget)?
+    let position = reflect(r.position)
+    check(position)?
+    ObjectHit { hit: r.hit, position }
+}
+
+/// The point where the way from `start` to `end` is blocked, moved by `modify`
+/// along it but never behind `start`.
+pub fn StaticStore.object_hit_internal(s: StaticStore, map: u32, start: [f32; 3], end: [f32; 3], modify: f32, mut budget: vmap.query.Budget) -> ObjectHit fails { Error } {
+    s.ready(map)?
+    check(start)?
+    check(end)?
+    if !vmap.query.is_finite(modify) { fail .Query(.NonFinite) }
+    let miss = ObjectHit { hit: false, position: end }
+    if !s.options.enable_line_of_sight || !s.contains_map(map) { return miss }
+    let offset = vmap.query.subtract(end, start)
+    let distance = vmap.query.length(offset)
+    if !vmap.query.is_finite(distance) || distance >= f32.from_bits(0x7F7F_FFFF) { fail .Query(.InvalidDistance) }
+    if distance < 0.0000000001f32 { return miss }
+    let ray = along(start, offset, distance)?
+    let .Some(h) = s.intersect(map, ray, distance, vmap.query.Mode.Nearest, false, mut budget)? else { return miss }
+    let position = advance(start, ray.direction, h.hit.distance)
+    if modify < 0.0 && !(vmap.query.length(vmap.query.subtract(position, start)) > -modify) { position = start } else { position = advance(position, ray.direction, modify) }
+    if !vmap.query.all_finite(position) { fail .Query(.NonFiniteResult) }
+    ObjectHit { hit: true, position }
+}

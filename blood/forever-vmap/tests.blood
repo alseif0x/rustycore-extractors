@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// File cases of the Rust crate's own tests that the package comparison cannot build.
+namespace vmap.store
+
+/// The bytes read, None when missing, or the refusal.
+priv fn got(mut s: RootedSource, a: Artifact, limit: u64) -> Result<Option<Vec<u8>>, SourceError> needs { std.os.Libc } {
+    let out = ReadBuffer { bytes: [], room: 0, limit, memory: Memory { live: 0, peak: 0, limit: 4096 } }
+    match try s.read(a, mut out) {
+        .Ok(.Present) => .Ok(.Some(move out.bytes))
+        .Ok(.Missing) => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+test "links, folders and unsafe names are refused, never followed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-vmap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for d in ["target", "target/child", "folder.vmo"] { std.sys.Fs.create_dir_mode("$dir/$d", 0o700)? }
+        std.sys.Fs.write("$dir/target/model.vmo", b"a".to_vec())?
+        std.sys.Fs.write("$dir/Case.xxx.vmo", b"a".to_vec())?
+        std.sys.Fs.symlink("$dir/target", "$dir/alias")?
+        std.sys.Fs.symlink("$dir/target/model.vmo", "$dir/model.vmo")?
+        std.sys.Fs.symlink("$dir/target", "$dir/0001")?
+        for (path, want) in [("$dir/alias", SourceError.Io), ("$dir/alias/", SourceError.Io), ("$dir/alias/child", SourceError.Io), ("$dir/../x", SourceError.Io), ("$dir/target/model.vmo", SourceError.Io), ("", SourceError.Limit)] {
+            match try RootedSource.open(path, FsLimits {}) {
+                .Ok(s) => { s.close(); assert false }
+                .Err(e) => { assert e == want }
+            }
+        }
+        let s = RootedSource.open(dir, FsLimits {})?
+        defer s.close()
+        for name in ["model", "folder", "", ".", "..", "a/b", "a\\b", "a\0b"] {
+            let bytes = std.bytes.of_str(name)
+            assert got(mut s, .Model(bytes), 64) is .Err(.Io)
+        }
+        assert got(mut s, .Model(b"\xff"), 64) is .Err(.Io)
+        let long = Vec.filled<u8>(501, 120)
+        assert got(mut s, .Model(long), 64) is .Err(.Io)
+        assert got(mut s, .Tree(1), 64) is .Err(.Io)
+        assert got(mut s, .Tile(1, 32768, 0), 64) is .Err(.Io)
+        assert got(mut s, .Model(b"case.xxx"), 64) is .Ok(.None)
+        assert got(mut s, .Model(b"Case.xxx"), 0) is .Err(.Limit)
+        assert got(mut s, .Model(b"Case.xxx"), 1) == .Ok(.Some(b"a".to_vec()))
+        s.verify_unchanged()?
+    }
+}
+
+test "a file that appears after it was missing stops the source for good" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-vmap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.create_dir_mode("$dir/0009", 0o700)?
+        let s = RootedSource.open(dir, FsLimits {})?
+        defer s.close()
+        assert got(mut s, .Tile(9, 3, 4), 64) is .Ok(.None)
+        assert got(mut s, .Tree(10), 64) is .Ok(.None)
+        assert s.stats.entries == 4
+        s.verify_unchanged()?
+        std.sys.Fs.write("$dir/0009/0009_03_04.vmtile", b"new".to_vec())?
+        assert (try s.verify_unchanged()) is .Err(.InputChanged)
+        std.sys.Fs.remove("$dir/0009/0009_03_04.vmtile")?
+        assert got(mut s, .Tree(10), 64) is .Err(.InputChanged)
+        assert (try s.verify_unchanged()) is .Err(.InputChanged)
+    }
+}
+
+test "one byte more than a file announced is seen as a change" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-vmap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.write("$dir/m.vmo", b"abcd".to_vec())?
+        let s = RootedSource.open(dir, FsLimits {})?
+        defer s.close()
+        let f = std.sys.Fs.open("$dir/m.vmo", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let out = ReadBuffer { bytes: [], room: 0, limit: 64, memory: Memory { live: 0, peak: 0, limit: 4096 } }
+        assert (try s.take(f, 3, mut out)) is .Err(.InputChanged)
+        assert s.failed && s.stats.read_bytes == 4
+    }
+}

@@ -184,7 +184,7 @@ fn boxes(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
     tree(mut o, view)
 }
 
-fn run(mut o: std.bytes.Bytes, c: Case) needs { vmap.Libm } fails { Stop } {
+fn run(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, std.sys.Fs, vmap.Libm } fails { Stop } {
     match c.op {
         0 | 1 => m2(mut o, c)?
         4 => boxes(mut o, c)?
@@ -193,13 +193,16 @@ fn run(mut o: std.bytes.Bytes, c: Case) needs { vmap.Libm } fails { Stop } {
         9 => map(mut o, c)?
         10 => model_lists(mut o, c)?
         11 => rays(mut o, c)?
+        12 => package(mut o, c, base)?
         _ => wmo(mut o, c)?
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// CASES OUTPUT [PACKAGES]
+pub fn main() needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
     let d = std.sys.Fs.read(args[0])?
+    let base = if args.len() > 2 { args[2].clone() } else { "" }
     let o = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < d.len() {
@@ -207,7 +210,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
         let end = body + vmap.word(d, at).to_u64()
         let c = Case { op: vmap.word(d, at + 4), arg: vmap.word(d, at + 8), memory: vmap.word(d, at + 12).to_u64(), changes: d[at + 20..body], data: d[body..end] }
         // Output before a failure stays, so every stage is compared.
-        match provide { vmap.Libm } { try run(mut o, c) } {
+        match provide { vmap.Libm } { try run(mut o, c, base) } {
             .Ok(_) => o.push_str("ok\n")
             .Err(e) => { o.push_str(e.code); o.push_byte('\n') }
         }

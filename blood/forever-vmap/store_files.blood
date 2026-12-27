@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (store/fs).
+/// Reads a package's files under one open directory (Linux). Names are used
+/// exactly as given. Every file read is remembered with its identity and hash;
+/// once something has changed, this source only answers `InputChanged`.
+/// `verify_unchanged` looks at identities only and does not read the files again.
+namespace vmap.store
+
+pub const MAX_METADATA_BYTES: u64 = 134_217_728
+pub const MAX_ENTRIES: u64 = 65_536
+pub const MAX_ROOT_BYTES: u64 = 4096
+pub const MAX_VERIFY_STEPS: u64 = 262_144
+/// What one remembered file costs in the Rust structure.
+const ENTRY_BYTES: u64 = 648
+const CHUNK: u64 = 16_384
+
+/// `max_verify_steps` counts the metadata calls of one operation.
+@derive(Copy)
+pub struct FsLimits { max_metadata_bytes: u64 = MAX_METADATA_BYTES, max_entries: u64 = MAX_ENTRIES, max_root_bytes: u64 = MAX_ROOT_BYTES, max_verify_steps: u64 = MAX_VERIFY_STEPS }
+
+@derive(Copy)
+pub struct FsStats { entries: u64 = 0, resident_bytes: u64 = 0, peak_bytes: u64 = 0, read_calls: u64 = 0, read_bytes: u64 = 0, verify_calls: u64 = 0, verify_steps: u64 = 0 }
+
+@derive(Copy, Eq)
+enum State { Missing, Directory(platform.files.Identity), File(platform.files.Identity, [u8; 32]) }
+
+fn State.matches(s: State, now: Option<platform.files.Identity>) -> bool {
+    match s {
+        .Missing => now.is_none()
+        .Directory(i) | .File(i, _) => now == .Some(i)
+    }
+}
+
+struct Entry { path: str, state: State }
+
+struct Steps { used: u64, cap: u64 }
+fn Steps.step(mut s: Steps) fails { SourceError } {
+    if s.used >= s.cap { fail .Limit }
+    s.used += 1
+}
+
+pub linear struct RootedSource { root: std.os.DirFd, path: str, identity: platform.files.Identity, entries: Vec<Entry>, entry_room: u64, limits: FsLimits, stats: FsStats, failed: bool }
+
+/// Refuses `.` and `..` parts and any link on the way to the directory.
+pub fn RootedSource.open(root: str, limits: FsLimits) -> RootedSource needs { std.os.Libc } fails { SourceError } {
+    if limits.max_metadata_bytes > MAX_METADATA_BYTES || limits.max_entries > MAX_ENTRIES || limits.max_root_bytes > MAX_ROOT_BYTES || limits.max_verify_steps > MAX_VERIFY_STEPS { fail .Limit }
+    if root.is_empty() || root.len() > limits.max_root_bytes { fail .Limit }
+    for part in root.split("/") { if part == "." || part == ".." { fail .Io } }
+    // A trailing slash would follow a final link.
+    let size = root.len()
+    while size > 1 && root.byte(size - 1) == 47 { size -= 1 }
+    if size > limits.max_metadata_bytes { fail .Limit }
+    let path: str = root[0..size].clone()
+    for i in 1..size {
+        if path.byte(i) != 47 { continue }
+        let parent: str = path[0..i].clone()
+        let found = platform.files.look_path(parent) catch { _ => fail .Io }
+        if !found.is_dir() { fail .Io }
+    }
+    let named = platform.files.look_path(path) catch { _ => fail .Io }
+    if !named.is_dir() { fail .Io }
+    let dir = std.os.DirFd.open_dir_nofollow(path) catch { _ => fail .Io }
+    if !same_root(dir, path, named) {
+        dir.close_quiet()
+        fail .InputChanged
+    }
+    RootedSource { root: move dir, path: move path, identity: named, entries: [], entry_room: 0, limits, stats: FsStats { resident_bytes: size, peak_bytes: size }, failed: false }
+}
+
+fn same_root(dir: std.os.DirFd, path: str, named: platform.files.Identity) -> bool needs { std.os.Libc } {
+    let held = platform.files.held_dir(dir) catch { _ => return false }
+    let after = platform.files.look_path(path) catch { _ => return false }
+    held == named && after == named
+}
+
+pub fn RootedSource.close(move s: RootedSource) needs { std.os.Libc } {
+    let RootedSource { root, .. } = move s
+    root.close_quiet()
+}
+
+/// Where a name is in the sorted list, or where it belongs.
+fn RootedSource.place(s: RootedSource, path: str) -> u64 {
+    let low: u64 = 0
+    let high = s.entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if s.entries[middle].path < path { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn RootedSource.known(s: RootedSource, path: str) -> Option<State> {
+    let at = s.place(path)
+    if at < s.entries.len() && s.entries[at].path == path { .Some(s.entries[at].state) } else { .None }
+}
+
+fn RootedSource.remember(mut s: RootedSource, path: str, state: State) fails { SourceError } {
+    if s.known(path) is .Some(old) {
+        if old != state { fail .InputChanged }
+        return
+    }
+    if s.entries.len() >= s.limits.max_entries { fail .Limit }
+    if s.entries.len() == s.entry_room {
+        let target = std.num.min(std.num.max(s.entry_room * 2, 8), s.limits.max_entries)
+        let peak = s.stats.resident_bytes + target * ENTRY_BYTES
+        if peak > s.limits.max_metadata_bytes { fail .Limit }
+        s.entry_room = target
+        s.stats.resident_bytes = s.path.len() + target * ENTRY_BYTES
+        s.stats.peak_bytes = std.num.max(s.stats.peak_bytes, peak)
+    }
+    let at = s.place(path)
+    put_at(mut s.entries, at, Entry { path: path.clone(), state })
+    s.stats.entries = s.entries.len()
+}
+
+fn RootedSource.guard_root(s: RootedSource, mut steps: Steps) needs { std.os.Libc } fails { SourceError } {
+    steps.step()?
+    let held = platform.files.held_dir(s.root) catch { _ => fail .InputChanged }
+    if held != s.identity { fail .InputChanged }
+    steps.step()?
+    let named = platform.files.look_path(s.path) catch { _ => fail .InputChanged }
+    if named != s.identity { fail .InputChanged }
+}
+
+/// The two names of a file: under the package, and under its own directory.
+struct Request { directory: Option<str>, leaf: str }
+
+fn digits(v: u64, width: u64) -> str {
+    let text = "$v"
+    if text.len() >= width { text } else { "${"0".repeat(width - text.len())}$text" }
+}
+
+fn request(a: Artifact) -> Request fails { SourceError } {
+    match a {
+        .Model(name) => {
+            if name.is_empty() || name.len() > 500 || name == b"." || name == b".." { fail .Io }
+            for c in name { if c == 0 || c > 127 || c == 47 || c == 92 { fail .Io } }
+            let text = std.bytes.to_str(name) catch { _ => fail .Io }
+            Request { directory: .None, leaf: "$text.vmo" }
+        }
+        .Tree(id) => Request { directory: .Some(digits(id.to_u64(), 4)), leaf: "${digits(id.to_u64(), 4)}.vmtree" }
+        .Tile(id, x, y) => tile_request(id, x, y, "")?
+        .Index(id, x, y) => tile_request(id, x, y, "idx")?
+    }
+}
+
+fn tile_request(id: u32, x: u16, y: u8, ending: str) -> Request fails { SourceError } {
+    if x > 32767 { fail .Io }
+    Request { directory: .Some(digits(id.to_u64(), 4)), leaf: "${digits(id.to_u64(), 4)}_${digits(x.to_u64(), 2)}_${digits(y.to_u64(), 2)}.vmtile$ending" }
+}
+
+fn look(dir: std.os.DirFd, name: str) -> Option<platform.files.Identity> needs { std.os.Libc } fails { SourceError } {
+    platform.files.look(dir, name) catch { _ => fail .Io }
+}
+
+/// The same name must still show the same file.
+fn still(dir: std.os.DirFd, name: str, was: platform.files.Identity) needs { std.os.Libc } fails { SourceError } {
+    let now = platform.files.look(dir, name) catch { _ => fail .InputChanged }
+    if now != .Some(was) { fail .InputChanged }
+}
+
+fn RootedSource.read_any(mut s: RootedSource, a: Artifact, mut out: ReadBuffer, mut steps: Steps) -> Presence needs { std.os.Libc } fails { SourceError } {
+    if !out.bytes.is_empty() { fail .Io }
+    let r = request(a)?
+    s.guard_root(mut steps)?
+    let .Some(folder) = r.directory else {
+        // The root stands in for the file's own directory.
+        let dir = s.root.open_dir_at_nofollow(".") catch { _ => fail .Io }
+        defer dir.close_quiet()
+        return s.read_file(dir, .None, r.leaf, r.leaf, mut out, mut steps)?
+    }
+    let full = "$folder/${r.leaf}"
+    steps.step()?
+    let found = look(s.root, folder)?
+    if s.known(folder) is .Some(old) { if !old.matches(found) { fail .InputChanged } }
+    let .Some(named) = found else {
+        s.guard_root(mut steps)?
+        s.remember(folder, .Missing)?
+        s.remember(full, .Missing)?
+        return .Missing
+    }
+    if !named.is_dir() { fail .Io }
+    let opened = try s.root.open_dir_at_nofollow(folder)
+    let dir = match move opened {
+        .Ok(d) => d
+        .Err(_) => {
+            steps.step()?
+            still(s.root, folder, named)?
+            s.guard_root(mut steps)?
+            fail .Io
+        }
+    }
+    defer dir.close_quiet()
+    steps.step()?
+    let held = platform.files.held_dir(dir) catch { _ => fail .InputChanged }
+    if held != named { fail .InputChanged }
+    s.remember(folder, .Directory(held))?
+    s.read_file(dir, .Some((folder, held)), full, r.leaf, mut out, mut steps)?
+}
+
+fn RootedSource.guard_after(s: RootedSource, dir: std.os.DirFd, folder: Option<(str, platform.files.Identity)>, mut steps: Steps) needs { std.os.Libc } fails { SourceError } {
+    if folder is .Some((name, was)) {
+        steps.step()?
+        let held = platform.files.held_dir(dir) catch { _ => fail .InputChanged }
+        if held != was { fail .InputChanged }
+        steps.step()?
+        still(s.root, name, was)?
+    }
+    s.guard_root(mut steps)?
+}
+
+fn RootedSource.read_file(mut s: RootedSource, dir: std.os.DirFd, folder: Option<(str, platform.files.Identity)>, full: str, leaf: str, mut out: ReadBuffer, mut steps: Steps) -> Presence needs { std.os.Libc } fails { SourceError } {
+    steps.step()?
+    let found = look(dir, leaf)?
+    if s.known(full) is .Some(old) { if !old.matches(found) { fail .InputChanged } }
+    let .Some(named) = found else {
+        s.guard_after(dir, folder, mut steps)?
+        s.remember(full, .Missing)?
+        return .Missing
+    }
+    if !named.is_file() { fail .Io }
+    let opened = try platform.files.open(dir, leaf)
+    let file = match move opened {
+        .Ok(f) => f
+        .Err(_) => {
+            steps.step()?
+            still(dir, leaf, named)?
+            s.guard_after(dir, folder, mut steps)?
+            fail .Io
+        }
+    }
+    defer std.os.close(move file) catch { _ => {} }
+    steps.step()?
+    let held = platform.files.held(file) catch { _ => fail .InputChanged }
+    if held != named { fail .InputChanged }
+    if named.size() > out.limit { fail .Limit }
+    let result = try s.take(file, named.size(), mut out)
+    if result is .Err(.InputChanged) { fail .InputChanged }
+    // A failed read still has to prove that nothing changed.
+    steps.step()?
+    let after = platform.files.held(file) catch { _ => fail .InputChanged }
+    if after != named { fail .InputChanged }
+    steps.step()?
+    still(dir, leaf, named)?
+    s.guard_after(dir, folder, mut steps)?
+    let hash = match result { .Ok(h) => h, .Err(e) => fail e }
+    s.remember(full, .File(named, hash))?
+    .Present
+}
+
+/// Copies exactly `size` bytes and gives their SHA-256. One more byte means the file grew.
+fn RootedSource.take(mut s: RootedSource, file: std.os.Fd, size: u64, mut out: ReadBuffer) -> [u8; 32] needs { std.os.Libc } fails { SourceError } {
+    let buffer = Vec.filled<u8>(CHUNK, 0)
+    let hash = std.crypto.Sha256.new()
+    let left = size
+    while left != 0 {
+        let want = std.num.min(left, CHUNK)
+        let n = file.read(mut buffer[0..want]) catch { _ => fail .Io }
+        if n == 0 { fail .Io }
+        s.stats.read_bytes += n
+        out.append(buffer.view_of()[0..n])?
+        hash.update(buffer.view_of()[0..n])
+        left -= n
+    }
+    let extra = file.read(mut buffer[0..1]) catch { _ => fail .Io }
+    if extra != 0 {
+        s.failed = true
+        s.stats.read_bytes += extra
+        fail .InputChanged
+    }
+    hash.finish()
+}
+
+fn RootedSource.verify_all(s: RootedSource, mut steps: Steps) needs { std.os.Libc } fails { SourceError } {
+    s.guard_root(mut steps)?
+    // Directories once more at the end, after everything inside them.
+    for again in [false, true] {
+        for e in s.entries {
+            if again && !(e.state is .Directory(_)) { continue }
+            steps.step()?
+            let now = platform.files.look(s.root, e.path) catch { _ => fail .InputChanged }
+            if !e.state.matches(now) { fail .InputChanged }
+        }
+    }
+    s.guard_root(mut steps)?
+}
+
+/// `Missing` is only for a file that never existed; anything that changed since is `InputChanged`.
+pub fn RootedSource.read(mut s: RootedSource, a: Artifact, mut out: ReadBuffer) -> Presence needs { std.os.Libc } fails { SourceError } {
+    if s.failed { fail .InputChanged }
+    s.stats.read_calls += 1
+    let steps = Steps { used: 0, cap: s.limits.max_verify_steps }
+    let result = try s.read_any(a, mut out, mut steps)
+    s.stats.verify_steps += steps.used
+    if result is .Err(.InputChanged) { s.failed = true }
+    if s.failed { fail .InputChanged }
+    match result { .Ok(p) => p, .Err(e) => fail e }
+}
+
+pub fn RootedSource.verify_unchanged(mut s: RootedSource) needs { std.os.Libc } fails { SourceError } {
+    if s.failed { fail .InputChanged }
+    s.stats.verify_calls += 1
+    let steps = Steps { used: 0, cap: s.limits.max_verify_steps }
+    let result = try s.verify_all(mut steps)
+    s.stats.verify_steps += steps.used
+    if result is .Err(e) {
+        if e == SourceError.InputChanged { s.failed = true }
+        fail e
+    }
+}

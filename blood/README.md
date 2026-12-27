@@ -13,7 +13,7 @@ a new comparison run.
 | `forever-terrain` | `forever-terrain` | ported; synthetic comparison identical |
 | `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
-| `forever-vmap` | `forever-vmap` | in progress: M2, WMO, trees and model files are ported and compared |
+| `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | | pending |
 | `forever-navigation` | | pending |
 | `forever-extractor` | | pending |

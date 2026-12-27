@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written 2026-12-27; replaces the Rust crates' use of `std::fs` metadata.
+/// Files reached through an open directory, and what tells one file from another.
+namespace platform.files
+
+pub const O_NONBLOCK: i32 = 0x800
+pub const O_DIRECTORY: i32 = 0x1_0000
+pub const O_NOFOLLOW: i32 = 0x2_0000
+pub const O_CLOEXEC: i32 = 0x8_0000
+const ENOENT: i32 = 2
+
+/// Device, inode, links, mode, owner, group, size, and both change times.
+/// Two equal values mean that nobody replaced or wrote the file in between.
+@derive(Copy, Eq)
+pub struct Identity { words: [i64; 10] }
+
+/// The words of `struct stat` on Linux x86-64.
+pub fn Identity.of(s: std.sys.CStat) -> Identity {
+    let w = s.words
+    Identity { words: [w[0], w[1], w[2], w[3], w[4] & 0xFFFF_FFFF, w[6], w[11], w[12], w[13], w[14]] }
+}
+
+fn Identity.kind(i: Identity) -> i64 { i.words[3] & 0xF000 }
+pub fn Identity.is_dir(i: Identity) -> bool { i.kind() == 0x4000 }
+pub fn Identity.is_file(i: Identity) -> bool { i.kind() == 0x8000 }
+pub fn Identity.size(i: Identity) -> u64 { i.words[5].to_u64() }
+
+/// A name under `dir`, without following a final link. None when it does not exist.
+pub fn look(dir: std.os.DirFd, name: str) -> Option<Identity> needs { std.os.Libc } fails { std.os.Errno } {
+    match try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(s) => .Some(Identity.of(s))
+        .Err(e) => { if e.code == ENOENT { .None } else { fail e } }
+    }
+}
+
+pub fn look_path(path: str) -> Identity needs { std.os.Libc } fails { std.os.Errno } { Identity.of(std.os.lstat(path)?) }
+pub fn held_dir(dir: std.os.DirFd) -> Identity needs { std.os.Libc } fails { std.os.Errno } { Identity.of(dir.borrow().fstat()?) }
+pub fn held(file: std.os.Fd) -> Identity needs { std.os.Libc } fails { std.os.Errno } { Identity.of(file.fstat()?) }
+
+/// Opens for reading; a final link or a waiting pipe cannot trick it.
+pub fn open(dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(name)
+    dir.open_at_bytes(bytes.view_of(), O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0)?
+}

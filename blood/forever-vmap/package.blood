@@ -1,8 +1,10 @@
-/// Collision geometry: M2 and WMO decoding, spatial trees and the server's model files. Pure: no I/O and no services.
+/// Collision geometry: M2 and WMO decoding, spatial trees, the server's files, and queries over them.
 Package {
     name: "forever-vmap"
     version: "0.1.0"
     src: "."
-    caps: []
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Net, .Process]
     ffi: Ffi { symbols: ["sinf", "cosf", "asin", "atan2"], linux: Link { libs: ["m"] } }
+    deps: [Dep { name: "forever-platform", caps: [.Fs], allow_ffi: true }]
 }
