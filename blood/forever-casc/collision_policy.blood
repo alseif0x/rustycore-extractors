@@ -40,6 +40,9 @@ pub enum Scope {
     /// Accepts every kind of WMO without output, with these resources.
     FilteredWmo(Resources)
     SchemaBound
+    /// Leaves out whatever is missing, for one of the exact builds. The map, if
+    /// any, is read with its ancestors.
+    Compatible(Target, Option<u32>)
 }
 
 @derive(Copy, Eq)
@@ -51,6 +54,8 @@ pub struct Policy {
     absent_m2: bool = false
     wmo: WmoPolicy = .Reject
     resources: Resources = .Bounded
+    /// Whether to go on without any file that is not found.
+    compatible: bool = false
 }
 
 pub fn Scope.policy(s: Scope) -> Policy {
@@ -69,6 +74,13 @@ pub fn Scope.policy(s: Scope) -> Policy {
         .UnselectedWmo => { level = 3; p.wmo = .OrUnselected }
         .FilteredWmo(r) => { level = 3; p.wmo = .OrMaterialFiltered; p.resources = r }
         .SchemaBound => { level = 3; p.wmo = .OrMaterialFiltered; p.resources = .GameObjectUnavailableExpanded; p.target = .SchemaBound }
+        .Compatible(t, map) => {
+            p.target = t
+            p.game_objects = .Listed
+            p.resources = .DiskWorld
+            p.compatible = true
+            if map is .Some(id) { p.selection = .MapAndAncestors(id) }
+        }
     }
     p.absent_wdt = level >= 1
     p.absent_m2 = level >= 2
@@ -87,6 +99,7 @@ pub fn Scope.profile(s: Scope) -> str {
         .World => return ""
         .World70374 => return "linux70374-disabled-key-available-collision-world-v1"
         .SchemaBound => return "linux-schema70862-available-map-gameobject-root-encrypted-unavailable-geometry-v1"
+        .Compatible(_, _) => return "linux-private-compatible-assembled-vmap-package-coverage-v1"
         .Map(_) => "selected-map-geometry"
         .AllMaps => "available-map-geometry"
         .AbsentWdt => "available-map-root-omissions"

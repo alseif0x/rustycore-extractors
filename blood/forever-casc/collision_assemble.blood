@@ -25,6 +25,15 @@ pub struct AssemblyLimits {
     max_validation_bytes: u64 = 4_294_967_296
 }
 
+/// The ceilings of a compatible run, which are also its defaults.
+pub fn AssemblyLimits.compatible() -> AssemblyLimits {
+    let wide: u64 = 256_000_000
+    AssemblyLimits {
+        max_stage_bytes: u64.MAX, max_output_bytes: 65_536 * MIB, max_files: 1_000_000, max_models: 65_536, max_records: 8_000_000, max_vertices: wide, max_triangles: wide, max_associations: wide
+        max_raw_visit_bytes: 262_144 * MIB, max_bih_work: 8_000_000_000, max_ancestor_steps: wide, max_validation_bytes: 4 * MIB * MIB
+    }
+}
+
 fn AssemblyLimits.check(l: AssemblyLimits) fails { Error } {
     let most = AssemblyLimits {}
     if l.max_stage_bytes > 1_073_741_824 || l.max_output_bytes > most.max_output_bytes || l.max_files > most.max_files || l.max_maps > most.max_maps || l.max_models > most.max_models || l.max_records > most.max_records
@@ -49,7 +58,7 @@ pub struct AssemblyStats {
     validation_bytes: u64 = 0
 }
 
-priv struct StagedMap { id: u32, bytes: Vec<u8> }
+priv struct StagedMap { id: u32, bytes: Vec<u8>, records: u64 = 0 }
 
 /// The placements of a run, by rising map id.
 pub struct Staged { priv maps: Vec<StagedMap> = [], priv records: u64 = 0, priv bytes: u64 = 0, limits: AssemblyLimits }
@@ -79,7 +88,8 @@ pub fn Staged.add(mut s: Staged, id: u32, bytes: [u8]) fails { Error } {
 /// A converted model; `source` is its place in the extractor.
 pub struct NamedModel { source: u64, model: vmap.vmo.Model }
 
-pub struct Package { maps: Vec<vmap.assembly.AssembledMap> = [], models: Vec<NamedModel> = [], stats: AssemblyStats = AssemblyStats {} }
+/// `checked` tells which maps `Package.check` has read again already.
+pub struct Package { maps: Vec<vmap.assembly.AssembledMap> = [], models: Vec<NamedModel> = [], stats: AssemblyStats = AssemblyStats {}, checked: Vec<bool> = [] }
 
 /// One file to write below `vmaps/`.
 pub struct Artifact { name: str, bytes: [u8] }
@@ -142,6 +152,24 @@ fn bump(mut value: u64, amount: u64, most: u64) fails { Error } {
 fn raw_m2(b: [u8]) -> vmap.RawM2 fails { Error } { vmap.RawM2.parse(b, vmap.Limits {}) catch { e => fail .M2(e) } }
 fn raw_wmo(b: [u8]) -> vmap.wmo.RawWmo fails { Error } { vmap.wmo.RawWmo.parse(b, vmap.wmo.ConversionLimits {}) catch { e => fail .Wmo(e) } }
 
+fn by_name(models: [Model]) -> Vec<Indexed> fails { Error } {
+    let index: Vec<Indexed> = []
+    for i in 0..models.len() { index.push(Indexed { source: i, selected: false, bounds: .None }) }
+    index.sort_by_key { x => models[x.source].file_name.clone() }
+    for i in 1..index.len() { if models[index[i - 1].source].file_name.view_of() == models[index[i].source].file_name.view_of() { fail .ModelBinding } }
+    index
+}
+
+/// Selects the models of the game objects.
+fn select_listed(mut index: Vec<Indexed>, models: [Model], lists: vmap.lists.Lists) fails { Error } {
+    let list = vmap.lists.List.parse(lists.temp, false, vmap.lists.Limits {}) catch { e => fail .Lists(e) }
+    let at: u64 = 8
+    while list.next(mut at) is .Some(row) {
+        let k = binding(index, models, row.name)?
+        index[k].selected = true
+    }
+}
+
 /// Assembles a finished run.
 pub fn Staged.assemble(s: Staged, maps: Maps, models: [Model], lists: vmap.lists.Lists) -> Package needs { vmap.Libm } fails { Error } {
     let l = s.limits
@@ -156,24 +184,16 @@ pub fn Staged.assemble(s: Staged, maps: Maps, models: [Model], lists: vmap.lists
     p.stats.maps = active
     p.stats.input_records = s.records
     if models.len() > 4096 { fail .Limit(.Assembly) }
-    let index: Vec<Indexed> = []
-    for i in 0..models.len() { index.push(Indexed { source: i, selected: false, bounds: .None }) }
-    index.sort_by_key { x => models[x.source].file_name.clone() }
-    for i in 1..index.len() { if models[index[i - 1].source].file_name.view_of() == models[index[i].source].file_name.view_of() { fail .ModelBinding } }
+    let index = by_name(models)?
     for i in 0..s.maps.len() { select(mut index, models, s.maps[i].bytes)? }
-    let list = vmap.lists.List.parse(lists.temp, false, vmap.lists.Limits {}) catch { e => fail .Lists(e) }
-    let at: u64 = 8
-    while list.next(mut at) is .Some(row) {
-        let k = binding(index, models, row.name)?
-        index[k].selected = true
-    }
+    select_listed(mut index, models, lists)?
     for x in index { if x.selected { p.stats.selected_models += 1 } }
     if p.stats.selected_models > l.max_models { fail .Limit(.Assembly) }
     for i in 0..index.len() { if index[i].selected { index[i].bounds = measure(models[index[i].source], l, mut p.stats)? } }
     bump(mut p.stats.files, 1, l.max_files)?
     bump(mut p.stats.output_bytes, lists.dtree.len(), l.max_output_bytes)?
-    for i in 0..s.maps.len() { p.maps.push(assemble_map(s.maps[i].id, s.maps[i].bytes, index, models, l, mut p.stats)?) }
-    p.verify_parents(maps, l)?
+    for i in 0..s.maps.len() { p.maps.push(assemble_map(s.maps[i].id, s.maps[i].bytes, index, models, l, 0, mut p.stats)?) }
+    p.verify_parents(maps, l, false)?
     for x in index { if x.selected { p.models.push(NamedModel { source: x.source, model: convert_model(models[x.source], l, mut p.stats)? }) } }
     p
 }
@@ -206,7 +226,8 @@ fn measure(m: Model, l: AssemblyLimits, mut s: AssemblyStats) -> Option<[u32; 6]
     .None
 }
 
-fn assemble_map(id: u32, bytes: [u8], index: [Indexed], models: [Model], l: AssemblyLimits, mut s: AssemblyStats) -> vmap.assembly.AssembledMap needs { vmap.Libm } fails { Error } {
+/// `spare` is how many files to keep apart from the tiles.
+fn assemble_map(id: u32, bytes: [u8], index: [Indexed], models: [Model], l: AssemblyLimits, spare: u64, mut s: AssemblyStats) -> vmap.assembly.AssembledMap needs { vmap.Libm } fails { Error } {
     let view = vmap.placement.DirBin.parse(bytes, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
     let list: Vec<vmap.placement.Placement> = []
     let at: u64 = 0
@@ -219,7 +240,8 @@ fn assemble_map(id: u32, bytes: [u8], index: [Indexed], models: [Model], l: Asse
     c.max_output_bytes = std.num.min(c.max_output_bytes, l.max_output_bytes - s.output_bytes)
     c.max_associations = std.num.min(c.max_associations, l.max_associations - s.associations)
     c.max_spawns = std.num.min(c.max_spawns, l.max_records)
-    c.max_tiles = std.num.min(c.max_tiles, l.max_files - s.files)
+    if l.max_files - s.files < spare { fail .Limit(.Assembly) }
+    c.max_tiles = std.num.min(c.max_tiles, l.max_files - s.files - spare)
     c.bih.max_work = std.num.min(c.bih.max_work, l.max_bih_work - s.bih_work)
     let map = vmap.assembly.build(id, list, c) catch { e => fail .Assembly(e) }
     bump(mut s.files, 1 + map.stats.tiles + map.stats.payload_tiles, l.max_files)?
@@ -230,12 +252,15 @@ fn assemble_map(id: u32, bytes: [u8], index: [Indexed], models: [Model], l: Asse
     map
 }
 
-/// A tile without a file of its own must match the nearest ancestor's.
-fn Package.verify_parents(mut p: Package, maps: Maps, l: AssemblyLimits) fails { Error } {
+/// A tile without a file of its own must match the nearest ancestor's. With
+/// `whole`, every map that takes part is also read again in full.
+fn Package.verify_parents(mut p: Package, maps: Maps, l: AssemblyLimits, whole: bool) fails { Error } {
+    for _ in p.maps { p.checked.push(false) }
     for i in 0..p.maps.len() {
         let .Some(own) = maps.get(p.maps[i].map_id) else { fail .Inventory }
         for j in 0..p.maps[i].tiles.len() {
             if p.maps[i].tiles[j].payload.len() > 0 { continue }
+            if whole { p.check(i)? }
             let parent = own.parent_map_id
             while true {
                 let .Some(id) = parent else { fail .MissingAncestor }
@@ -244,6 +269,7 @@ fn Package.verify_parents(mut p: Package, maps: Maps, l: AssemblyLimits) fails {
                 if p.tile_of(id, p.maps[i].tiles[j].x, p.maps[i].tiles[j].y) is .Some((m, t)) {
                     let payload = p.maps[m].tiles[t].payload.view_of()
                     if payload.len() > 0 {
+                        if whole { p.check(m)? }
                         bump(mut p.stats.validation_bytes, p.maps[i].ordered.len() + p.maps[i].tiles[j].index.len() + payload.len(), l.max_validation_bytes)?
                         vmap.assembly.verify_associations(payload, p.maps[i].tiles[j].index, p.maps[i].ordered, vmap.assembly.Limits {}, true) catch { e => fail .Assembly(e) }
                         break
@@ -256,11 +282,20 @@ fn Package.verify_parents(mut p: Package, maps: Maps, l: AssemblyLimits) fails {
 }
 
 fn Package.tile_of(p: Package, map: u32, x: u16, y: u16) -> Option<(u64, u64)> {
-    for i in 0..p.maps.len() {
-        if p.maps[i].map_id != map { continue }
-        for j in 0..p.maps[i].tiles.len() { if p.maps[i].tiles[j].x == x && p.maps[i].tiles[j].y == y { return .Some((i, j)) } }
+    let i: u64 = 0
+    let high = p.maps.len()
+    while i < high {
+        let mid = (i + high) / 2
+        if p.maps[mid].map_id < map { i = mid + 1 } else { high = mid }
     }
-    .None
+    if i == p.maps.len() || p.maps[i].map_id != map { return .None }
+    let j: u64 = 0
+    high = p.maps[i].tiles.len()
+    while j < high {
+        let mid = (j + high) / 2
+        if p.maps[i].tiles[mid].x < x || p.maps[i].tiles[mid].x == x && p.maps[i].tiles[mid].y < y { j = mid + 1 } else { high = mid }
+    }
+    if j < p.maps[i].tiles.len() && p.maps[i].tiles[j].x == x && p.maps[i].tiles[j].y == y { .Some((i, j)) } else { .None }
 }
 
 fn convert_model(m: Model, l: AssemblyLimits, mut s: AssemblyStats) -> vmap.vmo.Model fails { Error } {

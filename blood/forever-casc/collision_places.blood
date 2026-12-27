@@ -18,7 +18,14 @@ pub fn PlaceLimits.check(l: PlaceLimits, r: Resources) fails { Error } {
     if l.max_models > r.models().max_models || l.max_source_requests > d.max_source_requests || l.max_records > d.max_records || l.max_output_bytes > d.max_output_bytes { fail .InvalidLimits(.Placements) }
 }
 
-pub struct Places { limits: PlaceLimits, ids: vmap.ids.IdAllocator }
+/// What a compatible run counts over all its maps.
+@derive(Copy)
+pub struct PlaceTotals { requests: u64 = 0, omitted: u64 = 0, no_collision: u64 = 0, records: u64 = 0, bytes: u64 = 0, visits: u64 = 0 }
+
+/// Stands for the model of a request that was left out.
+const OMITTED: u64 = u64.MAX
+
+pub struct Places { limits: PlaceLimits, ids: vmap.ids.IdAllocator, totals: PlaceTotals = PlaceTotals {} }
 
 pub fn Places.new(limits: PlaceLimits, r: Resources) -> Places fails { Error } {
     limits.check(r)?
@@ -50,6 +57,7 @@ fn Places.jobs(mut p: Places, models: [Model], requests: [vmap.objects.ModelPlac
     let out: Vec<Job> = []
     for i in 0..requests.len() {
         let h = handles[i]
+        if h == OMITTED { continue }
         let solid = models[h].status == Status.Collision
         match requests[i].source {
             .M2(s) => if solid { out.push(Job { request: i, model: h, id: p.id(s.unique_id, 0, false)?, doodad: false, spawn: NO_SPAWN }) }
@@ -70,6 +78,29 @@ fn Places.jobs(mut p: Places, models: [Model], requests: [vmap.objects.ModelPlac
         }
     }
     out
+}
+
+/// Counts the metadata of each WMO once per request, as the Rust crate does.
+fn Places.visit(mut p: Places, models: [Model], handles: [u64]) fails { Error } {
+    for h in handles {
+        if h == OMITTED { continue }
+        let .Some(w) = models[h].wmo else { continue }
+        let root = vmap.wmo.Root.parse(w.root, vmap.wmo.Limits {}) catch { e => fail .Wmo(e) }
+        let names: u64 = 0
+        if root.doodad_names is .Some(n) { names = n.len() } else if root.doodad_ids is .Some(n) { names = n.len() / 4 }
+        p.totals.visits += w.requested + 2 * w.selection.references.len() + root.doodad_set_count() + w.groups.len() + names
+        if p.totals.visits > 1_000_000 { fail .Limit(.Placements) }
+    }
+}
+
+/// The same as `project`, with limits that hold for the whole run.
+fn Places.project_compatible(mut p: Places, models: [Model], requests: [vmap.objects.ModelPlacement], handles: [u64], map_id: u32) -> Placed needs { vmap.Libm } fails { Error } {
+    p.visit(models, handles)?
+    let done = p.project(models, requests, handles, map_id)?
+    p.totals.records += done.records
+    p.totals.bytes += done.bytes.len()
+    if p.totals.records > p.limits.max_records || p.totals.bytes > p.limits.max_output_bytes { fail .Limit(.Placements) }
+    done
 }
 
 /// `handles` names the model of each request, in the same order.

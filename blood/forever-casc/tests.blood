@@ -144,3 +144,31 @@ test "assembly keeps maps in order and wants every active map" {
         assert (try casc.collision.Staged.new(casc.collision.AssemblyLimits { max_files: 65_537 })) is .Err(.InvalidLimits(.Assembly))
     }
 }
+
+test "doodads follow the order of the C++ set" {
+    assert casc.collision.native_order([])?.is_empty()
+    assert casc.collision.native_order([0, 3, 0, 3])? == [3, 0]
+    assert casc.collision.native_order([0, 1, 13])? == [1, 13, 0]
+    // The fourteenth number makes the table grow, a repeated one does not.
+    let many: Vec<u16> = []
+    for i in 0u16..13u16 { many.push(i * 13) }
+    many.push(0)
+    many.push(169)
+    let out = casc.collision.native_order(many)?
+    assert out.len() == 14
+    assert out[0] == 169
+    for i in 0u16..13u16 { assert out[i.to_u64() + 1] == i * 13 }
+}
+
+test "a compatible run names the step that failed" {
+    provide { vmap.Libm } {
+        let l = casc.collision.AssemblyLimits.compatible()
+        let s = casc.collision.Batches.new(l)
+        s.add(530, b"")?
+        s.add(0, b"")?
+        assert (try s.add(0, b"xx")) is .Err(.Placement(_))
+        assert casc.collision.Error.Step(.Models, .Binding).code() == "collision_vmo_stage_binding"
+        assert casc.collision.Error.Step(.Placements, .Limit).code() == "collision_placement_stage_limit"
+        assert casc.collision.Error.Step(.Package, .MissingAncestor).code() == "collision_package_missing_ancestor"
+    }
+}

@@ -51,6 +51,8 @@ pub struct Report {
     placement_records: u64 = 0
     placement_bytes: u64 = 0
     output_bytes: u64 = 0
+    /// Only a compatible run goes on without a tile.
+    missing_object_adts: u64 = 0
 }
 
 pub enum Event {
@@ -76,7 +78,10 @@ pub struct Run {
     omissions: Omissions
     root_absent: Vec<RootAbsent> = []
     before: Facts
-    priv places: Places
+    /// One entry per map read, only in a compatible run.
+    coverage: Vec<MapCoverage> = []
+    priv ledger: Ledger
+    places: Places
     /// One entry per map of `world.maps.preload`.
     priv wdts: Vec<Option<Vec<u8>>> = []
     priv caches: Vec<Map<u64, vmap.placement.Cached>> = []
@@ -98,8 +103,10 @@ pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits)
     store.set_phase(.Startup)
     limits.tables.check(policy.resources)?
     let e = Extractor.new(store, limits.models, policy.resources)?
-    let startup = e.startup(mut store, policy, limits.tables)?
+    let ledger = Ledger.new()
+    let startup = e.startup(mut store, policy, limits.tables, mut ledger)?
     limits.places.check(policy.resources)?
+    limits.plan.check()?
     let world = e.world(mut store, policy, limits.tables, limits.plan)?
     same(store)?
     let count = world.maps.preload.len()
@@ -107,10 +114,10 @@ pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits)
     let places = Places.new(limits.places, policy.resources)?
     let o = Omissions { m2: policy.absent_m2, wmo: policy.wmo, limit: std.num.min(std.num.min(limits.places.max_models, limits.models.max_models), 4096) }
     let before = e.facts
-    let r = Run { policy, limits, extractor: move e, startup: move startup, world: move world, omissions: move o, before, places: move places }
+    let r = Run { policy, limits, extractor: move e, startup: move startup, world: move world, omissions: move o, before, ledger: move ledger, places: move places }
     r.report.maps = count
     r.report.tile_positions = count * CELLS
-    r.read_wdts(mut store)?
+    if policy.compatible { r.read_wdts_found(mut store)? } else { r.read_wdts(mut store)? }
     r
 }
 
@@ -141,6 +148,34 @@ fn Run.read_wdts(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
     }
 }
 
+/// Reads every WDT there is, and checks each before the next one.
+fn Run.read_wdts_found(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
+    r.fits(0)?
+    store.set_phase(.Placements)
+    for i in 0..r.world.maps.preload.len() {
+        let m = r.world.maps.rows[r.world.maps.preload[i]]
+        prepare(.FileDataId(m.wdt_file_data_id), .M2)?
+        r.caches.push(Map.new())
+        let seen = MapCoverage { id: m.id, wdt_file_data_id: m.wdt_file_data_id, parent_map_id: m.parent_map_id, has_wdt: false }
+        if move r.extractor.read(mut store, .FileDataId(m.wdt_file_data_id), r.limits.plan.max_wdt_bytes, .Wdt, .NotFound)? is .File(f) {
+            let casc.store.VerifiedFile { bytes, .. } = move f
+            Wdt.parse(bytes, r.limits.plan)?
+            r.report.wdt_files += 1
+            r.wdts.push(.Some(move bytes))
+            seen.has_wdt = true
+            let cells: Vec<TileCoverage> = []
+            for _ in 0..CELLS { cells.push(TileCoverage {}) }
+            seen.tiles = move cells
+        } else { r.wdts.push(.None) }
+        r.coverage.push(move seen)
+    }
+}
+
+/// Whether so many more bytes may be written, in a compatible run.
+fn Run.fits(r: Run, more: u64) fails { Error } {
+    if r.extractor.facts.raw_bytes + r.report.placement_bytes + more > r.limits.max_output_bytes { fail .Limit(.Run) }
+}
+
 /// Runs up to the next event. After a failure the run cannot go on.
 pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { std.os.Libc, vmap.Libm } fails { Error } {
     while true {
@@ -154,6 +189,7 @@ pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { s
                 r.report.placement_callbacks += 1
                 r.report.placement_records += records
                 r.report.placement_bytes += bytes.len()
+                if r.policy.compatible { r.cover(context, records)? }
                 return .Placements(context, move bytes, records)
             }
         }
@@ -213,18 +249,55 @@ fn Run.next_global(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.
     std.mem.swap(mut taken, mut r.wdts[i])
 }
 
+/// Notes what a map or tile got.
+fn Run.cover(mut r: Run, c: Context, records: u64) fails { Error } {
+    let i: u64 = 0
+    while i < r.coverage.len() && r.coverage[i].id != c.map_id { i += 1 }
+    if i == r.coverage.len() || !r.coverage[i].has_wdt { fail .State(.Run) }
+    let .Some((x, y)) = c.tile else {
+        r.coverage[i].global_records = records
+        return
+    }
+    let at = x.to_u64() * 64 + y.to_u64()
+    if c.replayed { r.coverage[i].tiles[at].replay = if records == 0 { .Empty } else { .Output } } else { r.coverage[i].tiles[at].own = if records == 0 { .Empty } else { .Output } }
+}
+
 /// Reads the models of these requests and makes their records.
 fn Run.project(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.objects.ModelPlacement], context: Context) -> Batch needs { std.os.Libc, vmap.Libm } fails { Error } {
     store.set_phase(.Models)
     let before = r.extractor.facts
     let handles: Vec<u64> = []
+    let compatible = r.policy.compatible
+    if compatible {
+        r.places.totals.requests += requests.len()
+        if r.places.totals.requests > r.places.limits.max_source_requests { fail .Limit(.Placements) }
+    }
     for q in requests {
         let input: Input = match q.target { .FileDataId(id) => .FileDataId(id), .Name(n) => .Name(n) }
         let class: Class = if q.source is .M2(_) { .M2 } else { .Wmo }
+        if compatible {
+            match r.extractor.tolerant(mut store, class, input, mut r.ledger)? {
+                .Present(h) => {
+                    if r.extractor.models[h].status == Status.NoCollision { r.places.totals.no_collision += 1 }
+                    handles.push(h)
+                }
+                .Omitted(_) => {
+                    r.places.totals.omitted += 1
+                    handles.push(OMITTED)
+                }
+            }
+            continue
+        }
         handles.push(r.extractor.placed(mut store, class, input, mut r.omissions)?)
     }
     r.report.model_reads += r.extractor.facts.reads - before.reads
     r.report.model_source_bytes += r.extractor.facts.source_bytes - before.source_bytes
+    if compatible {
+        if r.extractor.models.len() > r.places.limits.max_models { fail .Limit(.Placements) }
+        r.fits(0)?
+        let Placed { bytes, records } = r.places.project_compatible(r.extractor.models, requests, handles, context.map_id)?
+        return Batch { context, bytes: move bytes, records }
+    }
     let Placed { bytes, records } = r.places.project(r.extractor.models, requests, handles, context.map_id)?
     Batch { context, bytes: move bytes, records }
 }
@@ -280,7 +353,15 @@ fn Run.next_cell(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
     }
     store.set_phase(.Placements)
     let (x, y) = (r.tiles[r.tile].x, r.tiles[r.tile].y)
-    let f = r.read_tile(mut store)?
+    let read = r.read_tile(mut store)?
+    let .File(f) = move read else {
+        // The parent's tile, if it has one, takes the place of this one.
+        r.report.missing_object_adts += 1
+        let i = r.loaded(m)?
+        r.coverage[i].tiles[own].own = .Missing
+        r.tile += 1
+        return
+    }
     r.report.object_adts += 1
     let objects = vmap.objects.Objects.parse_adt(f.bytes, vmap.objects.Limits {}) catch { e => fail .Objects(e) }
     let b = r.project(mut store, objects.requests, Context { map_id: id, original_map_id: id, tile: .Some((x, y)) })?
@@ -296,16 +377,17 @@ fn Run.next_cell(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
     r.cell = own + 1
 }
 
-fn Run.read_tile(mut r: Run, mut store: casc.store.LocalStore) -> casc.store.VerifiedFile needs { std.os.Libc } fails { Error } {
+fn Run.read_tile(mut r: Run, mut store: casc.store.LocalStore) -> Got needs { std.os.Libc } fails { Error } {
+    let t: Tolerance = if r.policy.compatible { .NotFound } else { .Listed }
     let most = vmap.objects.MAX_INPUT_BYTES
     match r.tiles[r.tile].target {
         .FileDataId(id) => {
             prepare(.FileDataId(id), .M2)?
-            r.extractor.file(mut store, .FileDataId(id), most, .TileAdt)?
+            r.extractor.read(mut store, .FileDataId(id), most, .TileAdt, t)?
         }
         .Name(n) => {
             let name = std.bytes.of_str(n).view_of().to_vec()
-            r.extractor.file(mut store, .Name(name), most, .TileAdt)?
+            r.extractor.read(mut store, .Name(name), most, .TileAdt, t)?
         }
     }
 }
@@ -322,6 +404,7 @@ fn Run.replay(mut r: Run, parent: u64, cell: u64, map_id: u32, from: u32) -> Bat
 /// Sorts what was missing. No file may be missing for two reasons.
 fn Run.close(mut r: Run) fails { Error } {
     r.stage = .Finished
+    r.coverage.sort_by_key { m => m.id }
     r.omissions.missing_m2.sort()
     r.omissions.missing_wmo.sort()
     r.omissions.empty_wmo.sort()

@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/assemble/staged).
+/// Assembles a compatible run. The Rust crate keeps each step on disk and this
+/// port in memory; the files, their order and the errors are the same.
+namespace casc.collision
+
+const MAX_BATCHES: u64 = 262_144
+const MAX_SELECTED: u64 = 1_000_000
+
+/// The placements of a compatible run, by rising map id.
+pub struct Batches { priv maps: Vec<StagedMap> = [], priv records: u64 = 0, priv count: u64 = 0, limits: AssemblyLimits }
+
+pub fn Batches.new(limits: AssemblyLimits) -> Batches { Batches { limits } }
+
+/// Adds the placements of one event.
+pub fn Batches.add(mut s: Batches, id: u32, bytes: [u8]) fails { Error } {
+    let parsed = vmap.placement.DirBin.parse(bytes, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
+    if s.count >= MAX_BATCHES || s.records + parsed.count > s.limits.max_records { fail .Step(.Placements, .Limit) }
+    let at = s.maps.len()
+    while at > 0 && s.maps[at - 1].id >= id { at -= 1 }
+    if at == s.maps.len() || s.maps[at].id != id { s.maps.insert(at, StagedMap { id, bytes: [] }) catch { _ => fail .State(.Assembly) } }
+    s.maps[at].bytes.append_copy(bytes.to_vec())
+    s.maps[at].records += parsed.count
+    s.count += 1
+    s.records += parsed.count
+}
+
+/// Assembles a finished run: first the models, then the maps.
+pub fn Batches.assemble(s: Batches, maps: Maps, models: [Model], lists: vmap.lists.Lists) -> Package needs { vmap.Libm } fails { Error } {
+    let p = Package {}
+    p.stats.maps = s.maps.len()
+    p.stats.input_records = s.records
+    let index = s.convert(models, lists, mut p) catch { e => fail e.within(.Models) }
+    s.build(maps, models, lists, index, mut p) catch { e => fail e.within(.Package) }
+    p
+}
+
+fn Batches.convert(s: Batches, models: [Model], lists: vmap.lists.Lists, mut p: Package) -> Vec<Indexed> fails { Error } {
+    let l = s.limits
+    let index = by_name(models)?
+    let seen: u64 = 0
+    for i in 0..s.maps.len() {
+        if s.maps[i].bytes.len() > vmap.placement.MAX_BYTES || s.maps[i].records > vmap.placement.MAX_RECORDS { fail .Step(.Placements, .Limit) }
+        select(mut index, models, s.maps[i].bytes)?
+        seen += s.maps[i].records
+        if seen > MAX_SELECTED { fail .Limit(.Assembly) }
+    }
+    select_listed(mut index, models, lists)?
+    for x in index { if x.selected { p.stats.selected_models += 1 } }
+    if p.stats.selected_models > l.max_models { fail .Limit(.Assembly) }
+    for i in 0..index.len() { if index[i].selected { index[i].bounds = measure(models[index[i].source], l, mut p.stats)? } }
+    // The number of files is checked afterwards, with the maps.
+    let c = l
+    c.max_files = u64.MAX
+    for x in index { if x.selected { p.models.push(NamedModel { source: x.source, model: convert_model(models[x.source], c, mut p.stats)? }) } }
+    index
+}
+
+fn Batches.build(s: Batches, maps: Maps, models: [Model], lists: vmap.lists.Lists, index: [Indexed], mut p: Package) needs { vmap.Libm } fails { Error } {
+    let l = s.limits
+    if s.records > l.max_records || s.maps.len() > l.max_maps { fail .Limit(.Assembly) }
+    bump(mut p.stats.files, 1, l.max_files)?
+    bump(mut p.stats.output_bytes, lists.dtree.len(), l.max_output_bytes)?
+    for i in 0..s.maps.len() { p.maps.push(assemble_map(s.maps[i].id, s.maps[i].bytes, index, models, l, 1, mut p.stats)?) }
+    p.verify_parents(maps, l, true)?
+}
+
+/// Reads a finished map again, as strictly as a file from elsewhere. The Rust
+/// crate does so before it hands out any map of a compatible run.
+pub fn Package.check(mut p: Package, i: u64) fails { Error } {
+    if p.checked[i] { return }
+    let l = vmap.assembly.Limits {}
+    let list = vmap.placement.DirBin.parse(p.maps[i].ordered, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
+    let at: u64 = 0
+    let least: u64 = 0
+    while list.next(mut at) is .Some(r) {
+        if r.bounds.is_none() || r.id.to_u64() < least { fail .Step(.Package, .Binding) }
+        least = r.id.to_u64() + 1
+    }
+    vmap.assembly.Tree.parse(p.maps[i].tree, list.count, l) catch { e => fail .Assembly(e) }
+    for j in 0..p.maps[i].tiles.len() {
+        if p.maps[i].tiles[j].payload.len() > 0 {
+            vmap.assembly.verify_associations(p.maps[i].tiles[j].payload, p.maps[i].tiles[j].index, p.maps[i].ordered, l, false) catch { e => fail .Assembly(e) }
+        } else { vmap.assembly.IndexView.parse(p.maps[i].tiles[j].index, list.count, l) catch { e => fail .Assembly(e) } }
+    }
+    p.checked[i] = true
+}

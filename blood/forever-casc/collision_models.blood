@@ -21,7 +21,8 @@ pub struct SourceFile { file_data_id: u32 = 0, content_key: [u8; 16] = [0; 16], 
 @derive(Copy, Eq)
 pub struct NameBinding { name_index: u32, model: u64 }
 
-pub struct WmoParts { root: Vec<u8>, bindings: Vec<NameBinding>, selection: vmap.wmo.Selection, groups: Vec<SourceFile> }
+/// `requested` counts the doodad requests, also those without a model.
+pub struct WmoParts { root: Vec<u8>, requested: u64, bindings: Vec<NameBinding>, selection: vmap.wmo.Selection, groups: Vec<SourceFile> }
 
 pub struct Model {
     class: Class
@@ -90,9 +91,11 @@ priv enum Got { File(casc.store.VerifiedFile), Absent, Encrypted }
 
 /// How a missing file is treated. `Listed`: it is an error. `Absent`: accepted
 /// if the client lists it nowhere. `Encrypted`: accepted also if locked.
+/// `NotFound`: accepted whenever no such file is found.
 @derive(Copy, Eq)
-priv enum Tolerance { Listed, Absent, Encrypted }
+priv enum Tolerance { Listed, Absent, Encrypted, NotFound }
 
+@derive(Copy)
 pub enum GameObject { Model(u64), Texture, Missing, Encrypted }
 
 pub fn Extractor.new(store: casc.store.LocalStore, limits: ModelLimits, r: Resources) -> Extractor needs { std.os.Libc } fails { Error } {
@@ -211,9 +214,17 @@ fn Extractor.read(mut e: Extractor, mut store: casc.store.LocalStore, input: Inp
             .File(move f)
         }
         .Err(cause) => {
+            if t == Tolerance.NotFound && cause is .MissingFile {
+                store.verify_unchanged() catch { x => {
+                    store.record_failure(request, x, true)
+                    fail .Store(x)
+                } }
+                store.record_absence(request)
+                return .Absent
+            }
             let locked = false
             let accepted = false
-            if t != Tolerance.Listed && cause is .MissingFile { accepted = true }
+            if (t == Tolerance.Absent || t == Tolerance.Encrypted) && cause is .MissingFile { accepted = true }
             if t == Tolerance.Encrypted && cause is .NoLocalEncoding(f) {
                 locked = f.only_encrypted()
                 accepted = locked
@@ -297,23 +308,37 @@ fn Extractor.convert_wmo(mut e: Extractor, mut store: casc.store.LocalStore, h: 
         files.push(move f)
     }
     let selection = e.build_wmo(h, root, files, bindings.len(), valid, omitted, mut o)?
-    e.models[h].wmo = .Some(WmoParts { root: move bytes, bindings: move bindings, selection: move selection, groups: move sources })
+    e.models[h].wmo = .Some(WmoParts { requested: bindings.len(), root: move bytes, bindings: move bindings, selection: move selection, groups: move sources })
 }
 
-/// Converts a WMO whose parts were all read, and settles its status.
-fn Extractor.build_wmo(mut e: Extractor, h: u64, root: vmap.wmo.Root, files: [casc.store.VerifiedFile], bound: u64, valid: [u32], omitted: [u32], mut o: Omissions) -> vmap.wmo.Selection fails { Error } {
+/// What a WMO and its groups give, before its status is known.
+priv struct Geometry { selection: vmap.wmo.Selection, shape: Shape, raw: Option<std.bytes.Bytes> }
+
+fn Extractor.geometry(e: Extractor, root: vmap.wmo.Root, files: [casc.store.VerifiedFile], valid: [u32], omitted: [u32], policy: WmoPolicy, native: bool) -> Geometry fails { Error } {
     let own = e.limits.wmo
     let groups: Vec<vmap.wmo.GroupInput> = []
     for i in 0..files.len() {
         let group = vmap.wmo.Group.parse(files[i].bytes.view_of(), own) catch { x => fail .Wmo(x) }
         groups.push(vmap.wmo.GroupInput { file_data_id: files[i].file_data_id, group })
     }
-    let selection = vmap.wmo.resolve_doodads(root, groups, valid, e.limits.wmo) catch { x => fail .Wmo(x) }
-    let shape = e.shape(root, groups, omitted, o.wmo)?
-    let limits = vmap.wmo.ConversionLimits { source: e.limits.wmo, max_raw_bytes: e.raw_room(vmap.wmo.MAX_RAW_BYTES) }
+    let selection = vmap.wmo.resolve_doodads(root, groups, valid, own) catch { x => fail .Wmo(x) }
+    let shape = e.shape(root, groups, omitted, policy)?
+    let limits = vmap.wmo.ConversionLimits { source: own, max_raw_bytes: e.raw_room(vmap.wmo.MAX_RAW_BYTES) }
     let made = vmap.wmo.convert<Liquids>(root, groups, e.liquids, limits) catch { x => fail .Wmo(x) }
+    if native { selection.references = native_references(root, groups, selection.references, own)? }
+    let raw: Option<std.bytes.Bytes> = .None
+    if move made is .Some(m) {
+        let vmap.wmo.ConvertedWmo { bytes, .. } = move m
+        raw = .Some(move bytes)
+    }
+    Geometry { selection: move selection, shape, raw: move raw }
+}
+
+/// Converts a WMO whose parts were all read, and settles its status.
+fn Extractor.build_wmo(mut e: Extractor, h: u64, root: vmap.wmo.Root, files: [casc.store.VerifiedFile], bound: u64, valid: [u32], omitted: [u32], mut o: Omissions) -> vmap.wmo.Selection fails { Error } {
+    let Geometry { selection, shape, raw } = e.geometry(root, files, valid, omitted, o.wmo, false)?
     let status: Status = .Collision
-    match selection.outcome(made.is_some()) {
+    match selection.outcome(raw.is_some()) {
         .Ok => {}
         .OkNoCollision => status = .DoodadOnly
         .FailedNoCollision => {
@@ -330,10 +355,9 @@ fn Extractor.build_wmo(mut e: Extractor, h: u64, root: vmap.wmo.Root, files: [ca
             status = .Vacated
         }
     }
-    if move made is .Some(m) {
-        let vmap.wmo.ConvertedWmo { bytes: raw, .. } = move m
-        e.facts.raw_bytes += raw.len()
-        e.models[h].raw = move raw
+    if move raw is .Some(b) {
+        e.facts.raw_bytes += b.len()
+        e.models[h].raw = move b
     }
     e.models[h].status = status
     selection

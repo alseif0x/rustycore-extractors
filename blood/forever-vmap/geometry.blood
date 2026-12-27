@@ -194,8 +194,7 @@ pub fn Selection.set_references(s: Selection, requested: u16) -> Vec<SetReferenc
 fn Selection.append_set(s: Selection, index: u64, mut out: Vec<SetReference>) {
     let (start, end) = s.sets[index]
     for r in s.references {
-        if r.to_u32() >= end { break }
-        if r.to_u32() >= start { out.push(SetReference { set_index: index, reference: r }) }
+        if r.to_u32() >= start && r.to_u32() < end { out.push(SetReference { set_index: index, reference: r }) }
     }
 }
 

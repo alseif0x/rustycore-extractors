@@ -51,7 +51,7 @@ pub struct TableFacts {
 }
 
 @derive(Copy, Eq)
-pub enum Outcome { ZeroFileDataId, Texture, Collision(u64), M2NoCollision(u64), WmoDoodadOnly(u64), MissingRoot, EncryptedUnavailable }
+pub enum Outcome { ZeroFileDataId, Texture, Collision(u64), M2NoCollision(u64), WmoDoodadOnly(u64), MissingRoot, EncryptedUnavailable, Omitted(Omission) }
 
 @derive(Copy, Eq)
 pub struct RowOutcome { ordinal: u64, display_id: u32, file_data_id: u32, outcome: Outcome }
@@ -121,7 +121,7 @@ fn casc.store.AvailableSource.word(f: casc.store.AvailableSource, at: u64) -> u6
     vmap.word(b, 0).to_u64()
 }
 
-fn Extractor.startup(mut e: Extractor, mut store: casc.store.LocalStore, p: Policy, l: TableLimits) -> Startup needs { std.os.Libc } fails { Error } {
+fn Extractor.startup(mut e: Extractor, mut store: casc.store.LocalStore, p: Policy, l: TableLimits, mut ledger: Ledger) -> Startup needs { std.os.Libc } fails { Error } {
     if p.game_objects == GameObjects.Excluded { return e.lists(store, p, l, .None, [], StartupStats {}, [], [])? }
     let table = if p.target == Target.Legacy { e.table<db2.sources.GameObjectFields>(mut store, GAME_OBJECTS_ID, .Pinned, l, l.max_object_rows, .Startup)? } else { e.partial<db2.sources.GameObjectFields>(mut store, GAME_OBJECTS_ID, p.target, l, l.max_object_rows)? }
     let Table { records, facts } = move table
@@ -129,7 +129,7 @@ fn Extractor.startup(mut e: Extractor, mut store: casc.store.LocalStore, p: Poli
     // Copied rows are not applied to this table.
     facts.materialized_rows = s.direct_rows
     for r in records.direct { if r.fields.file_data_id != 0 { s.candidate_requests += 1 } }
-    if s.candidate_requests > l.max_candidates { fail .Limit(.Startup) }
+    if s.candidate_requests > l.max_candidates { fail .Limit(if p.compatible { .Available } else { .Startup }) }
     let t: Tolerance = match p.game_objects { .MayBeAbsent => .Absent, .MayBeAbsentOrEncrypted => .Encrypted, _ => .Listed }
     let missing: Vec<u32> = []
     let locked: Vec<u32> = []
@@ -138,7 +138,18 @@ fn Extractor.startup(mut e: Extractor, mut store: casc.store.LocalStore, p: Poli
         let id = r.fields.file_data_id
         let outcome: Outcome = .ZeroFileDataId
         if id == 0 { s.zero_fdids += 1 } else {
-            match e.game_object(mut store, id, t)? {
+            let found: GameObject = .Texture
+            if p.compatible {
+                match e.tolerant_object(mut store, id, mut ledger)? {
+                    .Texture => {}
+                    .Settled(.Present(h)) => found = .Model(h)
+                    .Settled(.Omitted(why)) => {
+                        outcomes.push(RowOutcome { ordinal: outcomes.len(), display_id: r.id, file_data_id: id, outcome: .Omitted(why) })
+                        continue
+                    }
+                }
+            } else { found = e.game_object(mut store, id, t)? }
+            match found {
                 .Missing => {
                     missing.push(id)
                     outcome = .MissingRoot

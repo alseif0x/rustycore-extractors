@@ -46,15 +46,16 @@ def placements(m2s, wmos, few=False):
     return out + ch(b'MDDF', a) + ch(b'MODF', b)
 
 def build_world(scope, named):
-    target = 0 if scope == 0 else 1 if scope == 1 else 3 if scope == 24 else 2
-    build = {0: R.choice([70170, 70205]), 1: 70374, 2: 70450, 3: R.choice([70863, 71619])}[target]; cat = {0: 0, 1: 3, 2: 5, 3: 6}[target]
+    loose = scope > 24; target = 0 if scope == 0 else 1 if scope in (1, 25) else 3 if scope == 24 else 4 if scope in (26, 28) else 2
+    build = {0: R.choice([70170, 70205]), 1: 70374, 2: 70450, 3: R.choice([70863, 71619]), 4: 70425}[target]; cat = {0: 0, 1: 3, 2: 5, 3: 6, 4: 4}[target]
     files = {}; names = {}; seal = {}; lost = set(); locked = set(); num = [5000]; m2s = []; wmos = []; care = scope >= 5; accept = 0 if scope in (0, 1, 2, 3, 4) else 2
     def new():
         num[0] += 1; return num[0]
     def bad(i, p):
         """Sometimes a file is not listed, not stored or locked."""
-        r = R.random()
+        r = R.random(); p = max(p, .12) if loose and p < .15 else p
         if r < p: files.pop(i, 0); return True
+        if loose and R.random() < .8: return False
         if r < p + .004: lost.add(i)
         elif r < p + .008: locked.add(i)
         return False
@@ -69,10 +70,10 @@ def build_world(scope, named):
     def wmo(i):
         shape = 'solid' if R.random() < (.6 if accept else .95) else R.choice(['solid'] * 4 + ['random', 'none', 'hidden', 'drawn', 'mixed']); ng = R.choice([1, 1, 2, 3]); ids = [new() for _ in range(ng)]; by_name = named and R.random() < .3; plain = shape in ('none', 'hidden', 'drawn') and R.random() < .8
         children = [] if plain and R.random() < .7 else [R.choice([n for n in NAMES if not n.lower().endswith(b'.wmo')]) for _ in range(R.choice([0, 1, 2]))] if by_name else [R.choice(kids + empty) for _ in range(R.choice([0, 1, 2, 4]))]
-        spawns = [R.randrange(len(children)) for _ in range(R.choice([0, 1, 3, 5]))] if children else []; ns = len(spawns); sets = [(0, ns)] if R.random() < .9 else []
+        spawns = [R.randrange(len(children)) for _ in range(R.choice([0, 1, 3, 5] + [16, 40, 90] * loose))] if children else []; ns = len(spawns); sets = [(0, ns)] if R.random() < .9 else []
         if R.random() < .3: a = R.randint(0, ns); sets.append((a, R.randint(0, ns - a)))
         files[i] = root(ids, children, by_name, spawns, sets)
-        for g in ids: files[g] = group(R.choice(['solid', 'none', 'hidden', 'drawn', 'random']) if shape == 'mixed' else shape, [R.randrange(ns + 1) for _ in range(R.choice([0, 1, 4]))] if ns else []); bad(g, .004)
+        for g in ids: files[g] = group(R.choice(['solid', 'none', 'hidden', 'drawn', 'random']) if shape == 'mixed' else shape, [R.randrange(ns + 1) for _ in range(R.choice([0, 1, 4] + [30, 99] * loose))] if ns else []); bad(g, .004)
         if R.random() < .003: files[i] = damage(files[i])
     for _ in range(R.choice([1, 2, 3])): i = new(); wmo(i); wmos.append(i); bad(i, .008)
     for i in [i for i, d in files.items() if d is None]: wmo(i)
@@ -82,7 +83,7 @@ def build_world(scope, named):
         r = R.random(); i = R.choice([m for m in m2s if isinstance(m, int)] + [w for w in wmos if isinstance(w, int)] * 2 + kids + empty)
         if r < .1: i = 0
         elif r < .2: i = new(); files[i] = b'BLP2' + rb(9)
-        elif r < .23 and target > 1: i = new()
+        elif r < .23 and (target > 1 or loose): i = new()
         elif r < .26 and target == 3: i = new(); files[i] = V.m2(); locked.add(i)
         elif r < .265: i = new(); files[i] = rb(12)
         elif r < .28 and names: i = R.choice(list(names))
@@ -96,7 +97,7 @@ def build_world(scope, named):
         parent = R.choice(order[:k] if R.random() < .97 else order) if R.random() < .4 and k else -1; parent = -1 if parent == i and R.random() < .98 else parent
         for spot in R.sample(spots, R.choice([0, 1, 2, 3])):
             x, y = spot; t = new(); tiles[x, y] = t; files[t] = ch(b'MVER', P('<I', 18)) + placements(m2s, wmos); bad(t, .004)
-            if R.random() < .004: files[t] = damage(files[t])
+            if t in files and R.random() < .004: files[t] = damage(files[t])
             if not by_id: names[t] = up(b'WORLD\\MAPS\\' + directory.upper() + b'\\' + directory.upper() + b'_%d_%d_OBJ0.ADT' % (x, y)) if directory.isascii() else 7 + t
         main = bytearray(32768); maid = bytearray(131072)
         for (x, y), t in tiles.items(): struct.pack_into('<II', main, (y * 64 + x) * 8, 1, 0); struct.pack_into('<II', maid, (y * 64 + x) * 32, 9, t)
@@ -114,7 +115,7 @@ def build_world(scope, named):
     return build, files, names, seal, lost, locked, order
 
 def one(path):
-    scope = R.choice([0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22)]); named = R.random() < .5
+    scope = R.choice([0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22), 25, 25, 26, 26, 27, 27, 27, 27, 28, 29]); named = R.random() < .5
     build, files, names, seal, lost, locked, order = build_world(scope, named); routes = {}; records = []; rows = []
     for i, d in sorted(files.items()):
         ck = md5(d); sealed = seal.get(i); rows.append((i, ck, names.get(i, i)))
@@ -126,7 +127,7 @@ def one(path):
     blocks = [(2, 0, [(i, k, None) for i, k, _ in rows if i not in names])] + ([(2, 0, [r for r in rows if r[0] in names])] if names else [])
     write_client(path, list(routes.values()), records, root_file([b for b in blocks if b[2]], 3), 'wowf' if scope == 24 else 'wow_classic_beta', f'1.60.1.{build}')
     limits = []
-    if R.random() < .12: limits = [R.randrange(16), R.choice([0, 1, 2, 3, 5, 9, R.randrange(40), R.randrange(3000), R.randrange(60000)])]
+    if R.random() < .12: limits = [R.randrange(26 if scope > 24 else 16), R.choice([0, 1, 2, 3, 5, 9, R.randrange(40), R.randrange(3000), R.randrange(60000)])]
     return [scope, build, named, R.choice(order) if R.random() < .97 else 424242, *limits], [os.path.basename(path).encode()]
 
 if __name__ == '__main__':

@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/compatible, collision/run/compatible_inventory).
+/// The extraction that goes on without the files a client lacks, as the C++
+/// tools do. A model left out keeps its name, so that it is not read again.
+/// Models are numbered when they are ready, so doodads come before their WMO.
+namespace casc.collision
+
+@derive(Copy, Eq)
+pub enum Omission {
+    MissingRoot
+    MissingRequiredGroup
+    /// Its only collision was that of doodads that were left out.
+    NoUsableCollisionAfterOmission
+    CompleteNoCollision
+}
+
+@derive(Copy, Eq)
+priv enum Settled { Present(u64), Omitted(Omission) }
+
+@derive(Copy, Eq)
+priv enum SlotState { Building, Ready(Settled) }
+
+priv struct Slot { class: Class, id: Option<u32>, canonical: str, magic: Option<[u8; 4]>, state: SlotState }
+
+/// Every model that was asked for, ready or left out.
+pub struct Ledger { priv slots: Vec<Slot>, priv by_name: Map<str, u64> }
+
+fn Ledger.new() -> Ledger { Ledger { slots: [], by_name: Map.new() } }
+
+@derive(Copy)
+priv struct Known { settled: Settled, magic: Option<[u8; 4]> }
+
+fn Ledger.find(l: Ledger, p: Prepared, class: Option<Class>) -> Option<Known> fails { Error } {
+    let .Some(at) = l.by_name.lookup(p.name) else { return .None }
+    let .Ready(settled) = l.slots[at].state else { fail .Cycle }
+    if l.slots[at].id != p.id || l.slots[at].canonical != p.canonical { fail .Alias }
+    if class is .Some(c) { if c != l.slots[at].class { fail .Alias } }
+    .Some(Known { settled, magic: l.slots[at].magic })
+}
+
+fn Ledger.room(l: Ledger, most: u64) fails { Error } { if l.slots.len() >= most { fail .Limit(.Model) } }
+
+fn Ledger.begin(mut l: Ledger, class: Class, p: Prepared, most: u64) -> u64 fails { Error } {
+    l.room(most)?
+    let at = l.slots.len()
+    l.by_name.insert(p.name.clone(), at)
+    l.slots.push(Slot { class, id: p.id, canonical: p.canonical.clone(), magic: .None, state: .Building })
+    at
+}
+
+fn Ledger.settle(mut l: Ledger, at: u64, settled: Settled, magic: Option<[u8; 4]>) -> Settled {
+    l.slots[at].state = .Ready(settled)
+    l.slots[at].magic = magic
+    settled
+}
+
+/// The model that a placement asks for, or why there is none.
+fn Extractor.tolerant(mut e: Extractor, mut store: casc.store.LocalStore, class: Class, input: Input, mut l: Ledger) -> Settled needs { std.os.Libc } fails { Error } {
+    e.request()?
+    e.settled(mut store, class, input, if class == Class.M2 { .RootM2 } else { .WmoRoot }, mut l)?
+}
+
+fn Extractor.settled(mut e: Extractor, mut store: casc.store.LocalStore, class: Class, input: Input, kind: casc.diagnostic.Kind, mut l: Ledger) -> Settled needs { std.os.Libc } fails { Error } {
+    let p = prepare(input, class)?
+    same(store)?
+    if l.find(p, .Some(class))? is .Some(k) { return k.settled }
+    let at = l.begin(class, p, e.limits.max_models)?
+    let source = p.source.clone()
+    let from: Input = .Name(source)
+    if p.id is .Some(n) { from = .FileDataId(n) }
+    match move e.read(mut store, from, e.limits.max_file_bytes, kind, .NotFound)? {
+        .File(f) => e.make(mut store, at, class, move p, move f, mut l)?
+        _ => l.settle(at, .Omitted(.MissingRoot), .None)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ObjectModel { Settled(Settled), Texture }
+
+fn Extractor.tolerant_object(mut e: Extractor, mut store: casc.store.LocalStore, id: u32, mut l: Ledger) -> ObjectModel needs { std.os.Libc } fails { Error } {
+    e.request()?
+    let p = prepare(.FileDataId(id), .M2)?
+    same(store)?
+    if l.find(p, .None)? is .Some(k) { if k.magic.is_some() {
+        classify(k.magic)?
+        return .Settled(k.settled)
+    } }
+    l.room(e.limits.max_models)?
+    match move e.read(mut store, .FileDataId(id), e.limits.max_file_bytes, .GameObjectModel, .NotFound)? {
+        .File(f) => {
+            let .Some(class) = classify(magic(f.bytes))? else { return .Texture }
+            if l.find(p, .Some(class))? is .Some(k) { return .Settled(k.settled) }
+            let at = l.begin(class, p, e.limits.max_models)?
+            .Settled(e.make(mut store, at, class, move p, move f, mut l)?)
+        }
+        // It keeps no name: each row that shows it looks for it again.
+        _ => .Settled(.Omitted(.MissingRoot))
+    }
+}
+
+fn Extractor.make(mut e: Extractor, mut store: casc.store.LocalStore, at: u64, class: Class, move p: Prepared, move f: casc.store.VerifiedFile, mut l: Ledger) -> Settled needs { std.os.Libc } fails { Error } {
+    let source = SourceFile { file_data_id: f.file_data_id, content_key: f.content_key, bytes: f.bytes.len(), magic: magic(f.bytes) }
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    if class == Class.M2 {
+        let h = e.insert(.M2, move p)?
+        e.models[h].source = source
+        e.convert_m2(h, bytes)?
+        e.models[h].pending = false
+        return l.settle(at, .Present(h), source.magic)
+    }
+    let root = vmap.wmo.Root.parse(bytes, e.limits.wmo) catch { x => fail .Wmo(x) }
+    let bindings: Vec<NameBinding> = []
+    let valid: Vec<u32> = []
+    let omitted: Vec<u32> = []
+    for r in vmap.wmo.requests(root) {
+        if e.facts.dependency_requests >= e.limits.max_dependency_requests { fail .Limit(.Model) }
+        e.facts.dependency_requests += 1
+        let input: Input = match r.target { .FileDataId(id) => .FileDataId(id), .Name(n) => .Name(n) }
+        match e.settled(mut store, .M2, input, .Child, mut l)? {
+            .Present(child) => {
+                bindings.push(NameBinding { name_index: r.name_index, model: child })
+                if e.models[child].status == Status.Collision { valid.push(r.name_index) }
+            }
+            .Omitted(_) => omitted.push(r.name_index)
+        }
+    }
+    let files: Vec<casc.store.VerifiedFile> = []
+    let sources: Vec<SourceFile> = []
+    for id in root.detailed_group_ids() {
+        prepare(.FileDataId(id), .M2)?
+        match move e.read(mut store, .FileDataId(id), e.limits.max_file_bytes, .WmoGroup, .NotFound)? {
+            .File(g) => {
+                sources.push(SourceFile { file_data_id: g.file_data_id, content_key: g.content_key, bytes: g.bytes.len(), magic: magic(g.bytes) })
+                files.push(move g)
+            }
+            _ => return l.settle(at, .Omitted(.MissingRequiredGroup), source.magic)
+        }
+    }
+    let Geometry { selection, shape, raw } = e.geometry(root, files, valid, omitted, .Reject, true)?
+    let status: Status = match selection.outcome(raw.is_some()) {
+        .Ok => .Collision
+        .OkNoCollision => .DoodadOnly
+        .FailedNoCollision => return l.settle(at, .Omitted(if shape.omitted_used { .NoUsableCollisionAfterOmission } else { .CompleteNoCollision }), source.magic)
+    }
+    let h = e.insert(.Wmo, move p)?
+    e.models[h].source = source
+    e.models[h].status = status
+    if move raw is .Some(b) {
+        e.facts.raw_bytes += b.len()
+        e.models[h].raw = move b
+    }
+    e.models[h].wmo = .Some(WmoParts { requested: bindings.len() + omitted.len(), root: move bytes, bindings: move bindings, selection: move selection, groups: move sources })
+    e.models[h].pending = false
+    l.settle(at, .Present(h), source.magic)
+}
+
+/// The doodads in use, in the order in which the C++ tool walks its set of
+/// them. Their numbers on the map depend on it.
+fn native_references(root: vmap.wmo.Root, groups: [vmap.wmo.GroupInput], wanted: [u16], limits: vmap.wmo.Limits) -> Vec<u16> fails { Error } {
+    let used: Vec<u16> = []
+    for c in vmap.wmo.resolve_contexts(root, groups, limits) catch { x => fail .Wmo(x) } {
+        if c.skip.is_some() { continue }
+        for i in 0..c.group.reference_count() {
+            let r = c.group.reference(i)
+            if has(wanted, r) { used.push(r) }
+        }
+    }
+    let out = native_order(used)?
+    if out.len() != wanted.len() { fail .State(.Model) }
+    out
+}
+
+/// The order in which `std::unordered_set<uint16>` of GCC 15 lists these
+/// numbers after they were added one by one.
+pub fn native_order(values: [u16]) -> Vec<u16> fails { Error } {
+    let set = NativeSet {}
+    for v in values { set.insert(v)? }
+    set.values()
+}
+
+/// Whether this rising list holds the number.
+fn has(list: [u16], value: u16) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid] < value { low = mid + 1 } else { high = mid }
+    }
+    low < list.len() && list[low] == value
+}
+
+const NONE: u64 = u64.MAX
+const HEAD: u64 = u64.MAX - 1
+
+/// The sizes that `std::unordered_set` of GCC 15 grows through.
+const BUCKETS: [u64; 13] = [13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043, 85229]
+
+@derive(Copy)
+priv struct NativeNode { value: u16, next: u64 }
+
+/// `std::unordered_set<uint16>` of GCC 15: one linked list, where each bucket
+/// knows the node before its first one.
+priv struct NativeSet { buckets: Vec<u64> = [NONE], nodes: Vec<NativeNode> = [], head: u64 = NONE }
+
+fn NativeSet.bucket(s: NativeSet, value: u16) -> u64 { value.to_u64() % s.buckets.len() }
+fn NativeSet.after(s: NativeSet, node: u64) -> u64 { if node == HEAD { s.head } else { s.nodes[node].next } }
+
+fn NativeSet.contains(s: NativeSet, value: u16) -> bool {
+    let b = s.bucket(value)
+    if s.buckets[b] == NONE { return false }
+    let at = s.after(s.buckets[b])
+    while at != NONE && s.bucket(s.nodes[at].value) == b {
+        if s.nodes[at].value == value { return true }
+        at = s.nodes[at].next
+    }
+    false
+}
+
+fn NativeSet.link(mut s: NativeSet, node: u64) {
+    let b = s.bucket(s.nodes[node].value)
+    let before = s.buckets[b]
+    if before == NONE {
+        s.nodes[node].next = s.head
+        if s.head != NONE {
+            let moved = s.bucket(s.nodes[s.head].value)
+            s.buckets[moved] = node
+        }
+        s.head = node
+        s.buckets[b] = HEAD
+        return
+    }
+    s.nodes[node].next = s.after(before)
+    if before == HEAD { s.head = node } else { s.nodes[before].next = node }
+}
+
+fn NativeSet.insert(mut s: NativeSet, value: u16) fails { Error } {
+    if s.contains(value) { return }
+    if s.buckets.len() == 1 || s.nodes.len() == s.buckets.len() { s.grow()? }
+    s.nodes.push(NativeNode { value, next: NONE })
+    s.link(s.nodes.len() - 1)
+}
+
+fn NativeSet.grow(mut s: NativeSet) fails { Error } {
+    let size: u64 = 0
+    for n in BUCKETS { if n > s.buckets.len() {
+        size = n
+        break
+    } }
+    if size == 0 { fail .Limit(.Model) }
+    let empty: Vec<u64> = []
+    for _ in 0..size { empty.push(NONE) }
+    s.buckets = move empty
+    let at = s.head
+    s.head = NONE
+    while at != NONE {
+        let next = s.nodes[at].next
+        s.link(at)
+        at = next
+    }
+}
+
+fn NativeSet.values(s: NativeSet) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let at = s.head
+    while at != NONE {
+        out.push(s.nodes[at].value)
+        at = s.nodes[at].next
+    }
+    out
+}
+
+/// What became of a tile that the map lists.
+@derive(Copy, Eq)
+pub enum OwnTile { Unlisted, Missing, Empty, Output }
+
+/// What the tile got from the parent map.
+@derive(Copy, Eq)
+pub enum Replayed { None, Empty, Output }
+
+@derive(Copy, Eq)
+pub struct TileCoverage { own: OwnTile = .Unlisted, replay: Replayed = .None }
+
+/// What was found of one map.
+pub struct MapCoverage {
+    id: u32
+    wdt_file_data_id: u32
+    parent_map_id: Option<u32>
+    has_wdt: bool
+    global_records: u64 = 0
+    /// By `x * 64 + y`; empty when the map has no WDT.
+    tiles: Vec<TileCoverage> = []
+}
