@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_store/availability).
+/// Reads a file even if some of its frames are encrypted. The missing parts are
+/// named and can never be read by accident. Only for named builds, and never
+/// while the store holds encryption keys.
+namespace casc.store
+
+const COVERAGE_BYTES: u64 = 24
+
+@derive(Copy, Eq)
+pub enum AvailableError { Store(Error), Blte(casc.blte.Error), KeysPresent, Build, AmbiguousEncoding, UnsupportedArchive }
+
+pub fn AvailableError.code(e: AvailableError) -> str {
+    match e {
+        .Store(s) => s.code()
+        .Blte(b) => b.code()
+        .KeysPresent => "available_source_keys_not_admitted"
+        .Build => "available_source_build_not_admitted"
+        .AmbiguousEncoding => "available_source_ambiguous_encoding"
+        .UnsupportedArchive => "available_source_archive_not_admitted"
+    }
+}
+
+pub const PROFILE_70374: str = "linux70374-disabled-key-available-source-v1"
+pub const PROFILE_70425: str = "linux70425-disabled-key-available-source-v1"
+pub const PROFILE_70450: str = "linux70450-disabled-key-available-source-v1"
+pub const PROFILE_70862: str = "linux70862-disabled-key-available-source-v1"
+
+@derive(Copy)
+pub struct Work { strict_candidate_attempts: u64 = 0, partial_candidate_attempts: u64 = 0, partial_encoded_bytes_read: u64 = 0 }
+
+pub struct AvailableSource { file_data_id: u32, data: casc.blte.AvailableBytes, encoded_key_authenticated: bool, work: Work }
+
+impl db2.available.Source for AvailableSource {
+    fn declared_bytes(s: Self) -> u64 { s.data.backing.len() }
+    fn range(s: Self, offset: u64, bytes: u64) -> [u8] fails { db2.available.Unavailable } {
+        s.data.range(offset, bytes) catch { _ => fail db2.available.Unavailable {} }
+    }
+}
+
+/// Whether partial reads are allowed for `build`, which must be the store's.
+pub fn LocalStore.check_available(s: LocalStore, gate: casc.admission.Gate, build: u32) needs { std.os.Libc } fails { AvailableError } {
+    if gate == casc.admission.Gate.SchemaBound && (s.build.product != casc.admission.PRODUCT_70862 || !casc.admission.is_schema_bound_build(build)) { fail .Build }
+    if s.build.build != build { fail .Build }
+    if s.place.keys.is_some() { fail .KeysPresent }
+    check_guards(s.guards) catch { e => fail .Store(e) }
+}
+
+pub fn LocalStore.read_available(mut s: LocalStore, gate: casc.admission.Gate, id: u32, b: Bounds) -> AvailableSource needs { std.os.Libc } fails { AvailableError } {
+    let build = match gate { .Exact(n) => n, .SchemaBound => s.build.build, .Legacy => fail .Build }
+    s.check_available(gate, build)?
+    let result = try s.available(id, b)
+    check_guards(s.guards) catch { e => fail .Store(e) }
+    match move result { .Ok(r) => r, .Err(e) => fail e }
+}
+
+fn LocalStore.available(mut s: LocalStore, id: u32, b: Bounds) -> AvailableSource needs { std.os.Libc } fails { AvailableError } {
+    let limits = s.place.limits
+    let memory = std.num.min(limits.max_memory_bytes, b.combined)
+    if memory < b.external || s.stats.resident_bytes > memory - b.external { fail .Store(.Limit) }
+    limits.max_memory_bytes = memory - b.external
+    let budget = Budget { limits, resident: s.stats.resident_bytes, scratch: 0 }
+    let failure = match move (try s.read_file(id, Bounds { max_decoded: b.max_decoded, external: b.external, combined: b.combined })) {
+        .Ok(full) => {
+            let VerifiedFile { file_data_id: _, content_key: _, bytes, candidate_attempts } = move full
+            budget.phase(bytes.len() + COVERAGE_BYTES) catch { e => fail .Store(e) }
+            return AvailableSource { file_data_id: id, data: casc.blte.AvailableBytes.from_verified(move bytes), encoded_key_authenticated: false, work: Work { strict_candidate_attempts: candidate_attempts } }
+        }
+        .Err(e) => {
+            let .NoLocalEncoding(f) = e else { fail .Store(e) }
+            if !f.only_encrypted() { fail .Store(e) }
+            f
+        }
+    }
+    let work = Work { strict_candidate_attempts: failure.encrypted.to_u64() }
+    let .Some(row) = s.root.resolve(id, s.locale, s.central) else { fail .Store(.MissingFile) }
+    let content_key = s.root.entries[row].content_key
+    let .Some(declared) = s.central.content_size(content_key) else { fail .Store(.UnknownSize) }
+    let size = declared.to_u64()
+    let max_decoded = std.num.min(b.max_decoded, limits.max_decoded_file_bytes)
+    if size > max_decoded { fail .Store(.Limit) }
+    let chosen: Option<casc.blte.AvailableBytes> = .None
+    let chosen_key: [u8; 16] = [0; 16]
+    for key in s.central.encoded_keys(content_key) {
+        let m = matching_indexes(s.place.indexes, s.place.order, key)
+        if m.is_empty() { fail .Store(.MissingFile) }
+        for i in m.start..m.end {
+            work.partial_candidate_attempts += 1
+            if work.strict_candidate_attempts + work.partial_candidate_attempts > limits.max_candidate_attempts { fail .Store(.Limit) }
+            let retained = if chosen is .Some(c) { c.resident_bytes() } else { 0 }
+            let got = s.place.partial(mut budget, s.place.indexes[s.place.order[i].to_u64()], key, content_key, size, max_decoded, retained, mut work)?
+            if chosen.is_some() {
+                if chosen_key != key { fail .AmbiguousEncoding }
+                continue
+            }
+            chosen = .Some(move got)
+            chosen_key = key
+        }
+    }
+    match move chosen {
+        .Some(data) => AvailableSource { file_data_id: id, data: move data, encoded_key_authenticated: true, work }
+        .None => fail .Store(.MissingFile)
+    }
+}
+
+/// Device, inode, mode, size and both change times.
+fn exact(i: platform.files.Identity) -> [i64; 8] { [i.words[0], i.words[1], i.words[3] & 0xFFFF_FFFF, i.words[5], i.words[6], i.words[7], i.words[8], i.words[9]] }
+
+/// The open file and its name still show the same file.
+fn unchanged(f: std.os.Fd, path: str, before: [i64; 8]) needs { std.os.Libc } fails { AvailableError } {
+    let held = platform.files.held(f) catch { _ => fail .Store(.InputChanged) }
+    let named = platform.files.look_path(path) catch { _ => fail .Store(.InputChanged) }
+    if exact(held) != before || exact(named) != before { fail .Store(.InputChanged) }
+}
+
+fn Place.partial(p: Place, mut budget: Budget, e: casc.index.Entry, key: [u8; 16], content_key: [u8; 16], size: u64, max_decoded: u64, retained: u64, mut work: Work) -> casc.blte.AvailableBytes needs { std.os.Libc } fails { AvailableError } {
+    if e.archive_index >= 0x1000 { fail .UnsupportedArchive }
+    let path = archive_path(p.dir, e.archive_index, p.limits.max_path_bytes) catch { x => fail .Store(x) }
+    let f = std.os.open(path, platform.files.O_NONBLOCK | platform.files.O_NOFOLLOW, 0) catch { _ => fail .Store(.Input) }
+    defer std.os.close(move f) catch { _ => {} }
+    let held = platform.files.held(f) catch { _ => fail .Store(.Input) }
+    if !held.is_file() { fail .Store(.Input) }
+    let before = exact(held)
+    let span = casc.index.plan(e, held.size(), p.limits.max_archive_span_bytes) catch { x => fail .Store(if x == casc.index.SpanError.Limit { .Limit } else { .Integrity }) }
+    budget.phase(retained + span.encoded_size + size + p.limits.max_blte_frames.to_u64() * COVERAGE_BYTES) catch { x => fail .Store(x) }
+    let record = Vec.filled<u8>(span.encoded_size, 0)
+    let got = try fill(f, span.offset, mut record)
+    unchanged(f, path, before)?
+    match got { .Ok(n) => { if n != record.len() { fail .Store(.Input) } }, .Err(_) => fail .Store(.Input) }
+    work.partial_encoded_bytes_read += record.len()
+    let inner = casc.index.container(record, span, key) catch { _ => fail .Store(.Integrity) }
+    let result = try casc.blte.decode_available(inner, size, key, content_key, casc.blte.Limits { max_encoded_bytes: p.limits.max_archive_span_bytes, max_decoded_bytes: max_decoded, max_frames: p.limits.max_blte_frames })
+    unchanged(f, path, before)?
+    match move result {
+        .Err(x) => fail .Blte(x)
+        .Ok(a) => {
+            budget.phase(retained + record.len() + a.resident_bytes()) catch { x => fail .Store(x) }
+            a
+        }
+    }
+}

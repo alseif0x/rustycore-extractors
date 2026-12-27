@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_store, local_store/io).
+/// Reads files out of an installed client, offline and without changing it.
+/// Every returned file has its complete size and content hash. The first content
+/// that the client lists for a file is the only one tried, in all its encodings.
+/// The metadata files are watched: once one has changed, reads answer
+/// `InputChanged`. Limits count what the Rust structures would keep in memory.
+namespace casc.store
+
+const O_PATH: i32 = 0x20_0000
+const GUARD_BYTES: u64 = 88
+const REFERENCE_BYTES: u64 = 52
+const AUXILIARY_BYTES: u64 = 60
+const ENCODING_ENTRY_BYTES: u64 = 40
+const INDEX_ENTRY_BYTES: u64 = 40
+/// A parsed name and an empty path.
+const INDEX_FILE_BYTES: u64 = 32
+const MIB: u64 = 1_048_576
+pub const NAME_CAPABILITY: str = "linux-ascii-stable-root-names-v1"
+
+@derive(Copy)
+pub struct Limits {
+    max_resident_bytes: u64
+    max_scratch_bytes: u64
+    max_memory_bytes: u64
+    max_build_info_bytes: u64
+    max_build_info_rows: u64
+    max_path_bytes: u64
+    config: casc.config.Limits
+    max_index_files: u64
+    max_directory_entries: u64
+    index: casc.index.Limits
+    encoding: casc.encoding.Limits
+    root: casc.root.Limits
+    max_archive_span_bytes: u64
+    max_decoded_file_bytes: u64
+    max_candidate_attempts: u64
+    max_blte_frames: u32
+}
+
+pub fn Limits.standard() -> Limits {
+    Limits {
+        max_resident_bytes: 768 * MIB
+        max_scratch_bytes: 512 * MIB
+        max_memory_bytes: 1024 * MIB
+        max_build_info_bytes: 262_144
+        max_build_info_rows: 4096
+        max_path_bytes: 4096
+        config: casc.config.Limits { max_bytes: 262_144, max_lines: 8192, max_keys: 4096 }
+        max_index_files: 4096
+        max_directory_entries: 65_536
+        index: casc.index.Limits { max_bytes: 64 * MIB, max_entries: 2_000_000, max_pages: 131_072 }
+        encoding: casc.encoding.Limits { max_bytes: 256 * MIB, max_pages: 65_536, max_page_bytes: 65_536, max_espec_bytes: 16 * MIB, max_tail_bytes: 128 * MIB, max_entries: 4_000_000, max_encoded_keys: 8_000_000 }
+        root: casc.root.Limits { max_bytes: 256 * MIB, max_header_bytes: 4096, max_blocks: 65_536, max_entries: 4_000_000 }
+        max_archive_span_bytes: 256 * MIB
+        max_decoded_file_bytes: 64 * MIB
+        max_candidate_attempts: 64
+        max_blte_frames: 65_536
+    }
+}
+
+@derive(Copy)
+pub struct Options { locale: casc.Locale, index_layouts: [casc.index.Layout; 16], root_layout: casc.root.Layout, limits: Limits }
+
+/// How often each reason kept an encoding from being used.
+@derive(Copy, Eq)
+pub struct CandidateFailures { missing: u32 = 0, incomplete: u32 = 0, encrypted: u32 = 0, corrupt: u32 = 0, unsupported: u32 = 0 }
+
+pub fn CandidateFailures.only_encrypted(f: CandidateFailures) -> bool { f.encrypted > 0 && f.missing == 0 && f.incomplete == 0 && f.corrupt == 0 && f.unsupported == 0 }
+
+@derive(Copy, Eq)
+pub enum Error {
+    Input
+    InputChanged
+    BuildMetadata
+    UnsupportedClient
+    AmbiguousClient
+    Limit
+    IndexSet
+    UnknownSize
+    MissingFile
+    Integrity
+    NoLocalEncoding(CandidateFailures)
+    Config(casc.config.Error)
+    Index(casc.index.Error)
+    Encoding(casc.encoding.Error)
+    Root(casc.root.Error)
+    NamesDisabled
+    NamesAlreadyEnabled
+    Name(casc.names.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Input => "local_store_input_io"
+        .InputChanged => "local_store_input_changed"
+        .BuildMetadata => "invalid_build_metadata"
+        .UnsupportedClient => "unsupported_client"
+        .AmbiguousClient => "ambiguous_active_client"
+        .Limit => "local_store_policy_limit"
+        .IndexSet => "local_store_incomplete_index_set"
+        .UnknownSize => "local_store_unknown_content_size"
+        .MissingFile => "file_unavailable"
+        .Integrity => "local_store_content_integrity"
+        .NoLocalEncoding(_) => "local_store_no_verified_encoding"
+        .Config(x) => x.code()
+        .Index(x) => x.code()
+        .Encoding(x) => x.code()
+        .Root(x) => x.code()
+        .NamesDisabled => "local_store_names_disabled"
+        .NamesAlreadyEnabled => "local_store_names_already_enabled"
+        .Name(x) => x.code()
+    }
+}
+
+// ---------------------------------------------------------------- memory
+
+struct Budget { limits: Limits, resident: u64, scratch: u64 }
+
+fn add(a: u64, b: u64) -> u64 fails { Error } { if a > u64.MAX - b { fail .Limit } else { a + b } }
+
+/// Sets what the current step needs for a while.
+fn Budget.phase(mut b: Budget, scratch: u64) fails { Error } {
+    if scratch > b.limits.max_scratch_bytes || add(b.resident, scratch)? > b.limits.max_memory_bytes { fail .Limit }
+    b.scratch = scratch
+}
+
+fn Budget.retain(mut b: Budget, bytes: u64) fails { Error } {
+    let resident = add(b.resident, bytes)?
+    if resident > b.limits.max_resident_bytes || add(resident, b.scratch)? > b.limits.max_memory_bytes { fail .Limit }
+    b.resident = resident
+}
+
+// ---------------------------------------------------------------- files
+
+/// `b` below `a`, with one slash between them.
+pub fn join(a: str, b: str) -> str { if a.is_empty() || a.byte(a.len() - 1) == 47 { "$a$b" } else { "$a/$b" } }
+
+/// Device, inode, size and time of the last write.
+fn basic(i: platform.files.Identity) -> [i64; 5] { [i.words[0], i.words[1], i.words[5], i.words[6], i.words[7]] }
+
+/// What a path leads to, links followed.
+fn followed(path: str) -> platform.files.Identity needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.open(path, O_PATH, 0)?
+    defer std.os.close(move f) catch { _ => {} }
+    platform.files.held(f)?
+}
+
+/// Reads until `out` is full or the file ends, and says how much it was.
+pub fn fill(file: std.os.Fd, offset: u64, mut out: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < out.len() {
+        let n = file.pread(mut out[done..], offset + done)?
+        if n == 0 { break }
+        done += n
+    }
+    done
+}
+
+/// A metadata file or folder that must stay as it was when the store opened.
+struct Guard { path: str, identity: [i64; 5], expected: Option<Vec<u8>> }
+
+fn Guard.capture(path: str) -> Guard needs { std.os.Libc } fails { Error } {
+    let i = followed(path) catch { _ => fail .Input }
+    Guard { path: path.clone(), identity: basic(i), expected: .None }
+}
+
+fn Guard.check(g: Guard) needs { std.os.Libc } fails { Error } {
+    let now = followed(g.path) catch { _ => fail .InputChanged }
+    if basic(now) != g.identity { fail .InputChanged }
+    let .Some(want) = g.expected else { return }
+    let f = std.os.open(g.path, 0, 0) catch { _ => fail .InputChanged }
+    defer std.os.close(move f) catch { _ => {} }
+    let got = Vec.filled<u8>(want.len() + 1, 0)
+    let n = fill(f, 0, mut got) catch { _ => fail .InputChanged }
+    if n != want.len() || got[0..n] != want.view_of() { fail .InputChanged }
+    let held = platform.files.held(f) catch { _ => fail .InputChanged }
+    if basic(held) != g.identity { fail .InputChanged }
+}
+
+fn check_guards(list: [Guard]) needs { std.os.Libc } fails { Error } { for g in list { g.check()? } }
+
+fn push_guard(mut list: Vec<Guard>, move g: Guard, mut budget: Budget) fails { Error } {
+    budget.retain(GUARD_BYTES + g.path.len())?
+    list.push(move g)
+}
+
+/// A complete regular file that did not change while it was read.
+fn whole(path: str, max_bytes: u64, mut budget: Budget) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let f = std.os.open(path, 0, 0) catch { _ => fail .Input }
+    defer std.os.close(move f) catch { _ => {} }
+    let before = platform.files.held(f) catch { _ => fail .Input }
+    if !before.is_file() { fail .Input }
+    if before.size() > max_bytes { fail .Limit }
+    budget.phase(before.size())?
+    let out = Vec.filled<u8>(before.size(), 0)
+    let n = fill(f, 0, mut out) catch { _ => fail .InputChanged }
+    if n != out.len() { fail .InputChanged }
+    let tail: [u8; 1] = [0]
+    let more = f.pread(mut tail, n) catch { _ => fail .Input }
+    let after = platform.files.held(f) catch { _ => fail .InputChanged }
+    if more != 0 || basic(before) != basic(after) { fail .InputChanged }
+    out
+}
+
+fn load_indexes(dir: str, layouts: [casc.index.Layout; 16], limits: Limits, mut budget: Budget, mut guards: Vec<Guard>) -> Vec<casc.index.Entry> needs { std.os.Libc } fails { Error } {
+    let folder = std.os.DirFd.open_dir(dir) catch { _ => fail .Input }
+    defer folder.close_quiet()
+    let listed = folder.list_dir() catch { _ => fail .Input }
+    if listed.len() > limits.max_directory_entries { fail .Limit }
+    let files: Vec<casc.index.IndexFilename> = []
+    let paths: Vec<str> = []
+    let retained: u64 = 0
+    for e in listed {
+        let name = std.bytes.of_str(e.name)
+        if name.len() < 4 || !casc.same_ignoring_case(name.view_of()[name.len() - 4..], b".idx") { continue }
+        if files.len() >= limits.max_index_files { fail .Limit }
+        let parsed = casc.index.parse_filename(name) catch { x => fail .Index(x) }
+        let bytes = INDEX_FILE_BYTES + dir.len() + name.len() + 1
+        budget.retain(bytes)?
+        retained += bytes
+        files.push(parsed)
+        paths.push(join(dir, e.name))
+    }
+    budget.phase(files.len() * 8)?
+    let latest = casc.index.select_latest(files, limits.max_index_files) catch { x => fail .Index(x) }
+    budget.phase(0)?
+    for l in latest { if l.is_none() { fail .IndexSet } }
+    let entries: Vec<casc.index.Entry> = []
+    for bucket in 0..16u64 {
+        let at: u64 = 0
+        while at < files.len() && latest[bucket] != Option.Some(files[at]) { at += 1 }
+        let guard = Guard.capture(paths[at])?
+        let d = whole(paths[at], limits.index.max_bytes, mut budget)?
+        guard.check()?
+        if entries.len() > limits.index.max_entries { fail .Limit }
+        let left = limits.index.max_entries - entries.len()
+        budget.phase(add(d.len(), std.num.min(left, d.len() / 18) * INDEX_ENTRY_BYTES)?)?
+        let parsed = casc.index.parse(d, bucket.to_u8(), layouts[bucket], casc.index.Limits { max_bytes: limits.index.max_bytes, max_entries: left, max_pages: limits.index.max_pages }) catch { x => fail .Index(x) }
+        budget.retain(parsed.entries.len() * INDEX_ENTRY_BYTES)?
+        for e in parsed.entries { entries.push(e) }
+        budget.phase(0)?
+        push_guard(mut guards, move guard, mut budget)?
+    }
+    budget.resident -= retained
+    entries
+}
+
+fn archive_path(dir: str, index: u64, max_path_bytes: u64) -> str fails { Error } {
+    if index >= 0x1000 { fail .Input }
+    let digits = "$index"
+    let zeros = if digits.len() < 3 { "0".repeat(3 - digits.len()) } else { "" }
+    let path = join(dir, "data.$zeros$digits")
+    if path.len() > max_path_bytes { fail .Limit }
+    path
+}
+
+// ---------------------------------------------------------------- one record
+
+@derive(Copy, Eq)
+enum Rejection { Missing, Incomplete, Encrypted, Corrupt, Unsupported }
+
+fn CandidateFailures.count(mut f: CandidateFailures, r: Rejection) {
+    match r {
+        .Missing => { f.missing += 1 }
+        .Incomplete => { f.incomplete += 1 }
+        .Encrypted => { f.encrypted += 1 }
+        .Corrupt => { f.corrupt += 1 }
+        .Unsupported => { f.unsupported += 1 }
+    }
+}
+
+enum Outcome { Bytes(Vec<u8>), Rejected(Rejection) }
+
+/// `strict`: links are refused, the archive's name is checked again after the
+/// read, and an encrypted record has all its open frames checked first.
+@derive(Copy)
+struct ReadPolicy { max_decoded: u64, strict: bool }
+
+/// Where the archives are and what lies in them.
+struct Place { dir: str, indexes: Vec<casc.index.Entry>, order: Vec<u32>, limits: Limits, keys: Option<casc.keys.Keyring> }
+
+struct Read { bytes: Vec<u8>, attempts: u64 }
+
+/// Tries the encodings in order. `code` keeps the first container error.
+fn Place.read(p: Place, mut budget: Budget, content_key: [u8; 16], size: Option<u32>, keys: [[u8; 16]], policy: ReadPolicy, mut code: Option<casc.blte.Error>) -> Read needs { std.os.Libc } fails { Error } {
+    let .Some(n) = size else { fail .UnknownSize }
+    if n.to_u64() > policy.max_decoded { fail .Limit }
+    let failures = CandidateFailures {}
+    let attempts: u64 = 0
+    for key in keys {
+        let m = matching_indexes(p.indexes, p.order, key)
+        for i in m.start..std.num.max(m.end, m.start + 1) {
+            attempts += 1
+            if attempts > p.limits.max_candidate_attempts { fail .Limit }
+            if m.is_empty() {
+                failures.count(.Missing)
+                continue
+            }
+            match move p.candidate(mut budget, p.limits, p.indexes[p.order[i].to_u64()], key, content_key, n.to_u64(), policy, mut code)? {
+                .Bytes(b) => return Read { bytes: move b, attempts }
+                .Rejected(r) => failures.count(r)
+            }
+        }
+    }
+    fail .NoLocalEncoding(failures)
+}
+
+fn Place.candidate(p: Place, mut budget: Budget, limits: Limits, e: casc.index.Entry, key: [u8; 16], content_key: [u8; 16], size: u64, policy: ReadPolicy, mut code: Option<casc.blte.Error>) -> Outcome needs { std.os.Libc } fails { Error } {
+    if e.archive_index >= 0x1000 { return .Rejected(.Unsupported) }
+    let path = archive_path(p.dir, e.archive_index, limits.max_path_bytes)?
+    let named: Option<[i64; 5]> = .None
+    if policy.strict {
+        match try platform.files.look_path(path) {
+            .Err(x) => { if x.code == std.os.ENOENT { return .Rejected(.Missing) } else { fail .Input } }
+            .Ok(i) => {
+                if !i.is_file() { fail .Input }
+                named = .Some(basic(i))
+            }
+        }
+    }
+    let opened = try std.os.open(path, if policy.strict { platform.files.O_NONBLOCK | platform.files.O_NOFOLLOW } else { 0 }, 0)
+    let f = match move opened {
+        .Ok(f) => f
+        .Err(x) => { if x.code == std.os.ENOENT { return .Rejected(.Missing) } else { fail .Input } }
+    }
+    defer std.os.close(move f) catch { _ => {} }
+    let held = platform.files.held(f) catch { _ => fail .Input }
+    if !held.is_file() { fail .Input }
+    let before = basic(held)
+    if named is .Some(n) { if n != before { fail .Input } }
+    let span = match try casc.index.plan(e, held.size(), limits.max_archive_span_bytes) {
+        .Ok(s) => s
+        .Err(x) => {
+            match x {
+                .Limit => fail .Limit
+                .Bounds => return .Rejected(.Incomplete)
+                _ => return .Rejected(.Corrupt)
+            }
+        }
+    }
+    budget.phase(add(if p.keys.is_some() { span.encoded_size * 2 } else { span.encoded_size }, size)?)?
+    let record = Vec.filled<u8>(span.encoded_size, 0)
+    let got = try fill(f, span.offset, mut record)
+    let after = platform.files.held(f) catch { _ => fail .InputChanged }
+    if basic(after) != before { fail .InputChanged }
+    let read = match got { .Ok(n) => n, .Err(_) => fail .Input }
+    if policy.strict {
+        let again = platform.files.look_path(path) catch { _ => fail .InputChanged }
+        if !again.is_file() || basic(again) != before { fail .InputChanged }
+    }
+    if read != record.len() { return .Rejected(.Incomplete) }
+    let result = p.unpack(record, span, key, content_key, size, policy, limits)
+    let last = platform.files.held(f) catch { _ => fail .InputChanged }
+    if basic(last) != before { fail .InputChanged }
+    match move result {
+        .Ok(b) => .Bytes(move b)
+        .Err(x) => {
+            let .Blte(b) = x else { return .Rejected(.Corrupt) }
+            if b == casc.blte.Error.Limit { fail .Limit }
+            if code.is_none() { code = .Some(b) }
+            match b {
+                .EncryptedUnsupported | .MissingKey => .Rejected(.Encrypted)
+                .RecursiveUnsupported | .UnknownMode | .EncryptionUnsupported => .Rejected(.Unsupported)
+                _ => .Rejected(.Corrupt)
+            }
+        }
+    }
+}
+
+fn Place.unpack(p: Place, record: [u8], span: casc.index.Span, key: [u8; 16], content_key: [u8; 16], size: u64, policy: ReadPolicy, limits: Limits) -> Result<Vec<u8>, casc.index.SpanError> {
+    let l = casc.blte.Limits { max_encoded_bytes: limits.max_archive_span_bytes, max_decoded_bytes: policy.max_decoded, max_frames: limits.max_blte_frames }
+    if p.keys is .Some(ring) { return try casc.index.decode_span(record, span, key, content_key, size, l, .Some(ring)) }
+    if policy.strict {
+        let scratch: Vec<u8> = []
+        match try casc.blte.inspect_encrypted_unavailable(record[30..], size, key, l, mut scratch, false) {
+            .Ok(e) => { if e.encrypted_frames > 0 { return .Err(.Blte(.EncryptedUnsupported)) } }
+            .Err(e) => return .Err(.Blte(e))
+        }
+    }
+    try casc.index.decode_span(record, span, key, content_key, size, l, .None)
+}
+
+// ---------------------------------------------------------------- the store
+
+pub struct VerifiedFile { file_data_id: u32, content_key: [u8; 16], bytes: Vec<u8>, candidate_attempts: u64 }
+
+@derive(Copy)
+pub struct Stats { index_entries: u64, encoding_entries: u64, encoded_keys: u64, root_entries: u64, resident_bytes: u64 }
+
+struct EnabledNames { index: casc.names.NameIndex, requested: casc.names.Limits, effective: casc.names.Limits }
+
+/// `content_identity` stands for the build, language and tables of contents, not
+/// for the archives. It contains no path and no encryption key.
+pub struct LocalStore {
+    build: casc.admission.AdmittedBuild
+    content_identity: [u8; 32]
+    locale: casc.Locale
+    stats: Stats
+    /// Off unless the caller puts a new one here.
+    diagnostic: casc.diagnostic.Diagnostic
+    place: Place
+    central: Central
+    root: OwnedRoot
+    guards: Vec<Guard>
+    names: Option<EnabledNames>
+    last_blte: Option<casc.blte.Error>
+}
+
+fn owned_text(t: Option<[u8]>, mut budget: Budget) -> Option<str> fails { Error } {
+    let .Some(b) = t else { return .None }
+    budget.retain(b.len())?
+    let text = std.bytes.to_str(b) catch { _ => fail .BuildMetadata }
+    .Some(text)
+}
+
+/// `keys` are only used to open encrypted frames; nothing looks for keys anywhere.
+pub fn LocalStore.open(client: str, o: Options, move keys: Option<casc.keys.Keyring>, gate: casc.admission.Gate) -> LocalStore needs { std.os.Libc } fails { Error } {
+    let l = o.limits
+    if client.len() + 48 > l.max_path_bytes { fail .Limit }
+    let budget = Budget { limits: l, resident: 0, scratch: 0 }
+    if keys is .Some(k) { budget.retain(k.resident_bytes())? }
+    if l.max_path_bytes > u64.MAX / 4 { fail .Limit }
+    budget.retain(l.max_path_bytes * 4)?
+    let guards: Vec<Guard> = []
+    let info = join(client, ".build.info")
+    let first = Guard.capture(info)?
+    let info_bytes = whole(info, l.max_build_info_bytes, mut budget)?
+    budget.phase(info_bytes.len() * 2)?
+    let build = casc.admission.parse(info_bytes, l.max_build_info_rows, gate)?
+    budget.retain(build.tags.len())?
+    if gate == casc.admission.Gate.SchemaBound { budget.retain(build.version.len())? }
+    budget.retain(info_bytes.len())?
+    first.expected = .Some(move info_bytes)
+    budget.phase(0)?
+    first.check()?
+    push_guard(mut guards, move first, mut budget)?
+    let dir = join(client, "Data/data")
+    let folder = Guard.capture(dir)?
+    push_guard(mut guards, move folder, mut budget)?
+
+    let hex = casc.hex(build.build_key)
+    let config_path = join(client, "Data/config/${hex[0..2]}/${hex[2..4]}/$hex")
+    let config_guard = Guard.capture(config_path)?
+    let config_bytes = whole(config_path, l.config.max_bytes, mut budget)?
+    if l.config.max_keys > u64.MAX / 2 / AUXILIARY_BYTES { fail .Limit }
+    budget.phase(add(config_bytes.len(), l.config.max_keys * 2 * AUXILIARY_BYTES)?)?
+    let config = casc.config.parse(config_bytes, build.build_key, l.config) catch { x => fail .Config(x) }
+    let references: u64 = 2
+    for a in config.auxiliary { if a.content_key.is_some() { references += 1 } }
+    budget.retain(references * REFERENCE_BYTES)?
+    let refs = config_references(config)?
+    build.config_build_uid = owned_text(config.build_uid, mut budget)?
+    build.config_build_name = owned_text(config.build_name, mut budget)?
+    let encoding_ref = config.encoding
+    let root_ref = config.root
+    let id = std.bytes.Bytes.new()
+    id.push_str("forever-logical-collection-v1")
+    id.push_byte(0)
+    id.push_u32_le(build.build)
+    id.push_bytes(build.build_key)
+    id.push_bytes(build.cdn_key)
+    id.push_str(o.locale.name())
+    id.push_bytes(encoding_ref.content_key)
+    id.push_bytes(root_ref.content_key)
+    let content_identity = casc.sha256(id)
+    budget.phase(0)?
+    config_guard.check()?
+    push_guard(mut guards, move config_guard, mut budget)?
+
+    let indexes = load_indexes(dir, o.index_layouts, l, mut budget, mut guards)?
+    let order = order_indexes(indexes, mut budget)?
+    let place = Place { dir, indexes: move indexes, order: move order, limits: l, keys: move keys }
+    let code: Option<casc.blte.Error> = .None
+    let encoding_keys: Vec<[u8; 16]> = []
+    if encoding_ref.encoded_key is .Some(k) { encoding_keys.push(k) }
+    let encoding_bytes = place.read(mut budget, encoding_ref.content_key, encoding_ref.content_size, encoding_keys, ReadPolicy { max_decoded: l.encoding.max_bytes, strict: false }, mut code)?.bytes
+    budget.phase(add(encoding_bytes.len(), std.num.min(l.encoding.max_entries, encoding_bytes.len() / 38) * ENCODING_ENTRY_BYTES)?)?
+    let routes = casc.encoding.parse(encoding_bytes, encoding_ref.content_key, l.encoding) catch { x => fail .Encoding(x) }
+    let encoded_keys: u64 = 0
+    for e in routes.entries { encoded_keys += e.encoded_keys.len() / 16 }
+    let encoding_entries = routes.entries.len()
+    let central = Central.of(routes, refs, mut budget)?
+    budget.phase(0)?
+    budget.resident -= references * REFERENCE_BYTES
+
+    let root_bytes = place.read(mut budget, root_ref.content_key, central.content_size(root_ref.content_key), central.encoded_keys(root_ref.content_key), ReadPolicy { max_decoded: l.root.max_bytes, strict: false }, mut code)?.bytes
+    let parser = std.num.min(l.root.max_entries, root_bytes.len() / 20) * ROOT_ENTRY_BYTES + std.num.min(l.root.max_blocks, root_bytes.len() / 12) * ROOT_BLOCK_BYTES
+    budget.phase(add(root_bytes.len(), parser)?)?
+    let parsed = casc.root.parse(root_bytes, root_ref.content_key, o.root_layout, l.root) catch { x => fail .Root(x) }
+    let root = OwnedRoot.of(move parsed, mut budget)?
+    budget.phase(0)?
+    check_guards(guards)?
+    let stats = Stats { index_entries: place.indexes.len(), encoding_entries, encoded_keys, root_entries: root.entries.len(), resident_bytes: budget.resident }
+    LocalStore { build: move build, content_identity, locale: o.locale, stats, diagnostic: casc.diagnostic.Diagnostic.off(), place: move place, central: move central, root: move root, guards: move guards, names: .None, last_blte: .None }
+}
+
+pub fn LocalStore.limits(s: LocalStore) -> Limits { s.place.limits }
+
+/// The metadata files are still the same. This does not read the archives again.
+pub fn LocalStore.verify_unchanged(s: LocalStore) needs { std.os.Libc } fails { Error } { check_guards(s.guards)? }
+
+pub fn LocalStore.names_stats(s: LocalStore) -> Option<casc.names.Stats> { if s.names is .Some(n) { .Some(n.index.stats) } else { .None } }
+pub fn LocalStore.names_limits(s: LocalStore) -> Option<casc.names.Limits> { if s.names is .Some(n) { .Some(n.effective) } else { .None } }
+
+fn same_limits(a: casc.names.Limits, b: casc.names.Limits) -> bool {
+    a.max_blocks == b.max_blocks && a.max_entries == b.max_entries && a.max_nodes == b.max_nodes && a.max_names == b.max_names && a.max_memory_bytes == b.max_memory_bytes && a.max_name_bytes == b.max_name_bytes
+}
+
+/// Makes reads by name possible. Asking again with the same limits changes
+/// nothing; with other limits it is an error.
+pub fn LocalStore.enable_names(mut s: LocalStore, requested: casc.names.Limits) -> casc.names.Stats needs { std.os.Libc } fails { Error } {
+    requested.validate() catch { x => fail .Name(x) }
+    if s.names is .Some(n) {
+        if !same_limits(n.requested, requested) { fail .NamesAlreadyEnabled }
+        check_guards(s.guards)?
+        let stats = n.index.stats
+        check_guards(s.guards)?
+        return stats
+    }
+    let l = s.place.limits
+    let used = s.stats.resident_bytes
+    if used > l.max_resident_bytes || used > l.max_memory_bytes { fail .Limit }
+    let effective = requested
+    for cap in [l.max_scratch_bytes, l.max_resident_bytes - used, l.max_memory_bytes - used] { effective.max_memory_bytes = std.num.min(effective.max_memory_bytes, cap) }
+    let budget = Budget { limits: l, resident: used, scratch: 0 }
+    budget.phase(effective.max_memory_bytes)?
+    check_guards(s.guards)?
+    let built = try casc.names.NameIndex.build(s.root.blocks, s.root.entries, s.locale, |k| s.central.contains(k), effective)
+    // A changed client matters more than an error from its tables.
+    check_guards(s.guards)?
+    let index = match move built { .Ok(i) => i, .Err(x) => fail .Name(x) }
+    budget.phase(index.stats.peak_bytes)?
+    budget.phase(0)?
+    budget.retain(index.stats.resident_bytes)?
+    let stats = index.stats
+    s.names = .Some(EnabledNames { index: move index, requested, effective })
+    s.stats.resident_bytes = budget.resident
+    stats
+}
+
+/// Bounds of one read. `external` is memory the caller already holds, which
+/// counts together with the store against `combined`.
+@derive(Copy)
+pub struct Bounds { max_decoded: u64, external: u64 = 0, combined: u64 = u64.MAX, strict: bool = false }
+
+pub fn LocalStore.read_name(mut s: LocalStore, name: [u8], b: Bounds) -> VerifiedFile needs { std.os.Libc } fails { Error } {
+    if s.names.is_none() { fail .NamesDisabled }
+    check_guards(s.guards)?
+    let found: Result<Option<casc.names.Route>, casc.names.Error> = .Ok(.None)
+    if s.names is .Some(n) { found = try n.index.resolve(name) }
+    check_guards(s.guards)?
+    let selected = match found { .Ok(r) => r, .Err(x) => fail .Name(x) }
+    let .Some(r) = selected else { fail .MissingFile }
+    s.read_selected(r.file_data_id, r.content_key, b)?
+}
+
+/// No row at all, not even for another language.
+pub fn LocalStore.root_has_no_rows(s: LocalStore, id: u32) -> bool needs { std.os.Libc } fails { Error } {
+    check_guards(s.guards)?
+    let absent = s.root.matching(id).is_empty()
+    check_guards(s.guards)?
+    absent
+}
+
+pub fn LocalStore.read_file(mut s: LocalStore, id: u32, b: Bounds) -> VerifiedFile needs { std.os.Libc } fails { Error } {
+    if id == 0 || id == u32.MAX { fail .MissingFile }
+    check_guards(s.guards)?
+    let .Some(e) = s.root.resolve(id, s.locale, s.central) else { fail .MissingFile }
+    s.read_selected(id, s.root.entries[e].content_key, b)?
+}
+
+fn LocalStore.read_selected(mut s: LocalStore, id: u32, key: [u8; 16], b: Bounds) -> VerifiedFile needs { std.os.Libc } fails { Error } {
+    s.last_blte = .None
+    let limits = s.place.limits
+    limits.max_memory_bytes = std.num.min(limits.max_memory_bytes, b.combined)
+    let budget = Budget { limits, resident: add(s.stats.resident_bytes, b.external)?, scratch: 0 }
+    budget.phase(0)?
+    let code: Option<casc.blte.Error> = .None
+    let result = try s.place.read(mut budget, key, s.central.content_size(key), s.central.encoded_keys(key), ReadPolicy { max_decoded: std.num.min(b.max_decoded, limits.max_decoded_file_bytes), strict: b.strict }, mut code)
+    check_guards(s.guards)?
+    match move result {
+        .Ok(r) => {
+            let Read { bytes, attempts } = move r
+            VerifiedFile { file_data_id: id, content_key: key, bytes: move bytes, candidate_attempts: attempts }
+        }
+        .Err(e) => {
+            if e is .NoLocalEncoding(_) && !s.diagnostic.finished { s.last_blte = code }
+            fail e
+        }
+    }
+}
+
+pub fn LocalStore.set_phase(mut s: LocalStore, p: casc.diagnostic.Phase) { s.diagnostic.set_phase(p) }
+
+pub fn LocalStore.begin_request(mut s: LocalStore, kind: casc.diagnostic.Kind, id: Option<u32>) -> Option<casc.diagnostic.Request> {
+    s.last_blte = .None
+    s.diagnostic.begin(kind, id)
+}
+
+pub fn LocalStore.record_failure(mut s: LocalStore, r: Option<casc.diagnostic.Request>, cause: Error, guards_observed: bool) {
+    let code = s.last_blte
+    s.last_blte = .None
+    let .Some(request) = r else { return }
+    s.diagnostic.source_failure(request, cause, guards_observed, code)
+}
+
+pub fn LocalStore.record_absence(mut s: LocalStore, r: Option<casc.diagnostic.Request>) {
+    let .Some(request) = r else { return }
+    s.diagnostic.tolerated_absence(request)
+}
+
+pub fn LocalStore.record_resource(mut s: LocalStore, r: casc.diagnostic.Resource) { s.diagnostic.resource_limit(r) }

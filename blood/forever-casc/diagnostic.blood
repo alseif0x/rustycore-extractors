@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crates `forever-casc` (product diagnostics of the
+// local store) and `forever-extractor` (driver/disk/compatible: the sink's report).
+/// Remembers the first failed read of a product run, for one optional report.
+/// It holds no client path. Whoever runs the product writes the report.
+namespace casc.diagnostic
+
+@derive(Copy, Eq)
+pub enum Phase { Db2, Startup, Placements, Models, Assembly, Other }
+pub fn Phase.name(p: Phase) -> str {
+    match p { .Db2 => "db2", .Startup => "startup", .Placements => "placements", .Models => "models", .Assembly => "assembly", .Other => "other" }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Db2Table, Wdt, TileAdt, RootM2, WmoRoot, WmoGroup, Child, GameObjectModel, Other }
+const KINDS: [Kind; 9] = [.Db2Table, .Wdt, .TileAdt, .RootM2, .WmoRoot, .WmoGroup, .Child, .GameObjectModel, .Other]
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Db2Table => "db2_table"
+        .Wdt => "wdt"
+        .TileAdt => "tile_adt"
+        .RootM2 => "root_m2"
+        .WmoRoot => "wmo_root"
+        .WmoGroup => "wmo_group"
+        .Child => "child"
+        .GameObjectModel => "gameobject_model"
+        .Other => "other"
+    }
+}
+fn Kind.index(k: Kind) -> u64 {
+    match k { .Db2Table => 0, .Wdt => 1, .TileAdt => 2, .RootM2 => 3, .WmoRoot => 4, .WmoGroup => 5, .Child => 6, .GameObjectModel => 7, .Other => 8 }
+}
+
+@derive(Copy)
+pub struct Request { phase: Phase, kind: Kind, file_data_id: Option<u32>, ordinal: u32 }
+
+/// What a run had used when it reached a limit.
+@derive(Copy)
+pub struct Resource {
+    request_calls: u64
+    reads: u64
+    dependency_requests: u64
+    source_bytes: u64
+    raw_bytes: u64
+    models: u64
+    resident_bytes: u64
+    external_bytes: u64
+    external_source_bytes: u64
+    store_resident_bytes: u64
+    memory_limit: u64
+}
+
+struct Failure { request: Request, cause: casc.store.Error, guards_observed: bool, blte: Option<casc.blte.Error> }
+
+pub struct Diagnostic { phase: Phase = .Other, next_ordinal: u32 = 0, pending: Option<Failure> = .None, absences: [u32; 9], resource: Option<Resource> = .None, finished: bool = false }
+
+pub fn Diagnostic.new() -> Diagnostic { Diagnostic { absences: [0; 9] } }
+/// One that records nothing.
+pub fn Diagnostic.off() -> Diagnostic { Diagnostic { absences: [0; 9], finished: true } }
+
+fn next_up(v: u32) -> u32 { if v == u32.MAX { v } else { v + 1 } }
+
+pub fn Diagnostic.set_phase(mut d: Diagnostic, p: Phase) {
+    if d.phase == p { return }
+    d.phase = p
+    d.next_ordinal = 0
+}
+
+pub fn Diagnostic.begin(mut d: Diagnostic, kind: Kind, id: Option<u32>) -> Option<Request> {
+    if d.finished || d.pending.is_some() { return .None }
+    let ordinal = d.next_ordinal
+    d.next_ordinal = next_up(ordinal)
+    .Some(Request { phase: d.phase, kind, file_data_id: id, ordinal })
+}
+
+pub fn Diagnostic.tolerated_absence(mut d: Diagnostic, r: Request) {
+    if d.finished || d.pending.is_some() { return }
+    d.absences[r.kind.index()] = next_up(d.absences[r.kind.index()])
+}
+
+pub fn Diagnostic.resource_limit(mut d: Diagnostic, r: Resource) { if !d.finished { d.resource = .Some(r) } }
+
+pub fn Diagnostic.source_failure(mut d: Diagnostic, request: Request, cause: casc.store.Error, guards_observed: bool, blte: Option<casc.blte.Error>) {
+    if !d.finished && d.pending.is_none() { d.pending = .Some(Failure { request, cause, guards_observed, blte }) }
+}
+
+/// Closes it. The report exists only if the run ended with the code of the
+/// remembered failure, or at the collision limit.
+pub fn Diagnostic.finish(mut d: Diagnostic, terminal: Option<str>, source_changed: bool) -> Option<str> {
+    if d.finished { return .None }
+    d.finished = true
+    let .Some(code) = terminal else { return .None }
+    if d.pending is .Some(f) {
+        if code == f.cause.code() {
+            let seen = f.guards_observed || source_changed || f.cause == casc.store.Error.InputChanged
+            let head = request_json(f)
+            if code == "local_store_policy_limit" && d.resource is .Some(r) { return .Some("{\"kind\":\"resource_limit\",$head,\"guards_observed\":$seen,${resource_json(r)},\"tolerated_absences\":${d.absences_json()}}\n") }
+            return .Some("{$head,\"guards_observed\":$seen,\"tolerated_absences\":${d.absences_json()}}\n")
+        }
+    }
+    if code != "collision_policy_limit" { return .None }
+    let .Some(r) = d.resource else { return .None }
+    .Some("{\"kind\":\"resource_limit\",\"code\":\"collision_policy_limit\",\"guards_observed\":$source_changed,${resource_json(r)},\"tolerated_absences\":${d.absences_json()}}\n")
+}
+
+fn request_json(f: Failure) -> str {
+    let r = f.request
+    let id: str = if r.file_data_id is .Some(n) { "$n" } else { "null" }
+    "\"phase\":\"${r.phase.name()}\",\"request_kind\":\"${r.kind.name()}\",\"file_data_id\":$id,\"ordinal\":${r.ordinal},\"typed_cause\":${cause_json(f.cause, f.blte)},\"code\":\"${f.cause.code()}\""
+}
+
+fn cause_json(e: casc.store.Error, blte: Option<casc.blte.Error>) -> str {
+    let name: str = match e {
+        .NoLocalEncoding(f) => {
+            let more: str = ""
+            if blte is .Some(b) { if b != casc.blte.Error.Limit { more = ",\"blte_code\":\"${b.code()}\"" } }
+            return "{\"variant\":\"NoLocalEncoding\",\"candidate_failures\":{\"missing\":${f.missing},\"incomplete\":${f.incomplete},\"encrypted\":${f.encrypted},\"corrupt\":${f.corrupt},\"unsupported\":${f.unsupported}}$more}"
+        }
+        .Input => "Input"
+        .InputChanged => "InputChanged"
+        .BuildMetadata => "BuildMetadata"
+        .UnsupportedClient => "UnsupportedClient"
+        .AmbiguousClient => "AmbiguousClient"
+        .Limit => "Limit"
+        .IndexSet => "IndexSet"
+        .UnknownSize => "UnknownSize"
+        .MissingFile => "MissingFile"
+        .Integrity => "Integrity"
+        .Config(_) => "Config"
+        .Index(_) => "Index"
+        .Encoding(_) => "Encoding"
+        .Root(_) => "Root"
+        .NamesDisabled => "NamesDisabled"
+        .NamesAlreadyEnabled => "NamesAlreadyEnabled"
+        .Name(_) => "Name"
+    }
+    "{\"variant\":\"$name\"}"
+}
+
+fn resource_json(r: Resource) -> str {
+    "\"request_calls\":${r.request_calls},\"reads\":${r.reads},\"dependency_requests\":${r.dependency_requests},\"source_bytes\":${r.source_bytes},\"raw_bytes\":${r.raw_bytes},\"models\":${r.models},\"resident_bytes\":${r.resident_bytes},\"external_bytes\":${r.external_bytes},\"external_source_bytes\":${r.external_source_bytes},\"store_resident_bytes\":${r.store_resident_bytes},\"memory_limit\":${r.memory_limit}"
+}
+
+fn Diagnostic.absences_json(d: Diagnostic) -> str {
+    let out = "{"
+    for k in KINDS { out = "$out${if k.index() == 0 { "" } else { "," }}\"${k.name()}\":${d.absences[k.index()]}" }
+    "$out}"
+}

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Runs the synthetic cases through the Rust crate. main.blood writes the same layout.
 use forever_casc::{Locale, archive_record, blte::{self, available, framing}, build_config, encoding, keys::Keyring, local_index, root::{self, name}};
+/// The result runs before the output is borrowed for its code.
+macro_rules! code { ($o:expr, $r:expr) => {{ let r = $r; put_code($o, r) }} }
+pub(crate) use code;
 type Out = Vec<u8>;
 fn p(o: &mut Out, v: u64) { o.extend_from_slice(&v.to_le_bytes()) }
 fn all(o: &mut Out, v: &[u64]) { for x in v { p(o, *x) } }
@@ -9,8 +12,7 @@ fn opt(o: &mut Out, v: Option<u64>) { p(o, v.is_some() as u64); p(o, v.unwrap_or
 fn key(o: &mut Out, v: Option<[u8; 16]>) { p(o, v.is_some() as u64); o.extend_from_slice(&v.unwrap_or([0; 16])) }
 fn word(d: &[u8], at: usize) -> usize { u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize }
 fn put_code(o: &mut Out, r: Result<(), &'static str>) { o.extend_from_slice(r.err().unwrap_or("ok").as_bytes()); o.push(b'\n') }
-/// The result runs before the output is borrowed for its code.
-macro_rules! code { ($o:expr, $r:expr) => {{ let r = $r; put_code($o, r) }} }
+mod clients;
 struct Case<'a> { op: usize, n: Vec<u64>, b: Vec<&'a [u8]> }
 impl Case<'_> {
     fn u(&self, i: usize) -> usize { self.n[i] as usize }
@@ -40,7 +42,7 @@ fn container(o: &mut Out, c: &Case) {
     }
     let all_bytes = a.into_zerofilled().0; bytes(o, Ok(all_bytes));
 }
-fn run(o: &mut Out, c: &Case) -> Result<(), &'static str> {
+fn run(o: &mut Out, c: &Case, base: &std::path::Path) -> Result<(), &'static str> {
     match c.op {
         0 => { container(o, c); Ok(()) }
         1 => {
@@ -108,11 +110,14 @@ fn run(o: &mut Out, c: &Case) -> Result<(), &'static str> {
             bytes(o, archive_record::decode_span_with_keys(c.b[0], &s, c.k(2), c.k(3), c.n[5], l, &k).map_err(|e| e.code()));
             Ok(())
         }
+        8 => clients::run(o, c, base),
         _ => { for t in &c.b { let r = name::hash_name(t, c.u(0)); code!(o, r.map(|h| p(o, h)).map_err(|e| e.code())) } Ok(()) }
     }
 }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    // CASES OUTPUT [CLIENTS]
+    let base = std::path::Path::new(a.get(3).map_or("", |v| v));
     let d = std::fs::read(&a[1]).unwrap();
     let mut o = vec![]; let mut at = 0;
     while at < d.len() {
@@ -122,7 +127,7 @@ fn main() {
         for _ in 0..k { c.n.push(u64::from_le_bytes(d[at..at + 8].try_into().unwrap())); at += 8 }
         while at < end { let n = word(&d, at); c.b.push(&d[at + 4..at + 4 + n]); at += 4 + n }
         // Output before a failure stays, so every stage is compared.
-        let r = run(&mut o, &c); code!(&mut o, r);
+        let r = run(&mut o, &c, base); code!(&mut o, r);
         o.extend_from_slice(format!("#{at}\n").as_bytes());
     }
     std::fs::write(&a[2], o).unwrap();

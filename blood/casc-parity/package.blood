@@ -4,5 +4,6 @@ Package {
     src: "."
     entry: "casc_parity.main"
     caps: [.Fs, .Env]
+    ffi: Ffi { symbols: [] }
     deps: [Dep { name: "forever-casc", caps: [.Fs], allow_ffi: true }]
 }

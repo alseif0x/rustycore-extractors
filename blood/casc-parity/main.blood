@@ -27,14 +27,15 @@ fn bytes(mut o: std.bytes.Bytes, r: Result<Vec<u8>, casc.blte.Error>) {
     }
 }
 
+fn evidence_values(mut o: std.bytes.Bytes, e: casc.blte.Evidence) {
+    all(mut o, [flag(e.form == casc.blte.Form.FramedMd5), e.encoded_bytes, e.expected_content_size])
+    opt(mut o, e.declared_content_size)
+    for v in [e.frames, e.uncompressed_frames, e.zlib_frames, e.encrypted_frames, e.verified_frame_md5_count] { o.push_u64_le(v.to_u64()) }
+}
+
 fn evidence(mut o: std.bytes.Bytes, r: Result<casc.blte.Evidence, casc.blte.Error>) {
     match r {
-        .Ok(e) => {
-            all(mut o, [flag(e.form == casc.blte.Form.FramedMd5), e.encoded_bytes, e.expected_content_size])
-            opt(mut o, e.declared_content_size)
-            for v in [e.frames, e.uncompressed_frames, e.zlib_frames, e.encrypted_frames, e.verified_frame_md5_count] { o.push_u64_le(v.to_u64()) }
-            say(mut o, "ok")
-        }
+        .Ok(e) => { evidence_values(mut o, e); say(mut o, "ok") }
         .Err(e) => say(mut o, e.code())
     }
 }
@@ -145,10 +146,11 @@ fn encoding(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
     blob(mut o, r.tail)
 }
 
+fn layout_of(n: u64) -> casc.root.Layout { match n { 0 => .Headerless18125, 1 => .Header30080, 2 => .Header50893V1, _ => .Header50893V2 } }
+
 fn root(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
-    let layout: casc.root.Layout = match c.n[0] { 0 => .Headerless18125, 1 => .Header30080, 2 => .Header50893V1, _ => .Header50893V2 }
     let l = casc.root.Limits { max_bytes: c.n[1], max_header_bytes: c.n[2], max_blocks: c.n[3], max_entries: c.n[4] }
-    let r = casc.root.parse(c.b[0], c.k(1), layout, l) catch { e => fail Stop { code: e.code() } }
+    let r = casc.root.parse(c.b[0], c.k(1), layout_of(c.n[0]), l) catch { e => fail Stop { code: e.code() } }
     opt32(mut o, r.header.total_files)
     opt32(mut o, r.header.files_with_name_hash)
     blob(mut o, r.header.extension)
@@ -203,7 +205,7 @@ fn record(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
     span(mut o, try casc.index.decode_span(c.b[0], s, c.k(2), c.k(3), c.n[5], l, .Some(k)))
 }
 
-fn run(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+fn run(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, std.sys.Fs } fails { Stop } {
     match c.op {
         0 => container(mut o, c)
         1 => index(mut o, c)?
@@ -212,6 +214,7 @@ fn run(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
         4 => encoding(mut o, c)?
         5 => root(mut o, c)?
         6 => record(mut o, c)?
+        8 => client(mut o, c, base)?
         _ => {
             for t in c.b {
                 match try casc.names.hash_name(t, c.n[0]) {
@@ -223,10 +226,11 @@ fn run(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
     }
 }
 
-/// CASES OUTPUT
-pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// CASES OUTPUT [CLIENTS]
+pub fn main() needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
     let d = std.sys.Fs.read(args[0])?
+    let base = if args.len() > 2 { args[2].clone() } else { "" }
     let o = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < d.len() {
@@ -246,7 +250,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
         }
         let c = Case { op, n: move n, b: move b }
         // Output before a failure stays, so every stage is compared.
-        match try run(mut o, c) {
+        match try run(mut o, c, base) {
             .Ok(_) => say(mut o, "ok")
             .Err(e) => say(mut o, e.code)
         }

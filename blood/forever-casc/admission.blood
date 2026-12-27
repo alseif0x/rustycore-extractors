@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (admission, local_store/build_info).
+/// Which installed client this is, from its `.build.info`, and which builds are allowed.
+namespace casc.admission
+
+pub const PRODUCT: str = "wow_classic_beta"
+/// The product name that the installed Forever client uses since build 70862.
+pub const PRODUCT_70862: str = "wowf"
+const MAX_BUILD_INFO: u64 = 262_144
+const COLUMNS: [str; 6] = ["Product!STRING:0", "Active!DEC:1", "Version!STRING:0", "Build Key!HEX:16", "CDN Key!HEX:16", "Tags!STRING:0"]
+
+/// Which builds a caller accepts. Nothing accepted by one gate counts for another.
+/// `Legacy`: the three first builds. `Exact`: only that build. `SchemaBound`: any
+/// later 1.60.x build; the caller must compare every table with the 70862 schema.
+@derive(Copy, Eq)
+pub enum Gate { Legacy, Exact(u32), SchemaBound }
+
+pub fn Gate.product(g: Gate) -> str { if g == Gate.SchemaBound || g == Gate.Exact(70862) { PRODUCT_70862 } else { PRODUCT } }
+
+/// The build number of an accepted version text.
+fn Gate.build(g: Gate, version: [u8]) -> Option<u32> {
+    match g {
+        .SchemaBound => schema_bound_build(version)
+        .Exact(n) => if version == std.bytes.of_str("1.60.1.$n").view_of() { .Some(n) } else { .None }
+        .Legacy => {
+            for n in [70170u32, 70205, 70338] { if version == std.bytes.of_str("1.60.1.$n").view_of() { return .Some(n) } }
+            .None
+        }
+    }
+}
+
+/// Later than the build that the schema comes from; build 70862 keeps its own gate.
+pub fn is_schema_bound_build(build: u32) -> bool { build > 70862 }
+
+/// The component sets that later builds may have.
+pub fn is_schema_bound_components(components: u8) -> bool {
+    components == 1 || components == 7 || components == 15 || components == 31 || components == 32
+}
+
+fn canonical(t: [u8]) -> Option<u32> { if t.len() > 1 && t[0] == 48 { .None } else { casc.number(t) } }
+
+/// Exactly `1.60.<patch>.<build>`, without leading zeros.
+fn schema_bound_build(version: [u8]) -> Option<u32> {
+    if version.len() < 5 || version[0..5] != b"1.60." { return .None }
+    let at: u64 = 5
+    let .Some(patch) = casc.next_part(version, '.', mut at) else { return .None }
+    let .Some(last) = casc.next_part(version, '.', mut at) else { return .None }
+    if at <= version.len() || canonical(patch).is_none() { return .None }
+    let .Some(build) = canonical(last) else { return .None }
+    if is_schema_bound_build(build) { .Some(build) } else { .None }
+}
+
+fn parts(line: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let at: u64 = 0
+    while casc.next_part(line, '|', mut at) is .Some(p) {
+        let part: [u8] = p
+        out.push(part)
+    }
+    out
+}
+
+fn before_type(field: [u8]) -> [u8] { field[0..std.bytes.find_byte(field, 0, field.len(), '!')] }
+
+/// Reads the client's identity only.
+pub fn admit(client: str, gate: Gate) -> u32 needs { std.os.Libc } fails { casc.Error } {
+    let file = std.os.open(casc.store.join(client, ".build.info"), std.os.O_CLOEXEC, 0) catch { _ => fail .Input }
+    defer std.os.close(move file) catch { _ => {} }
+    let d = Vec.filled<u8>(MAX_BUILD_INFO + 1, 0)
+    let size = casc.store.fill(file, 0, mut d) catch { _ => fail .Input }
+    if size > MAX_BUILD_INFO { fail .Limit }
+    d.truncate(size)
+    if !casc.valid_text(d) { fail .Metadata }
+    let build = select(d, gate)?
+    check_shape(d, gate.product())?
+    build
+}
+
+fn select(d: [u8], gate: Gate) -> u32 fails { casc.Error } {
+    let at: u64 = 0
+    let .Some(head) = casc.next_line(d, mut at) else { fail .Metadata }
+    let fields = parts(head)
+    let where: [u64; 3] = [0; 3]
+    for w in 0..3u64 {
+        let found: Option<u64> = .None
+        let name = std.bytes.of_str(COLUMNS[w])
+        for i in 0..fields.len() {
+            if before_type(fields[i]) != before_type(name) { continue }
+            if found.is_some() { fail .Metadata }
+            found = .Some(i)
+        }
+        let .Some(i) = found else { fail .Metadata }
+        where[w] = i
+    }
+    let version: Option<[u8]> = .None
+    let product = std.bytes.of_str(gate.product())
+    while casc.next_line(d, mut at) is .Some(line) {
+        if line.is_empty() { continue }
+        let row = parts(line)
+        if row.len() != fields.len() { fail .Metadata }
+        if row[where[0]] == product.view_of() && row[where[1]] == b"1" {
+            if version.is_some() { fail .AmbiguousClient }
+            version = .Some(row[where[2]])
+        }
+    }
+    let .Some(v) = version else { fail .UnsupportedClient }
+    let .Some(build) = gate.build(v) else { fail .UnsupportedClient }
+    build
+}
+
+/// The exact typed columns, and sound values in the selected row.
+fn check_shape(d: [u8], product: str) fails { casc.Error } {
+    for b in d { if b == 0 { fail .Metadata } }
+    let at: u64 = 0
+    let .Some(head) = casc.next_line(d, mut at) else { fail .Metadata }
+    let fields = parts(head)
+    if fields.len() > 64 { fail .Metadata }
+    let where: [u64; 6] = [0; 6]
+    for w in 0..6u64 {
+        let name = std.bytes.of_str(COLUMNS[w])
+        let i: u64 = 0
+        while i < fields.len() && fields[i] != name.view_of() { i += 1 }
+        if i == fields.len() { fail .Metadata }
+        where[w] = i
+    }
+    let wanted = std.bytes.of_str(product)
+    while casc.next_line(d, mut at) is .Some(line) {
+        if line.is_empty() { continue }
+        let row = parts(line)
+        if row.len() != fields.len() { fail .Metadata }
+        let active = row[where[1]]
+        if (active != b"0" && active != b"1") || row[where[0]].is_empty() { fail .Metadata }
+        if row[where[0]] != wanted.view_of() || active != b"1" { continue }
+        if casc.hash_text(row[where[3]]).is_none() || casc.hash_text(row[where[4]]).is_none() { fail .Metadata }
+        if !valid_tags(row[where[5]]) { fail .Metadata }
+    }
+}
+
+fn valid_tags(t: [u8]) -> bool {
+    if t.len() < 4 { return false }
+    for b in t { if b > 127 { return false } }
+    true
+}
+
+pub struct AdmittedBuild { product: str, version: str, build: u32, build_key: [u8; 16], cdn_key: [u8; 16], tags: str, config_build_uid: Option<str>, config_build_name: Option<str> }
+
+@derive(Copy)
+struct Selected { version: [u8], build_key: [u8], cdn_key: [u8], tags: [u8] }
+
+/// The store's own, stricter reading of `.build.info`.
+pub fn parse(d: [u8], max_rows: u64, gate: Gate) -> AdmittedBuild fails { casc.store.Error } {
+    if !casc.valid_text(d) { fail .BuildMetadata }
+    for b in d { if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { fail .BuildMetadata } }
+    let at: u64 = 0
+    let .Some(head) = casc.next_line(d, mut at) else { fail .BuildMetadata }
+    let fields = parts(head)
+    if fields.len() > 64 { fail .BuildMetadata }
+    let where: [u64; 6] = [0; 6]
+    for w in 0..6u64 {
+        let name = std.bytes.of_str(COLUMNS[w])
+        let found: Option<u64> = .None
+        for i in 0..fields.len() {
+            if before_type(fields[i]) != before_type(name) { continue }
+            if found.is_some() || fields[i] != name.view_of() { fail .BuildMetadata }
+            found = .Some(i)
+        }
+        let .Some(i) = found else { fail .BuildMetadata }
+        where[w] = i
+    }
+    let product = std.bytes.of_str(gate.product())
+    let selected: Option<Selected> = .None
+    let rows: u64 = 0
+    while casc.next_line(d, mut at) is .Some(line) {
+        if line.is_empty() { continue }
+        rows += 1
+        if rows > max_rows { fail .Limit }
+        let row = parts(line)
+        if row.len() != fields.len() || row[where[0]].is_empty() { fail .BuildMetadata }
+        let active = row[where[1]]
+        if active != b"0" && active != b"1" { fail .BuildMetadata }
+        if row[where[0]] != product.view_of() || active != b"1" { continue }
+        if selected.is_some() { fail .AmbiguousClient }
+        selected = .Some(Selected { version: row[where[2]], build_key: row[where[3]], cdn_key: row[where[4]], tags: row[where[5]] })
+    }
+    let .Some(s) = selected else { fail .UnsupportedClient }
+    let .Some(build) = gate.build(s.version) else { fail .UnsupportedClient }
+    if !valid_tags(s.tags) { fail .BuildMetadata }
+    let .Some(build_key) = casc.hash_text(s.build_key) else { fail .BuildMetadata }
+    let .Some(cdn_key) = casc.hash_text(s.cdn_key) else { fail .BuildMetadata }
+    let version = std.bytes.to_str(s.version) catch { _ => fail .BuildMetadata }
+    let tags = std.bytes.to_str(s.tags) catch { _ => fail .BuildMetadata }
+    AdmittedBuild { product: gate.product(), version, build, build_key, cdn_key, tags, config_build_uid: .None, config_build_name: .None }
+}

@@ -101,3 +101,61 @@ pub fn Locale.parse(t: str) -> Option<Locale> {
 pub fn Locale.name(l: Locale) -> str { match l { .EnUs => "enUS", .EsEs => "esES" } }
 /// Its bit in a table of contents.
 pub fn Locale.mask(l: Locale) -> u32 { match l { .EnUs => 2, .EsEs => 0x80 } }
+
+/// What a request to this package as a whole can answer.
+@derive(Copy, Eq)
+pub enum Error {
+    Input
+    Metadata
+    UnsupportedClient
+    AmbiguousClient
+    Native
+    MissingFile
+    Encrypted
+    Incomplete
+    Limit
+    InvalidId
+    InvalidLocale
+    BackendUnavailable
+    LocalStore(casc.store.Error)
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Input => "input_io"
+        .Metadata => "invalid_build_metadata"
+        .UnsupportedClient => "unsupported_client"
+        .AmbiguousClient => "ambiguous_active_client"
+        .Native => "native_read_failed"
+        .MissingFile => "file_unavailable"
+        .Encrypted => "encrypted_key_unavailable"
+        .Incomplete => "local_file_incomplete"
+        .Limit => "read_policy_limit"
+        .InvalidId => "invalid_file_data_id"
+        .InvalidLocale => "unsupported_locale"
+        .BackendUnavailable => "backend_unavailable"
+        .LocalStore(s) => s.code()
+    }
+}
+
+pub fn Error.is_input_changed(e: Error) -> bool { e == Error.LocalStore(.InputChanged) }
+
+pub fn Error.exit_code(e: Error) -> i32 {
+    match e {
+        .UnsupportedClient => 3
+        .Limit => 6
+        .InvalidId | .InvalidLocale | .BackendUnavailable => 2
+        .LocalStore(s) => {
+            match s {
+                .UnsupportedClient => 3
+                .Limit => 6
+                .Config(c) => if c == casc.config.Error.Limit { 6 } else { 4 }
+                .Index(i) => if i == casc.index.Error.Limit { 6 } else { 4 }
+                .Encoding(x) => if x == casc.encoding.Error.Limit { 6 } else { 4 }
+                .Root(r) => if r == casc.root.Error.Limit { 6 } else { 4 }
+                _ => 4
+            }
+        }
+        _ => 4
+    }
+}

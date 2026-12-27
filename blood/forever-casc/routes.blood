@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_store/routes, local_store/framing).
+/// Says where the store would read three required tables from, and optionally
+/// what their containers look like. It never opens encrypted data and refuses
+/// to run while the store holds keys.
+namespace casc.store
+
+pub const ROUTES_PROFILE: str = "forever-local-required-routes-v1"
+pub const FRAMING_PROFILE: str = "forever-local-required-framing-v1"
+const CANDIDATE_BYTES: u64 = 40
+const CHOICE_BYTES: u64 = 36
+const REPORT_BYTES: u64 = 56
+const REPORT_CANDIDATE_BYTES: u64 = 96
+
+@derive(Copy, Eq)
+pub enum RequiredInput { Map, SkillLineAbility, GameObjectDisplayInfo }
+pub fn RequiredInput.file_data_id(r: RequiredInput) -> u32 { match r { .Map => 1_349_477, .SkillLineAbility => 1_266_278, .GameObjectDisplayInfo => 1_266_277 } }
+pub fn RequiredInput.name(r: RequiredInput) -> str { match r { .Map => "Map", .SkillLineAbility => "SkillLineAbility", .GameObjectDisplayInfo => "GameObjectDisplayInfo" } }
+
+@derive(Copy)
+pub struct RouteLimits { max_root_rows_per_input: u64 = 64, max_candidates_per_input: u64 = 64, max_candidates_total: u64 = 192 }
+
+/// No limit may be larger than the standard one.
+fn RouteLimits.allowed(l: RouteLimits, store: Limits) -> bool {
+    let most = RouteLimits {}
+    l.max_root_rows_per_input <= most.max_root_rows_per_input && l.max_candidates_per_input <= most.max_candidates_per_input && l.max_candidates_per_input <= store.max_candidate_attempts && l.max_candidates_total <= most.max_candidates_total
+}
+
+/// Limits of the containers that are looked into.
+@derive(Copy)
+pub struct FramingLimits { max_record_bytes: u64 = 131_072, max_total_record_bytes: u64 = 262_144, max_declared_content_bytes: u64 = 524_288, max_frames: u32 = 4096, max_report_bytes: u64 = 131_072 }
+
+fn FramingLimits.allowed(l: FramingLimits) -> bool {
+    let most = FramingLimits {}
+    l.max_record_bytes <= most.max_record_bytes && l.max_total_record_bytes <= most.max_total_record_bytes && l.max_declared_content_bytes <= most.max_declared_content_bytes && l.max_frames <= most.max_frames && l.max_report_bytes <= most.max_report_bytes
+}
+
+@derive(Copy, Eq)
+pub enum RouteState { RootAbsent, RootIneligible, CentralAbsent, UnknownDecodedSize, EncodingAbsent, Routed }
+
+@derive(Copy, Eq)
+pub enum SpanState { IndexAbsent, ArchiveAbsent, ArchiveRejected, UnsupportedArchive, InvalidExtent, IncompleteSpan, FitsObservedLength }
+
+@derive(Copy)
+pub enum Inspection { NotRead, Rejected(casc.index.SpanError), Complete(casc.blte.Evidence) }
+
+@derive(Copy)
+pub struct Candidate { encoding_ordinal: u32, index_match_ordinal: Option<u32>, encoded_record_bytes: Option<u32>, observed_archive_bytes: Option<u64>, span: SpanState, inspection: Inspection }
+
+pub struct RequiredRoute { input: RequiredInput, root_rows: u32, eligible_root_rows: u32, selected_root_ordinal: Option<u32>, expected_decoded_bytes: Option<u32>, route: RouteState, candidates: Vec<Candidate> }
+
+@derive(Copy, Eq)
+pub enum RouteError { KeysPresent, Store(Error) }
+pub fn RouteError.code(e: RouteError) -> str { match e { .KeysPresent => "route_diagnostic_requires_key_free_store", .Store(s) => s.code() } }
+
+@derive(Copy)
+struct Choice { index: Option<u32>, key: [u8; 16], encoding_ordinal: u32, index_match_ordinal: Option<u32> }
+
+/// Candidates and record bytes over all inputs.
+struct Totals { candidates: u64, bytes: u64 }
+
+/// Without `framing`, records are only located; with it, they are also read.
+pub fn LocalStore.diagnose_required(s: LocalStore, l: RouteLimits, framing: Option<FramingLimits>) -> Vec<RequiredRoute> needs { std.os.Libc } fails { RouteError } {
+    check_guards(s.guards) catch { e => fail .Store(e) }
+    let result = try s.diagnose(l, framing)
+    check_guards(s.guards) catch { e => fail .Store(e) }
+    match move result { .Ok(r) => r, .Err(e) => fail e }
+}
+
+fn LocalStore.diagnose(s: LocalStore, l: RouteLimits, framing: Option<FramingLimits>) -> Vec<RequiredRoute> needs { std.os.Libc } fails { RouteError } {
+    if s.place.keys.is_some() { fail .KeysPresent }
+    if !l.allowed(s.place.limits) { fail .Store(.Limit) }
+    if framing is .Some(f) { if !f.allowed() { fail .Store(.Limit) } }
+    s.diagnose_allowed(l, framing) catch { e => fail .Store(e) }
+}
+
+fn LocalStore.diagnose_allowed(s: LocalStore, l: RouteLimits, framing: Option<FramingLimits>) -> Vec<RequiredRoute> needs { std.os.Libc } fails { Error } {
+    let budget = Budget { limits: s.place.limits, resident: s.stats.resident_bytes, scratch: 0 }
+    let scratch = s.place.limits.max_path_bytes * 2
+    budget.phase(scratch)?
+    let out: Vec<RequiredRoute> = []
+    let plans: Vec<Vec<Choice>> = []
+    let totals = Totals { candidates: 0, bytes: 0 }
+    let report = 3 * REPORT_BYTES
+    for input in [RequiredInput.Map, RequiredInput.SkillLineAbility, RequiredInput.GameObjectDisplayInfo] {
+        budget.retain(l.max_candidates_per_input * (if framing.is_some() { CHOICE_BYTES } else { CANDIDATE_BYTES }))?
+        let r = RequiredRoute { input, root_rows: 0, eligible_root_rows: 0, selected_root_ordinal: .None, expected_decoded_bytes: .None, route: .RootAbsent, candidates: [] }
+        let plan = s.choices(mut r, l, framing, mut totals)?
+        if framing is .Some(f) {
+            report += plan.len() * REPORT_CANDIDATE_BYTES
+            // An input without a usable row adds nothing to the report.
+            if !plan.is_empty() && report > f.max_report_bytes { fail .Limit }
+            budget.retain(plan.len() * REPORT_CANDIDATE_BYTES)?
+            plans.push(move plan)
+        } else { s.look(mut r, plan, .None, mut budget, scratch)? }
+        out.push(move r)
+    }
+    if framing is .Some(f) {
+        if report > f.max_report_bytes { fail .Limit }
+        for i in 0..3u64 { s.look(mut out[i], plans[i], framing, mut budget, scratch)? }
+    }
+    out
+}
+
+fn LocalStore.choices(s: LocalStore, mut r: RequiredRoute, l: RouteLimits, framing: Option<FramingLimits>, mut totals: Totals) -> Vec<Choice> fails { Error } {
+    let plan: Vec<Choice> = []
+    let id = r.input.file_data_id()
+    let rows = s.root.matching(id)
+    if rows.len() > l.max_root_rows_per_input { fail .Limit }
+    r.root_rows = rows.len().to_u32()
+    let selected: Option<[u8; 16]> = .None
+    for i in rows.start..rows.end {
+        let e = s.root.order[i].to_u64()
+        if !s.root.eligible(e, s.locale) { continue }
+        let key = s.root.entries[e].content_key
+        if selected.is_none() && s.central.contains(key) {
+            selected = .Some(key)
+            r.selected_root_ordinal = .Some(r.eligible_root_rows)
+        }
+        r.eligible_root_rows += 1
+    }
+    if r.eligible_root_rows == 0 {
+        if r.root_rows != 0 { r.route = .RootIneligible }
+        return plan
+    }
+    let .Some(key) = selected else {
+        r.route = .CentralAbsent
+        return plan
+    }
+    r.expected_decoded_bytes = s.central.content_size(key)
+    let known = r.expected_decoded_bytes.is_some()
+    let max_record: u64 = u64.MAX
+    let max_total: u64 = u64.MAX
+    if framing is .Some(f) {
+        if (r.expected_decoded_bytes ?? 0).to_u64() > std.num.min(f.max_declared_content_bytes, s.place.limits.max_decoded_file_bytes) { fail .Limit }
+        max_record = std.num.min(f.max_record_bytes, s.place.limits.max_archive_span_bytes)
+        max_total = f.max_total_record_bytes
+    }
+    r.route = if known { .EncodingAbsent } else { .UnknownDecodedSize }
+    let encoded = s.central.encoded_keys(key)
+    for ordinal in 0..encoded.len() {
+        let m = matching_indexes(s.place.indexes, s.place.order, encoded[ordinal])
+        let count = std.num.max(m.len(), 1)
+        totals.candidates += count
+        if plan.len() + count > l.max_candidates_per_input || totals.candidates > l.max_candidates_total { fail .Limit }
+        if known { r.route = .Routed }
+        if m.is_empty() { plan.push(Choice { index: .None, key: encoded[ordinal], encoding_ordinal: ordinal.to_u32(), index_match_ordinal: .None }) }
+        for i in m.start..m.end {
+            let index = s.place.order[i]
+            let size = s.place.indexes[index.to_u64()].encoded_size.to_u64()
+            if size > max_record { fail .Limit }
+            totals.bytes += size
+            if totals.bytes > max_total { fail .Limit }
+            plan.push(Choice { index: .Some(index), key: encoded[ordinal], encoding_ordinal: ordinal.to_u32(), index_match_ordinal: .Some((i - m.start).to_u32()) })
+        }
+    }
+    plan
+}
+
+@derive(Copy)
+struct Seen { span: SpanState, bytes: Option<u64>, inspection: Inspection }
+
+fn LocalStore.look(s: LocalStore, mut r: RequiredRoute, plan: [Choice], framing: Option<FramingLimits>, mut budget: Budget, scratch: u64) needs { std.os.Libc } fails { Error } {
+    for c in plan {
+        let seen = Seen { span: .IndexAbsent, bytes: .None, inspection: .NotRead }
+        let size: Option<u32> = .None
+        if c.index is .Some(i) {
+            let e = s.place.indexes[i.to_u64()]
+            size = .Some(e.encoded_size)
+            seen = s.place.see(e, c.key, r.expected_decoded_bytes, framing, mut budget, scratch)?
+        }
+        r.candidates.push(Candidate { encoding_ordinal: c.encoding_ordinal, index_match_ordinal: c.index_match_ordinal, encoded_record_bytes: size, observed_archive_bytes: seen.bytes, span: seen.span, inspection: seen.inspection })
+    }
+}
+
+fn Place.see(p: Place, e: casc.index.Entry, key: [u8; 16], expected: Option<u32>, framing: Option<FramingLimits>, mut budget: Budget, scratch: u64) -> Seen needs { std.os.Libc } fails { Error } {
+    let max_span = p.limits.max_archive_span_bytes
+    // Without an expected size there is nothing to check a container against.
+    let inside: Option<FramingLimits> = if expected.is_some() { framing } else { .None }
+    if inside is .Some(f) { max_span = std.num.min(max_span, f.max_record_bytes) }
+    if e.encoded_size.to_u64() > max_span { fail .Limit }
+    if e.archive_index >= 0x1000 { return Seen { span: .UnsupportedArchive, bytes: .None, inspection: .NotRead } }
+    let path = archive_path(p.dir, e.archive_index, p.limits.max_path_bytes)?
+    let named = match try platform.files.look_path(path) {
+        .Ok(i) => i
+        .Err(x) => { if x.code == std.os.ENOENT { return Seen { span: .ArchiveAbsent, bytes: .None, inspection: .NotRead } } else { fail .Input } }
+    }
+    if !named.is_file() { return Seen { span: .ArchiveRejected, bytes: .None, inspection: .NotRead } }
+    let f = std.os.open(path, platform.files.O_NONBLOCK | platform.files.O_NOFOLLOW, 0) catch { _ => fail .InputChanged }
+    defer std.os.close(move f) catch { _ => {} }
+    let held = platform.files.held(f) catch { _ => fail .InputChanged }
+    if !held.is_file() || basic(held) != basic(named) { fail .InputChanged }
+    let result = try see_record(f, e, held.size(), max_span, key, expected ?? 0, inside, p.limits, mut budget, scratch)
+    let after = platform.files.held(f) catch { _ => fail .InputChanged }
+    let again = platform.files.look_path(path) catch { _ => fail .InputChanged }
+    if !after.is_file() || !again.is_file() || basic(after) != basic(held) || basic(again) != basic(held) { fail .InputChanged }
+    match result { .Ok(s) => s, .Err(x) => fail x }
+}
+
+fn see_record(f: std.os.Fd, e: casc.index.Entry, size: u64, max_span: u64, key: [u8; 16], expected: u32, framing: Option<FramingLimits>, store: Limits, mut budget: Budget, scratch: u64) -> Seen needs { std.os.Libc } fails { Error } {
+    let span = match try casc.index.plan(e, size, max_span) {
+        .Ok(s) => s
+        .Err(x) => {
+            let state: SpanState = match x { .Limit => fail .Limit, .Bounds => .IncompleteSpan, .Extent => .InvalidExtent, _ => fail .Integrity }
+            return Seen { span: state, bytes: .Some(size), inspection: .NotRead }
+        }
+    }
+    let .Some(l) = framing else { return Seen { span: .FitsObservedLength, bytes: .Some(size), inspection: .NotRead } }
+    budget.phase(add(scratch, span.encoded_size)?)?
+    let record = Vec.filled<u8>(span.encoded_size, 0)
+    let n = fill(f, span.offset, mut record) catch { _ => fail .InputChanged }
+    if n != record.len() { fail .InputChanged }
+    let limits = casc.blte.Limits {
+        max_encoded_bytes: if l.max_record_bytes < 30 { 0 } else { l.max_record_bytes - 30 }
+        max_decoded_bytes: std.num.min(l.max_declared_content_bytes, store.max_decoded_file_bytes)
+        max_frames: std.num.min(l.max_frames, store.max_blte_frames)
+    }
+    let inspection: Inspection = match try casc.index.container(record, span, key) {
+        .Err(x) => .Rejected(x)
+        .Ok(inner) => {
+            match try casc.blte.inspect(inner, expected.to_u64(), limits) { .Ok(v) => .Complete(v), .Err(x) => .Rejected(.Blte(x)) }
+        }
+    }
+    Seen { span: .FitsObservedLength, bytes: .Some(size), inspection }
+}

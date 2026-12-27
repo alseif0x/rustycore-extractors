@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_store/probe).
+/// Tries every known encoding of chosen files and reports, without keys, paths
+/// or content, why each can or cannot be read.
+namespace casc.store
+
+pub const PROBE_PROFILE: str = "forever-local-encoding-probe-v1"
+pub const MAX_PROBE_FILES: u64 = 64
+pub const MAX_TRACE_BYTES: u64 = 4_194_304
+const TRACE_BYTES: u64 = 72
+const TRACE_ROW_BYTES: u64 = 20
+const TRACE_ROUTE_BYTES: u64 = 48
+const TRACE_ENCODING_BYTES: u64 = 96
+const TRACE_CANDIDATE_BYTES: u64 = 56
+
+@derive(Copy, Eq)
+pub enum ProbeError { KeysPresent, Limit, Store(Error) }
+pub fn ProbeError.code(e: ProbeError) -> str { match e { .KeysPresent => "probe_encoding_keys_forbidden", .Limit => "probe_encoding_limit", .Store(s) => s.code() } }
+
+@derive(Copy)
+pub struct ProbeLimits { routes: RouteLimits, max_route_rows_per_file: u64 = 64, max_route_rows_total: u64 = 256, max_record_bytes: u64 = 16_777_216, max_total_record_bytes: u64 = 268_435_456, max_decoded_bytes: u64 = 67_108_864, max_frames: u32 = 65_536 }
+
+/// `json` is the complete report, or None if it would be too large.
+pub struct ProbeReport { json: Option<str>, candidate_bytes_considered: u64 }
+
+struct ProbeTotals { candidates: u64 = 0, bytes: u64 = 0, route_rows: u64 = 0 }
+
+fn number_or_null(v: Option<u32>) -> str { if v is .Some(n) { "$n" } else { "null" } }
+fn text_or_null(v: Option<str>) -> str { if v is .Some(t) { "\"$t\"" } else { "null" } }
+
+/// `ids` in rising order.
+pub fn LocalStore.probe(s: LocalStore, ids: [u32], l: ProbeLimits) -> ProbeReport needs { std.os.Libc } fails { ProbeError } {
+    if s.place.keys.is_some() { fail .KeysPresent }
+    if ids.is_empty() || ids.len() > MAX_PROBE_FILES { fail .Limit }
+    for i in 1..ids.len() { if ids[i - 1] >= ids[i] { fail .Limit } }
+    let most = ProbeLimits { routes: RouteLimits {} }
+    if !l.routes.allowed(s.place.limits) || l.max_route_rows_per_file > most.max_route_rows_per_file || l.max_route_rows_total > most.max_route_rows_total || l.max_record_bytes > most.max_record_bytes || l.max_total_record_bytes > most.max_total_record_bytes || l.max_decoded_bytes > most.max_decoded_bytes || l.max_frames > most.max_frames { fail .Limit }
+    check_guards(s.guards) catch { e => fail .Store(e) }
+    let result = try s.probe_files(ids, l)
+    check_guards(s.guards) catch { e => fail .Store(e) }
+    match move result { .Ok(r) => r, .Err(e) => fail e }
+}
+
+fn LocalStore.probe_files(s: LocalStore, ids: [u32], l: ProbeLimits) -> ProbeReport needs { std.os.Libc } fails { ProbeError } {
+    let budget = Budget { limits: s.place.limits, resident: s.stats.resident_bytes, scratch: 0 }
+    budget.phase(s.place.limits.max_path_bytes * 2) catch { e => fail .Store(e) }
+    budget.retain(ids.len() * TRACE_BYTES) catch { e => fail .Store(e) }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"schema\":\"$PROBE_PROFILE\",\"build\":${s.build.build},\"locale\":\"${s.locale.name()}\",\"files\":[")
+    let totals = ProbeTotals {}
+    for i in 0..ids.len() {
+        if i != 0 { o.push_byte(',') }
+        s.probe_file(ids[i], l, mut o, mut budget, mut totals)?
+    }
+    o.push_str("],\"locale_mask\":${s.locale.mask()},\"build_info_tags\":\"")
+    for b in std.bytes.of_str(s.build.tags) {
+        match b {
+            34 => o.push_str("\\\"")
+            92 => o.push_str("\\\\")
+            9 => o.push_str("\\t")
+            _ => o.push_byte(b)
+        }
+    }
+    o.push_str("\"}\n")
+    let json: Option<str> = .None
+    if o.len() <= MAX_TRACE_BYTES { json = .Some(o.to_str() ?? "") }
+    ProbeReport { json, candidate_bytes_considered: totals.bytes }
+}
+
+fn LocalStore.probe_file(s: LocalStore, id: u32, l: ProbeLimits, mut o: std.bytes.Bytes, mut budget: Budget, mut totals: ProbeTotals) needs { std.os.Libc } fails { ProbeError } {
+    let rows = s.root.matching(id)
+    if rows.len() > l.routes.max_root_rows_per_input { fail .Limit }
+    budget.retain(rows.len() * TRACE_ROW_BYTES) catch { e => fail .Store(e) }
+    let selected = s.root.resolve(id, s.locale, s.central)
+    let positions: Vec<u64> = []
+    for i in rows.start..rows.end { positions.push(s.root.order[i].to_u64()) }
+    positions.sort_unstable()
+    let routes = Span { start: 0, end: 0 }
+    let content_key: [u8; 16] = [0; 16]
+    if selected is .Some(e) {
+        content_key = s.root.entries[e].content_key
+        routes = s.central.matching(content_key)
+    }
+    let encoding_rows: u64 = 0
+    for i in routes.start..routes.end { if !s.central.row(i).build_reference { encoding_rows += 1 } }
+    let chosen: str = if selected is .Some(e) { "$e" } else { "null" }
+    o.push_str("{\"file_data_id\":$id,\"root_rows_considered\":${rows.len()},\"selected_root_ordinal\":$chosen,\"encoding_row_count\":$encoding_rows,\"root_rows\":[")
+    for i in 0..positions.len() {
+        let at = positions[i]
+        let e = s.root.entries[at]
+        let b = s.root.blocks[e.block_index]
+        let flags = b.content_flags.effective()
+        if i != 0 { o.push_byte(',') }
+        o.push_str("{\"ordinal\":$at,\"block_index\":${e.block_index},\"locale_flags\":${b.locale_flags},\"effective_content_flags\":$flags,\"audio_locale_bit\":${flags >> 31 != 0},\"eligible_for_locale\":${b.eligible(s.locale)},\"ckey_central_present\":${s.central.contains(e.content_key)},\"selected\":${selected == Option.Some(at)}}")
+    }
+    o.push_str("],\"route_rows\":[")
+    totals.route_rows += routes.len()
+    if totals.route_rows > l.max_route_rows_total || routes.len() > l.max_route_rows_per_file { fail .Limit }
+    budget.retain(routes.len() * TRACE_ROUTE_BYTES) catch { e => fail .Store(e) }
+    let size = s.central.content_size(content_key)
+    let candidates: u64 = 0
+    let ordinals: [u64; 2] = [0, 0]
+    for i in routes.start..routes.end {
+        let r = s.central.row(i)
+        let kind: u64 = if r.build_reference { 1 } else { 0 }
+        let keys = s.central.route_keys(r)
+        if i != routes.start { o.push_byte(',') }
+        o.push_str("{\"kind\":\"${if kind == 1 { "build_reference" } else { "encoding" }}\",\"ordinal\":${ordinals[kind]},\"content_size\":${number_or_null(r.size)},\"encoding_count\":${keys.len()},\"encodings\":[")
+        ordinals[kind] += 1
+        if keys.len() > l.routes.max_candidates_per_input { fail .Limit }
+        budget.retain(keys.len() * TRACE_ENCODING_BYTES) catch { e => fail .Store(e) }
+        for k in 0..keys.len() {
+            let m = matching_indexes(s.place.indexes, s.place.order, keys[k])
+            let attempts = std.num.max(m.len(), 1)
+            candidates += attempts
+            totals.candidates += attempts
+            if candidates > l.routes.max_candidates_per_input || totals.candidates > l.routes.max_candidates_total { fail .Limit }
+            budget.retain(m.len() * TRACE_CANDIDATE_BYTES) catch { e => fail .Store(e) }
+            let t = s.probe_encoding(keys[k], content_key, size, m, l, mut budget, mut totals)?
+            if k != 0 { o.push_byte(',') }
+            o.push_str("{\"ordinal\":$k,\"content_size\":${number_or_null(r.size)},\"span_count\":${m.len()},\"index_prefix_match\":${!m.is_empty()},\"read_result\":\"${if t.reason.is_none() { "decoded" } else { "rejected" }}\",\"rejection_class\":${text_or_null(t.reason)},\"blte_code\":${text_or_null(t.blte)},\"candidates\":[${t.json}]}")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("]}")
+}
+
+/// `reason` is None when some record could be read.
+struct Tried { reason: Option<str>, blte: Option<str>, json: str }
+
+fn LocalStore.probe_encoding(s: LocalStore, key: [u8; 16], content_key: [u8; 16], size: Option<u32>, m: Span, l: ProbeLimits, mut budget: Budget, mut totals: ProbeTotals) -> Tried needs { std.os.Libc } fails { ProbeError } {
+    if m.is_empty() { return Tried { reason: .Some("missing"), blte: .None, json: "" } }
+    let .Some(n) = size else { return Tried { reason: .Some("unknown_decoded_size"), blte: .None, json: "" } }
+    let limits = s.place.limits
+    limits.max_archive_span_bytes = std.num.min(limits.max_archive_span_bytes, l.max_record_bytes)
+    limits.max_decoded_file_bytes = std.num.min(limits.max_decoded_file_bytes, l.max_decoded_bytes)
+    limits.max_blte_frames = std.num.min(limits.max_blte_frames, l.max_frames)
+    let decoded = false
+    let reason: Option<str> = .None
+    let blte: Option<str> = .None
+    let json = ""
+    for i in m.start..m.end {
+        let e = s.place.indexes[s.place.order[i].to_u64()]
+        if e.encoded_size.to_u64() > l.max_record_bytes { fail .Limit }
+        totals.bytes += e.encoded_size.to_u64()
+        if totals.bytes > l.max_total_record_bytes { fail .Limit }
+        let code: Option<casc.blte.Error> = .None
+        let got = s.place.candidate(mut budget, limits, e, key, content_key, n.to_u64(), ReadPolicy { max_decoded: limits.max_decoded_file_bytes, strict: false }, mut code) catch { x => fail .Store(x) }
+        let comma = if i == m.start { "" } else { "," }
+        match got {
+            .Bytes(_) => {
+                decoded = true
+                json = "$json$comma{\"span_ordinal\":${i - m.start},\"read_result\":\"decoded\",\"rejection_class\":null,\"blte_code\":null}"
+            }
+            .Rejected(r) => {
+                let class = match r { .Missing => "missing", .Incomplete => "incomplete", .Encrypted => "encrypted", .Corrupt => "corrupt", .Unsupported => "unsupported" }
+                let why: Option<str> = .None
+                if code is .Some(c) { why = .Some(c.code()) }
+                if reason is .Some(old) { if old != class { reason = .Some("mixed") } } else { reason = .Some(class.clone()) }
+                if blte.is_none() { blte = why.clone() }
+                json = "$json$comma{\"span_ordinal\":${i - m.start},\"read_result\":\"rejected\",\"rejection_class\":\"$class\",\"blte_code\":${text_or_null(why)}}"
+            }
+        }
+    }
+    if decoded { reason = .None }
+    Tried { reason: move reason, blte: move blte, json: move json }
+}

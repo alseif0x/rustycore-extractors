@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (local_store/owned).
+/// The tables an open store keeps: content keys with their encoded files, and
+/// file numbers with their content. Both are found through sorted positions.
+namespace casc.store
+
+const ROUTE_BYTES: u64 = 36
+const ROOT_ENTRY_BYTES: u64 = 48
+const ROOT_BLOCK_BYTES: u64 = 32
+
+fn rank(k: casc.config.AuxiliaryKind) -> u64 { match k { .Download => 0, .Install => 1, .Patch => 2, .Size => 3, .VfsRoot => 4, .Vfs(n) => 5 + n.to_u64() } }
+
+/// The references a configuration makes, in the order the game loads them:
+/// ENCODING, download to patch, ROOT, then size and the virtual file systems.
+fn config_references(c: casc.config.BuildConfig) -> Vec<casc.config.ContentReference> fails { Error } {
+    let sorted: Vec<casc.config.AuxiliaryReference> = []
+    for a in c.auxiliary { if a.content_key.is_some() { sorted.push(a) } }
+    sorted.sort_unstable_by(|a, b| rank(a.kind).cmp(rank(b.kind)))
+    let out: Vec<casc.config.ContentReference> = [c.encoding]
+    for late in [false, true] {
+        if late { out.push(c.root) }
+        for a in sorted {
+            if (rank(a.kind) >= 3) != late { continue }
+            let .Some(key) = a.content_key else { fail .BuildMetadata }
+            out.push(casc.config.ContentReference { content_key: key, encoded_key: a.encoded_key, content_size: a.content_size, encoded_size: a.encoded_size })
+        }
+    }
+    out
+}
+
+/// A row of the content table. Its keys are `start..start + count`.
+@derive(Copy)
+struct Route { key: [u8; 16], size: Option<u32>, start: u32, count: u32, build_reference: bool }
+
+struct Central { rows: Vec<Route>, keys: Vec<[u8; 16]>, order: Vec<u32> }
+
+fn Central.append(mut c: Central, key: [u8; 16], size: Option<u32>, keys: [u8], build_reference: bool) {
+    c.rows.push(Route { key, size, start: c.keys.len().to_u32(), count: (keys.len() / 16).to_u32(), build_reference })
+    for i in 0..keys.len() / 16 { c.keys.push(casc.key16(keys, i * 16)) }
+}
+
+fn Central.reference(mut c: Central, r: casc.config.ContentReference) {
+    if r.encoded_key is .Some(k) { c.append(r.content_key, r.content_size, k, true) } else { c.append(r.content_key, r.content_size, r.content_key[0..0], true) }
+}
+
+fn Central.of(routes: casc.encoding.Routes, refs: [casc.config.ContentReference], mut budget: Budget) -> Central fails { Error } {
+    let rows = routes.entries.len() + refs.len()
+    let keys: u64 = 0
+    for r in refs { if r.encoded_key.is_some() { keys += 1 } }
+    for e in routes.entries { keys += e.encoded_keys.len() / 16 }
+    if rows > u32.MAX.to_u64() || keys > u32.MAX.to_u64() { fail .Limit }
+    budget.retain(rows * ROUTE_BYTES)?
+    budget.retain(keys * 16)?
+    let c = Central { rows: Vec.with_capacity<Route>(rows), keys: Vec.with_capacity<[u8; 16]>(keys), order: [] }
+    if refs.len() != 0 { c.reference(refs[0]) }
+    for e in routes.entries { c.append(e.content_key, e.content_size, e.encoded_keys, false) }
+    for i in 1..refs.len() { c.reference(refs[i]) }
+    c.order = first_order(rows, mut budget)?
+    sort_by_key(mut c.order, c.rows)
+    c
+}
+
+fn sort_by_key(mut order: Vec<u32>, rows: [Route]) {
+    order.sort_unstable_by(|a, b| {
+        let k = rows[a.to_u64()].key.cmp(rows[b.to_u64()].key)
+        if k == std.Ordering.Equal { a.cmp(b) } else { k }
+    })
+}
+
+/// The rows of one content key, as a range of `order`.
+fn Central.matching(c: Central, key: [u8; 16]) -> Span {
+    let low: u64 = 0
+    let high = c.order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if c.rows[c.order[middle].to_u64()].key.cmp(key) == std.Ordering.Less { low = middle + 1 } else { high = middle }
+    }
+    let end = low
+    while end < c.order.len() && c.rows[c.order[end].to_u64()].key == key { end += 1 }
+    Span { start: low, end }
+}
+
+fn Central.row(c: Central, at: u64) -> Route { c.rows[c.order[at].to_u64()] }
+
+fn Central.contains(c: Central, key: [u8; 16]) -> bool { !c.matching(key).is_empty() }
+
+/// The first row decides; only a build reference may fill in what it leaves open.
+fn Central.content_size(c: Central, key: [u8; 16]) -> Option<u32> {
+    let m = c.matching(key)
+    if m.is_empty() { return .None }
+    if c.row(m.start).size is .Some(n) { return .Some(n) }
+    for i in m.start + 1..m.end {
+        let r = c.row(i)
+        if r.build_reference && r.size.is_some() { return r.size }
+    }
+    .None
+}
+
+fn Central.route_keys(c: Central, r: Route) -> [[u8; 16]] { c.keys.view_of()[r.start.to_u64()..(r.start + r.count).to_u64()] }
+
+fn Central.encoded_keys(c: Central, key: [u8; 16]) -> Vec<[u8; 16]> {
+    let out: Vec<[u8; 16]> = []
+    let m = c.matching(key)
+    for i in m.start..m.end { for k in c.route_keys(c.row(i)) { out.push(k) } }
+    out
+}
+
+/// A range of sorted positions.
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+fn Span.is_empty(s: Span) -> bool { s.start == s.end }
+fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+fn first_order(count: u64, mut budget: Budget) -> Vec<u32> fails { Error } {
+    if count > u32.MAX.to_u64() { fail .Limit }
+    budget.retain(count * 4)?
+    let order = Vec.with_capacity<u32>(count)
+    for i in 0..count { order.push(i.to_u32()) }
+    order
+}
+
+/// Index entries sorted by the first nine bytes of their key.
+fn order_indexes(entries: [casc.index.Entry], mut budget: Budget) -> Vec<u32> fails { Error } {
+    let order = first_order(entries.len(), mut budget)?
+    order.sort_unstable_by(|a, b| {
+        let k = entries[a.to_u64()].key_prefix.cmp(entries[b.to_u64()].key_prefix)
+        if k == std.Ordering.Equal { a.cmp(b) } else { k }
+    })
+    order
+}
+
+fn matching_indexes(entries: [casc.index.Entry], order: [u32], key: [u8; 16]) -> Span {
+    let prefix: [u8; 9] = [0; 9]
+    for i in 0..9u64 { prefix[i] = key[i] }
+    let low: u64 = 0
+    let high = order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if entries[order[middle].to_u64()].key_prefix.cmp(prefix) == std.Ordering.Less { low = middle + 1 } else { high = middle }
+    }
+    let end = low
+    while end < order.len() && entries[order[end].to_u64()].key_prefix == prefix { end += 1 }
+    Span { start: low, end }
+}
+
+struct OwnedRoot { entries: Vec<casc.root.Entry>, blocks: Vec<casc.root.Block>, order: Vec<u32> }
+
+fn OwnedRoot.of(move r: casc.root.Root, mut budget: Budget) -> OwnedRoot fails { Error } {
+    let casc.root.Root { header, blocks, entries } = move r
+    budget.retain(header.extension.len())?
+    budget.retain(blocks.len() * ROOT_BLOCK_BYTES)?
+    budget.retain(entries.len() * ROOT_ENTRY_BYTES)?
+    let order = first_order(entries.len(), mut budget)?
+    // File number, then sound variant, then position.
+    order.sort_unstable_by(|a, b| {
+        let x = entries[a.to_u64()]
+        let y = entries[b.to_u64()]
+        if x.file_data_id != y.file_data_id { return x.file_data_id.cmp(y.file_data_id) }
+        let p = blocks[x.block_index].content_flags.effective() >> 31
+        let q = blocks[y.block_index].content_flags.effective() >> 31
+        if p != q { p.cmp(q) } else { a.cmp(b) }
+    })
+    OwnedRoot { entries: move entries, blocks: move blocks, order: move order }
+}
+
+/// The rows of a file as a range of `order`.
+fn OwnedRoot.matching(r: OwnedRoot, id: u32) -> Span {
+    let low: u64 = 0
+    let high = r.order.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if r.entries[r.order[middle].to_u64()].file_data_id < id { low = middle + 1 } else { high = middle }
+    }
+    let end = low
+    while end < r.order.len() && r.entries[r.order[end].to_u64()].file_data_id == id { end += 1 }
+    Span { start: low, end }
+}
+
+fn OwnedRoot.eligible(r: OwnedRoot, entry: u64, locale: casc.Locale) -> bool { r.blocks[r.entries[entry].block_index].eligible(locale) }
+
+/// The first usable row whose content the store knows.
+fn OwnedRoot.resolve(r: OwnedRoot, id: u32, locale: casc.Locale, central: Central) -> Option<u64> {
+    let m = r.matching(id)
+    for i in m.start..m.end {
+        let e = r.order[i].to_u64()
+        if r.eligible(e, locale) && central.contains(r.entries[e].content_key) { return .Some(e) }
+    }
+    .None
+}
