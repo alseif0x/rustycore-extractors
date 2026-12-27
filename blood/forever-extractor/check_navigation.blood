@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/navigation_v23.rs, driver/navigation_v23/v52.rs to v57.rs, verify/trinity_compat.rs).
+/// Checks navigation that was made from finished packages: the output alone,
+/// or together with the packages that it names as its source.
+namespace extractor.verify
+
+const MAX_SOURCE_FILES: u64 = 262_144
+const MAX_SOURCE_BYTES: u64 = 68_719_476_736
+const MAX_GEOMETRY_RECORD: u64 = 134_217_728
+const MAX_NAVIGATION_FILE: u64 = 67_108_864
+const BAD_PATH: str = "product_navigation_path"
+const BAD_PLAN: str = "product_navigation_input_plan"
+const BAD_CONTEXT: str = "product_navigation_input_context"
+const CHANGED: str = "product_input_changed"
+
+fn navigation_limits() -> casc.package.Limits { casc.package.Limits { total_bytes: 1_099_511_627_776 } }
+
+// ---------------------------------------------------------------- paths
+
+/// The path from the root, as it was written.
+fn from_root(path: str) -> str needs { std.os.Libc } fails { extractor.Error } {
+    let whole = casc.output.from_here(path) catch { _ => fail no(BAD_PATH) }
+    for p in whole.split("/") { if p == ".." { fail no(BAD_PATH) } }
+    whole
+}
+
+/// The one name of a file or folder that is reached without any link.
+fn without_links(path: str, file: bool) -> str needs { std.os.Libc } fails { extractor.Error } {
+    let whole = from_root(path)?
+    if whole.len() > 4096 { fail no(BAD_PATH) }
+    let all = casc.output.ancestors(whole)
+    for i in 0..all.len() {
+        let found = platform.files.look_path(all[i]) catch { _ => fail no(BAD_PATH) }
+        let good = if file && i + 1 == all.len() { found.is_file() } else { found.is_dir() }
+        if !good { fail no(BAD_PATH) }
+    }
+    // Nothing may follow the name of a file. Other slashes and dots mean nothing.
+    if file && (whole.ends_with("/") || whole.ends_with("/.")) { fail no(BAD_PATH) }
+    casc.output.canonical(all[all.len() - 1]) catch { _ => fail no(BAD_PATH) }
+}
+
+/// Without the slashes and dots at the end that mean nothing.
+fn trimmed(path: str) -> str {
+    let n = path.len()
+    while n > 1 {
+        if path.byte(n - 1) == '/' { n -= 1 } else if path.byte(n - 1) == '.' && path.byte(n - 2) == '/' { n -= 1 } else { break }
+    }
+    path[0..n].clone()
+}
+
+/// Like `without_links` for an output folder, which may not exist yet.
+fn output_folder(path: str) -> str needs { std.os.Libc } fails { extractor.Error } {
+    if path.is_empty() || path.len() > 4096 { fail no(BAD_PATH) }
+    let whole = trimmed(from_root(path)?)
+    if whole == "/" { fail no(BAD_PATH) }
+    let cut = whole.rfind("/") ?? 0
+    let parent = without_links(trimmed(whole[0..cut + 1].clone()), false)?
+    let own = if parent == "/" { "/${whole[cut + 1..]}" } else { "$parent/${whole[cut + 1..]}" }
+    match try platform.files.look_path(own) {
+        .Ok(i) => if i.is_dir() { without_links(own, false)? } else { fail no(BAD_PATH) }
+        .Err(e) => if e.code == 2 { own } else { fail no(BAD_PATH) }
+    }
+}
+
+fn overlap(a: str, b: str) -> bool { casc.output.within(a, b) || casc.output.within(b, a) }
+
+// ---------------------------------------------------------------- plans
+
+/// A plan that must stay as it was while its package is in use.
+struct PlanFile { path: str, identity: platform.files.Identity, plan: extractor.plan.Plan, sha256: [u8; 32] }
+
+/// The bytes of a small file that nobody touched while it was read. `code` is
+/// for whatever cannot be read at all.
+fn steady(path: str, code: str) -> (Vec<u8>, platform.files.Identity) needs { std.os.Libc } fails { extractor.Error } {
+    let f = std.os.open(path, platform.files.O_NONBLOCK | platform.files.O_NOFOLLOW | platform.files.O_CLOEXEC, 0) catch { _ => fail no(code) }
+    defer std.os.close(move f) catch { _ => {} }
+    let before = platform.files.held(f) catch { _ => fail no(code) }
+    if !before.is_file() || before.links() != 1 || before.size() > extractor.MAX_PLAN_BYTES { fail no(code) }
+    let b = extractor.input.read(f, before.size() + 1) catch { _ => fail no(code) }
+    if b.len() != before.size() { fail no(code) }
+    let after = platform.files.held(f) catch { _ => fail no(code) }
+    let named = platform.files.look_path(path) catch { _ => fail no(code) }
+    if after != before || named != before { fail no(CHANGED) }
+    (move b, before)
+}
+
+fn PlanFile.open(given: str) -> PlanFile needs { std.os.Libc } fails { extractor.Error } {
+    let path = without_links(given, true)?
+    let (b, identity) = steady(path, BAD_PLAN)?
+    let text = std.bytes.to_str(b) ?? fail no(BAD_PLAN)
+    let plan = extractor.plan.parse(text)?
+    if plan.render() != text { fail no(BAD_PLAN) }
+    let sha256 = casc.sha256(b)
+    let out = PlanFile { path: move path, identity, plan: move plan, sha256 }
+    out.verify()?
+    out
+}
+
+fn PlanFile.verify(p: PlanFile) needs { std.os.Libc } fails { extractor.Error } {
+    let (b, identity) = steady(p.path, CHANGED)?
+    if identity != p.identity || casc.sha256(b) != p.sha256 { fail no(CHANGED) }
+}
+
+// ---------------------------------------------------------------- packages as a source
+
+/// Keeps the list of files and the contents of some.
+struct Collected { paths: Vec<str>, most: Vec<u64>, files: Vec<casc.package.Artifact> = [], found: Vec<Option<Vec<u8>>> = [] }
+
+fn Collected.new(paths: [str], most: [u64]) -> Collected {
+    let c = Collected { paths: [], most: [] }
+    for p in paths {
+        c.paths.push(p.clone())
+        c.found.push(.None)
+    }
+    for m in most { c.most.push(m) }
+    c
+}
+
+fn Collected.index(c: Collected, path: str) -> Option<u64> {
+    for i in 0..c.paths.len() { if c.paths[i] == path { return .Some(i) } }
+    .None
+}
+
+fn Collected.take(mut c: Collected, i: u64, code: str) -> Vec<u8> fails { extractor.Error } { c.found[i].take() ?? fail no(code) }
+
+impl casc.package.Inspector for Collected {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        if files.len() > MAX_SOURCE_FILES { fail .Limit }
+        for a in files { s.files.push(a.clone()) }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        let .Some(i) = s.index(a.path) else { return }
+        if a.bytes > s.most[i] { fail .Limit }
+        s.found[i] = .Some(bytes.to_vec())
+    }
+}
+
+/// The package must still be the one that was read before.
+struct Unchanged { files: Vec<casc.package.Artifact> }
+
+impl casc.package.Inspector for Unchanged {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } { if files != s.files.view_of() { fail .Inventory } }
+    fn reads(s: Self) -> bool { false }
+    fn inspect(mut s: Self, _a: casc.package.Artifact, _bytes: [u8]) fails { casc.package.Error } {}
+}
+
+fn still_the_same(root: str, summary: casc.package.Summary, files: [casc.package.Artifact], l: casc.package.Limits) needs { std.os.Libc } fails { extractor.Error } {
+    let look = Unchanged { files: files.to_vec() }
+    let now = casc.package.verify(root, .Some(summary.context), l, mut look) catch { e => fail no(e.code()) }
+    if now != summary { fail no(CHANGED) }
+}
+
+// ---------------------------------------------------------------- versions 52 to 57, and 63
+
+/// The version of the record, None for 57 and later, where the build decides.
+fn navigation_record(v: u8) -> Option<navigation.sealed.Revision> { match v { 52 => .Some(.V52), 53 => .Some(.V53), 54 => .Some(.V54), 55 => .Some(.V55), 56 => .Some(.V56), _ => .None } }
+
+/// The first look: only the record.
+struct NavigationRecord { path: str, only: Option<navigation.sealed.Revision>, count: u64 = 0, record: Option<navigation.sealed.Available> = .None, failure: Option<extractor.Error> = .None }
+
+impl casc.package.Inspector for NavigationRecord {
+    fn admit(mut s: Self, files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        if files.len() > navigation.sealed.MAX_TILES + navigation.sealed.MAX_MAPS + 1 { fail .Limit }
+        s.count = files.len()
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        s.look(a, bytes) catch { e => {
+            s.failure = .Some(e)
+            fail .Schema
+        } }
+    }
+}
+
+fn NavigationRecord.look(mut s: NavigationRecord, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    if a.component != casc.package.Component.Navigation { fail no("product_navigation_output") }
+    if a.path != s.path { return }
+    if b.len() > navigation.sealed.MAX_V56 { fail no("product_navigation_input_limit") }
+    s.record = .Some(navigation.sealed.Available.read(b, s.only) catch { e => fail no(e.code()) })
+}
+
+/// What a file of the package must be. `map` is set for a shared file.
+@derive(Copy)
+struct NavigationFile { bytes: u64, sha256: [u8; 32], map: Option<u32> }
+
+/// The second look: every file is one that the record names.
+struct NavigationFiles { path: str, wanted: Map<str, NavigationFile>, failure: Option<extractor.Error> = .None }
+
+impl casc.package.Inspector for NavigationFiles {
+    fn admit(mut s: Self, _files: [casc.package.Artifact], _sections: [casc.package.EncryptedSection], _tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {}
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        s.look(a, bytes) catch { e => {
+            s.failure = .Some(e)
+            fail .Schema
+        } }
+    }
+}
+
+fn NavigationFiles.look(s: NavigationFiles, a: casc.package.Artifact, b: [u8]) fails { extractor.Error } {
+    if a.path == s.path { return }
+    let .Some(w) = s.wanted.lookup(a.path) else { fail no("product_navigation_inventory") }
+    if a.bytes != w.bytes || a.sha256 != w.sha256 { fail no("product_navigation_inventory") }
+    if b.len() > MAX_NAVIGATION_FILE { fail no("product_navigation_input_limit") }
+    if w.map is .Some(id) {
+        let g = navigation.mmap.parse_global(b, id, navigation.mmap.Limits {}) catch { e => fail no(e.code()) }
+        if !g.sources.is_empty() { fail no("product_navigation_offmesh") }
+    } else { let _ = navigation.mmap.parse_tile(b, navigation.mmap.Limits {}) catch { e => fail no(e.code()) } }
+}
+
+struct NavigationOutput { summary: casc.package.Summary, record: navigation.sealed.Available }
+
+/// The package alone: it holds what its record says, and nothing else.
+fn navigation_output(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>) -> NavigationOutput needs { std.os.Libc } fails { extractor.Error } {
+    let v = p.version()
+    let path = "mmaps/available-navigation-v$v.tsv"
+    let first = NavigationRecord { path: path.clone(), only: navigation_record(v) }
+    let summary = casc.package.verify(output, expected, navigation_limits(), mut first) catch { e => {
+        if first.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    let count = first.count
+    let .Some(record) = first.record.take() else { fail no("product_navigation_coverage") }
+    let c = summary.context
+    if record.context != c || c.build != p.build || c.locale != p.locale || c.plan_sha256 != casc.sha256(std.bytes.of_str(p.render())) { fail no("product_navigation_identity") }
+    let second = NavigationFiles { path: move path, wanted: Map.new() }
+    for m in record.maps {
+        if m.global is .Some(g) { second.wanted.insert(navigation.mmap.global_path(m.id), NavigationFile { bytes: g.bytes, sha256: g.sha256, map: .Some(m.id) }) }
+        for t in m.tiles {
+            if !t.written { continue }
+            let name = navigation.mmap.tile_path(m.id, t.tile.row, t.tile.column) catch { e => fail no(e.code()) }
+            second.wanted.insert(move name, NavigationFile { bytes: t.bytes, sha256: t.sha256, map: .None })
+        }
+    }
+    if count != second.wanted.len() + 1 { fail no("product_navigation_inventory") }
+    let again = casc.package.verify(output, .Some(c), navigation_limits(), mut second) catch { e => {
+        if second.failure is .Some(f) { fail f.clone() }
+        fail no(e.code())
+    } }
+    if again != summary { fail no(CHANGED) }
+    NavigationOutput { summary, record: move record }
+}
+
+/// The finished package from which the navigation was made.
+struct NavigationSource { root: str, summary: casc.package.Summary, files: Vec<casc.package.Artifact>, limits: casc.package.Limits, geometry: extractor.geometry.Coverage, maps: db2.sources.SourceRecords<db2.sources.NavigationMapFields>, liquids: navigation.models.LiquidTypes }
+
+fn navigation_source(root: str, file: PlanFile, p: extractor.plan.Plan) -> NavigationSource needs { std.os.Libc } fails { extractor.Error } {
+    let given = file.plan
+    let v: u8 = if p.version() == 63 { 62 } else { 51 }
+    if given.version() != v || given.build != p.build || given.locale != p.locale { fail no(BAD_PLAN) }
+    let summary = package(given, root, .None, true)?
+    if summary.context.plan_sha256 != file.sha256 { fail no(BAD_CONTEXT) }
+    let front = "dbc/${p.locale.name()}/"
+    let paths: Vec<str> = [extractor.geometry.coverage_path(v), "${front}Map.db2", "${front}LiquidType.db2"]
+    let look = Collected.new(paths, [MAX_GEOMETRY_RECORD, extractor.tables.MAX_TABLE_BYTES, extractor.tables.MAX_TABLE_BYTES])
+    let limits = extractor.terrain.package_limits(v, given.disk)
+    let again = casc.package.verify(root, .Some(summary.context), limits, mut look) catch { e => fail no(e.code()) }
+    if again != summary { fail no(CHANGED) }
+    let geometry = extractor.geometry.Coverage.parse(look.take(0, "product_navigation_input_geometry")?, v)?
+    let catalog = catalog_for(p.build)
+    let table = look.take(1, "product_navigation_input_map")?
+    let read = db2.available.read<db2.sources.NavigationMapFields, db2.available.Whole>(db2.available.Whole { bytes: table }, catalog) catch { e => fail no(e.code()) }
+    let db2.available.AvailableRecords { records, .. } = move read
+    let types = look.take(2, "product_navigation_input_liquid_type")?
+    let rows = db2.sources.read<db2.sources.LiquidTypeFields>(types, catalog) catch { e => fail no(e.code()) }
+    let liquids = navigation.models.LiquidTypes.new(rows.direct) catch { e => fail no(e.code()) }
+    if geometry.maps.len() > navigation.sealed.MAX_MAPS { fail no("product_navigation_limit") }
+    let Collected { files, .. } = move look
+    NavigationSource { root: root.clone(), summary, files: move files, limits, geometry: move geometry, maps: move records, liquids: move liquids }
+}
+
+/// Opens the files of one map and its ancestors.
+fn NavigationSource.open(s: NavigationSource, id: u32) -> navigation.folders.Package needs { std.os.Libc } fails { extractor.Error } {
+    let own = navigation.inventory.closure(s.maps.direct, s.maps.copies, id, navigation.inventory.Limits {}) catch { e => fail no(e.code()) }
+    navigation.folders.Package.open("${s.root}/maps", "${s.root}/vmaps", s.maps.direct, .One(move own, id), s.summary.context.build) catch { e => fail no(e.code()) }
+}
+
+/// What the source has for every map, without any results.
+fn NavigationSource.inventory(s: NavigationSource) -> Vec<navigation.sealed.MapCoverage> needs { std.os.Libc } fails { extractor.Error } {
+    let out: Vec<navigation.sealed.MapCoverage> = []
+    let tiles: u64 = 0
+    for m in s.geometry.maps {
+        if m.absent {
+            out.push(navigation.sealed.MapCoverage { id: m.id, root: m.id, state: if m.encrypted { .WdtEncrypted } else { .RootAbsent } })
+            continue
+        }
+        let p = s.open(m.id)?
+        let found = try s.look(mut p, m.id, mut tiles)
+        p.close()
+        out.push(found?)
+    }
+    for i in 1..out.len() { if out[i - 1].id >= out[i].id { fail no("product_navigation_inventory") } }
+    out
+}
+
+fn NavigationSource.look(s: NavigationSource, mut p: navigation.folders.Package, id: u32, mut tiles: u64) -> navigation.sealed.MapCoverage needs { std.os.Libc } fails { extractor.Error } {
+    let out = if p.plan.map(id) is .Some(e) {
+        tiles += e.count
+        if tiles > navigation.sealed.MAX_TILES { fail no("product_navigation_limit") }
+        navigation.sealed.MapCoverage { id, root: e.root_map_id, state: if e.output { .Planned } else { .Empty }, planned: e.tiles() }
+    } else { fail no("product_navigation_inventory") }
+    p.verify_unchanged() catch { e => fail no(e.code()) }
+    out
+}
+
+/// The record names the maps and tiles that its source has.
+fn same_inventory(found: [navigation.sealed.MapCoverage], recorded: [navigation.sealed.MapCoverage]) -> bool {
+    if found.len() != recorded.len() { return false }
+    for i in 0..found.len() {
+        let a = found[i]
+        let b = recorded[i]
+        if a.id != b.id || a.root != b.root || a.state != b.state || a.planned != b.planned { return false }
+    }
+    true
+}
+
+/// Checks navigation for all available maps against the package that it was made from.
+fn available_navigation_links(p: extractor.plan.Plan, source: str, source_plan: str, given: str, expected: Option<casc.package.Context>) -> NavigationOutput needs { std.os.Libc } fails { extractor.Error } {
+    let root = without_links(source, false)?
+    let file = PlanFile.open(source_plan)?
+    let output = output_folder(given)?
+    if overlap(root, output) || overlap(file.path, output) || overlap(root, file.path) { fail no("product_navigation_path_overlap") }
+    let s = navigation_source(root, file, p)?
+    let out = navigation_output(p, output, expected)?
+    if out.record.source != s.summary || !same_inventory(s.inventory()?, out.record.maps) { fail no(BAD_CONTEXT) }
+    still_the_same(root, s.summary, s.files, s.limits)?
+    file.verify()?
+    out
+}
+
+/// Checks a package with its source; the caller has checked the options.
+pub fn available_navigation(p: extractor.plan.Plan, source: str, source_plan: str, output: str, expected: Option<casc.package.Context>) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } { available_navigation_links(p, source, source_plan, output, expected)?.summary }
+
+// ---------------------------------------------------------------- version 23
+
+/// The packages and plans of version 23.
+pub struct SelectedInputs { pub terrain_package: str, pub terrain_plan: str, pub vmap_package: str, pub vmap_plan: str }
+
+fn selected_map(p: extractor.plan.Plan) -> u32 fails { extractor.Error } {
+    if p.version() == 23 && p.build == 70450 { if p.navigation is .Map(id) { return id } }
+    fail no("product_navigation_profile")
+}
+
+fn selected_output(p: extractor.plan.Plan, output: str, expected: Option<casc.package.Context>) -> navigation.sealed.Verified needs { std.os.Libc } fails { extractor.Error } {
+    let e = navigation.sealed.Expected { selected_map: selected_map(p)?, locale: p.locale, plan_sha256: casc.sha256(std.bytes.of_str(p.render())), context: expected }
+    navigation.sealed.verify(output, .V23, e) catch { x => fail no(x.code()) }
+}
+
+/// A source package of version 23, and the contents of its record.
+struct SelectedSource { root: str, identity: navigation.sealed.PackageIdentity, summary: casc.package.Summary, files: Vec<casc.package.Artifact>, record: Vec<u8> }
+
+fn selected_source(root: str, file: PlanFile, path: str, most: u64) -> SelectedSource needs { std.os.Libc } fails { extractor.Error } {
+    let first = package(file.plan, root, .None, true)?
+    let look = Collected.new([path.clone()], [most])
+    let summary = casc.package.verify(root, .Some(first.context), casc.package.Limits { total_bytes: MAX_SOURCE_BYTES }, mut look) catch { e => fail no(e.code()) }
+    let record = look.take(0, "product_package_inventory")?
+    if summary != first || summary.context.plan_sha256 != file.sha256 { fail no(BAD_CONTEXT) }
+    let identity = navigation.sealed.PackageIdentity { context: summary.context, plan_sha256: file.sha256, files: summary.files, bytes: summary.bytes, inventory_sha256: summary.inventory_sha256, coverage_sha256: casc.sha256(record) }
+    let Collected { files, .. } = move look
+    SelectedSource { root: root.clone(), identity, summary, files: move files, record: move record }
+}
+
+fn fits(source: extractor.plan.Plan, v: u8, p: extractor.plan.Plan) -> bool { source.version() == v && source.build == 70450 && source.catalog == db2.catalog.Catalog.Build70450 && source.locale == p.locale }
+
+/// Checks navigation for one map against its terrain and geometry packages.
+pub fn selected_navigation(p: extractor.plan.Plan, given: str, expected: Option<casc.package.Context>, inputs: SelectedInputs) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    let map = selected_map(p)?
+    let terrain_plan = PlanFile.open(inputs.terrain_plan)?
+    let vmap_plan = PlanFile.open(inputs.vmap_plan)?
+    if !fits(terrain_plan.plan, 20, p) || !fits(vmap_plan.plan, 22, p) { fail no("product_navigation_input_profile") }
+    let terrain_root = without_links(inputs.terrain_package, false)?
+    let vmap_root = without_links(inputs.vmap_package, false)?
+    let _ = without_links(terrain_plan.path, true)?
+    let _ = without_links(vmap_plan.path, true)?
+    let output = output_folder(given)?
+    let all = [terrain_root.clone(), vmap_root.clone(), terrain_plan.path.clone(), vmap_plan.path.clone(), output.clone()]
+    for i in 0..all.len() { for j in 0..i { if overlap(all[i], all[j]) { fail no("product_navigation_path_overlap") } } }
+    let terrain = selected_source(terrain_root, terrain_plan, extractor.terrain.coverage_path(.Compatible), extractor.terrain.COVERAGE_BYTES)?
+    let terrain_facts = extractor.terrain.Coverage.parse(terrain.record, .None)?
+    if terrain_facts.context != terrain.summary.context { fail no("product_navigation_coverage") }
+    let vmap = selected_source(vmap_root, vmap_plan, extractor.geometry.coverage_path(22), MAX_GEOMETRY_RECORD)?
+    let vmap_facts = extractor.geometry.Coverage.parse(vmap.record, 22)?
+    if vmap_facts.context != vmap.summary.context { fail no("product_navigation_coverage") }
+    if terrain.summary.context.source_sha256 != vmap.summary.context.source_sha256 || terrain.summary.context.locale != p.locale || vmap.summary.context.locale != p.locale { fail no(BAD_CONTEXT) }
+    let out = selected_output(p, output, expected)?
+    if out.facts is .One(c) { check_binding(map, c.identity, terrain.identity, terrain_facts, vmap.identity, vmap_facts)? } else { fail no(BAD_CONTEXT) }
+    let budget: u64 = 0
+    if vmap_plan.plan.disk is .Some(d) { budget = d.output_bytes }
+    still_the_same(vmap_root, vmap.summary, vmap.files, casc.package.Limits { total_bytes: budget })?
+    still_the_same(terrain_root, terrain.summary, terrain.files, extractor.terrain.package_limits(20, .None))?
+    terrain_plan.verify()?
+    vmap_plan.verify()?
+    out.summary
+}
+
+/// What the output says about its sources is what the sources say themselves.
+fn check_binding(map: u32, s: navigation.sealed.SourceIdentity, terrain: navigation.sealed.PackageIdentity, t: extractor.terrain.Coverage, vmap: navigation.sealed.PackageIdentity, v: extractor.geometry.Coverage) fails { extractor.Error } {
+    let m = s.map
+    let of_terrain = t.map
+    let of_vmap = v.map
+    let same = s.selected_map == map && s.terrain == terrain && s.vmap == vmap
+    same = same && terrain.context.source_sha256 == s.current_source_sha256 && vmap.context.source_sha256 == s.current_source_sha256 && v.selected == .Some(map)
+    same = same && m.file_data_id == casc.collision.MAPS_ID && of_vmap.declared_bytes == m.declared_bytes && of_vmap.available_bytes == m.available_bytes && of_vmap.full == m.full_ckey_verified && of_vmap.encoded == m.encoded_key_authenticated
+    same = same && of_vmap.declared_rows == m.declared_direct_rows && of_vmap.declared_copies == m.declared_copy_pairs && of_vmap.rows == m.direct_rows && of_vmap.copies == m.copy_pairs && of_vmap.materialized == m.vmap_materialized_rows && of_vmap.sections.len() == m.section_count
+    same = same && s.closure.len() == v.maps.len()
+    same = same && of_terrain.declared_bytes == m.declared_bytes && of_terrain.available_bytes == m.available_bytes && of_terrain.full_ckey_verified == m.full_ckey_verified && of_terrain.encoded_key_authenticated == m.encoded_key_authenticated
+    same = same && of_terrain.direct_rows == m.direct_rows && of_terrain.copy_records == m.copy_pairs && of_terrain.materialized_rows == m.terrain_materialized_rows && of_terrain.sections.len() == m.section_count
+    if !same { fail no(BAD_CONTEXT) }
+    let depths = navigation.sealed.closure_depths(s.closure) catch { e => fail no(e.code()) }
+    if !same_sections(of_vmap.sections, of_terrain.sections) { fail no("product_navigation_input_map_coverage") }
+    for i in 0..s.closure.len() {
+        let a = v.maps[i]
+        let b = s.closure[i]
+        let parent = if b.parent.is_some() { b.parent } else { b.cosmetic_parent }
+        if a.id != b.id || a.parent != parent || a.file != b.wdt_file_data_id || a.depth != depths[i] || a.is_parent != b.is_parent { fail no("product_navigation_input_vmap_coverage") }
+    }
+    for b in s.terrain_maps {
+        let good = false
+        for a in t.maps {
+            if a.map_id != b.id { continue }
+            good = a.wdt == casc.terrain.WdtDisposition.Loaded && a.known_present_tiles == .Some(b.known_present) && a.converted_tiles == b.converted && a.missing_root_adts == b.missing_root_adts
+            break
+        }
+        if !good { fail no("product_navigation_input_terrain_coverage") }
+    }
+    let liquid = false
+    for a in v.liquids {
+        if a.file != s.liquid.file_data_id { continue }
+        liquid = a.bytes == s.liquid.bytes && a.rows == s.liquid.direct_rows && a.copies == s.liquid.copy_pairs
+        break
+    }
+    if !liquid { fail no("product_navigation_liquid_type") }
+}
+
+// ---------------------------------------------------------------- compatible omissions
+
+fn inside(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+/// Checks that navigation leaves out exactly the maps without terrain, and
+/// gives the report.
+pub fn trinity_compat(terrain_plan: extractor.plan.Plan, terrain_package: str, source_plan: str, p: extractor.plan.Plan, navigation_package: str) -> str needs { std.os.Libc } fails { extractor.Error } {
+    if terrain_plan.version() != 51 || p.version() != 57 { fail no("product_trinity_compat_profiles") }
+    let of_terrain = package(terrain_plan, terrain_package, .None, true)?
+    let b = extractor.input.bytes(source_plan, extractor.MAX_PLAN_BYTES)?
+    let text = std.bytes.to_str(b) ?? fail no("product_plan_format")
+    let given = extractor.plan.parse(text)?
+    if given.version() != 51 || given.locale != p.locale { fail no(BAD_PLAN) }
+    let summary = available_navigation_links(p, terrain_package, source_plan, navigation_package, .None)?.summary
+    let terrain = extractor.terrain.Coverage.parse(extractor.input.bytes(inside(terrain_package, extractor.terrain.coverage_path(.Authenticated)), 16_777_216)?, .None)?
+    let own = extractor.input.bytes(inside(navigation_package, navigation.sealed.PATH_V57), navigation.sealed.MAX_V56)?
+    let record = navigation.sealed.Available.parse(own, false) catch { e => fail no(e.code()) }
+    if terrain.context != of_terrain.context || record.context != summary.context || record.source != of_terrain { fail no("product_trinity_compat_context") }
+    let absent: Set<u32> = Set.new()
+    for o in terrain.maps { if o.wdt == casc.terrain.WdtDisposition.Unavailable { absent.insert(o.map_id) } }
+    let planned: u64 = 0
+    let gone: u64 = 0
+    let same = true
+    for m in record.maps {
+        if m.state is .Planned { planned += 1 }
+        if m.state is .RootAbsent {
+            gone += 1
+            same = same && absent.contains(m.id)
+        }
+    }
+    if gone == 0 || !same || gone != absent.len() { fail no("product_trinity_compat_omissions") }
+    for m in record.maps {
+        if !(m.state is .RootAbsent) { continue }
+        let list = extractor.input.bytes(inside(terrain_package, extractor.terrain.list_path(m.id)), casc.terrain.LIST_BYTES)?
+        let empty = list.len() == casc.terrain.LIST_BYTES
+        for i in 12..list.len() { empty = empty && list[i] == '0' }
+        if !empty { fail no("product_trinity_compat_tilelist") }
+        if m.global.is_some() || !m.tiles.is_empty() || m.partial_triangulations != 0 || m.center_fallbacks != 0 || m.unset_height_samples != 0 { fail no("product_trinity_compat_navigation") }
+    }
+    "{\"contract\":\"forever-trinity-compat-v1\",\"status\":\"compatible-partial\",\"maps\":${record.maps.len()},\"planned\":$planned,\"root_absent\":$gone,\"full_world_complete\":false,\"runtime_accepted\":false,\"full_extractor_complete\":false,\"package\":${summary.json()}}"
+}

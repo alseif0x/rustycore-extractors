@@ -65,3 +65,15 @@ pub fn keys(path: str) -> SuppliedKeys needs { std.os.Libc } fails { extractor.E
     let keyring = casc.keys.Keyring.parse(b) catch { e => fail extractor.failure(e.code()) }
     SuppliedKeys { keyring: move keyring, source }
 }
+
+/// The hash of this very program, even when its file was replaced meanwhile.
+pub fn program() -> [u8; 32] needs { std.os.Libc } fails { extractor.Error } {
+    let bad = extractor.failure("product_binary_identity")
+    let f = std.os.open("/proc/self/exe", platform.files.O_CLOEXEC, 0) catch { _ => fail extractor.failure("product_binary_identity") }
+    defer std.os.close(move f) catch { _ => {} }
+    let size = (platform.files.held(f) catch { _ => fail extractor.failure("product_binary_identity") }).size()
+    if size > extractor.MAX_BINARY_BYTES { fail bad }
+    let b = read(f, size + 1) catch { _ => fail extractor.failure("product_binary_identity") }
+    if b.len() != size { fail bad }
+    casc.sha256(b)
+}

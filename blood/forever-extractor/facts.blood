@@ -385,7 +385,8 @@ pub fn package(p: extractor.plan.Plan, output: str, expected: Option<casc.packag
     let v = p.version()
     if v == 14 || v == 15 || v == 18 { return compatible(p, output, expected)? }
     if v == 22 || between(v, 28, 51) { return geometry(p, output, expected)? }
-    if v == 23 || between(v, 52, 57) || v == 63 { fail no("blood_port_pending") }
+    if v == 23 { return selected_output(p, output, expected)?.summary }
+    if extractor.plan.is_available_navigation(v) { return navigation_output(p, output, expected)?.summary }
     let summary = general(p, output, expected, links)?
     if v == 62 {
         // The general check leaves out what only the geometry's own check knows.

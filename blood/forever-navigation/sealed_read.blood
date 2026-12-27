@@ -182,7 +182,7 @@ fn height(b: [u8], at: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(b, at))
 
 /// The path from the root, without links.
 fn absolute(path: str) -> str needs { std.os.Libc } fails { Error } {
-    let whole = if path.starts_with("/") { path.clone() } else { "${casc.output.canonical(".") catch { _ => fail .Path }}/$path" }
+    let whole = casc.output.from_here(path) catch { _ => fail .Path }
     if whole.len() > 4096 { fail .Path }
     for p in whole.split("/") { if p == ".." { fail .Path } }
     // The last one is the whole path without needless slashes and dots.

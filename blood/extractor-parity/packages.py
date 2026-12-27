@@ -47,7 +47,7 @@ from worlds import *
 G = load('geometry', 'extractor-parity/geometry.py')
 POOL = Path(sys.argv[4]); COUNT = int(sys.argv[2]); M64 = (1 << 64) - 1
 sha = lambda b: hashlib.sha256(b).hexdigest()
-SOUND = False
+SOUND = False; SOUNDNESS = .5; LAST = {}; FIVE_DIGITS = True; AGREEING = False
 def chance(p): return R.random() * 100 < p and not (SOUND and p < 5)  # Half of the packages have nothing spoilt.
 KINDS = ['db2', 'gt', 'cameras', 'maps', 'vmaps', 'mmaps']
 GAMES = dict(ArtifactKnowledgeMultiplier=1, ArtifactLevelXP=2, BarberShopCostBase=1, BaseMp=15, BaseProfessionRatings=0, BattlePetTypeDamageMod=0, BattlePetXP=2, CombatRatings=32, CombatRatingsMultByILvl=4, HonorLevel=0, HpPerSta=1, ItemLevelByLevel=1, ItemLevelSquish=0, ItemSocketCostPerLevel=1, NPCManaCostScaler=1, ProfessionRatings=0, SandboxScaling=0, SpellScaling=24, StaminaMultByILvl=4, xp=5)
@@ -100,7 +100,7 @@ def global_file(map_id, links):
 
 def one():
     global SOUND
-    SOUND = R.random() < .5
+    SOUND = R.random() < SOUNDNESS
     v = R.choice(VERSIONS); text = R.choice(sorted((POOL / 'plans').glob(f'{v}.*'))).read_text(); lines = [l.split('\t') for l in text.splitlines()]
     field = {l[0]: l[1:] for l in lines}; build = int(field['build'][0]); locale = field['locale'][0]
     cat = {'pinned-metadata-v1': 0}.get(field.get('schema-catalog', ['pinned-metadata-v1'])[0]); cat = int(re.sub(r'.*?-(\d+)-v1', r'\1', field['schema-catalog'][0])) if cat is None else 0; cat = {0: 0, 70205: 1, 70338: 2, 70374: 3, 70425: 4, 70450: 5, 70862: 6}[cat]
@@ -117,7 +117,7 @@ def one():
         if chance(50): parent[chain[-1]] = i; chain.append(i)
     node = {}
     if old or new:
-        world = G.World(R.choice(sorted((POOL / 'worlds').iterdir()))); size = len(world.parent); j = R.randrange(size); others = [i for i in (0, 1, 3, 13, 44, 369, 571, 777, 12345) if i != chosen]
+        world = G.World(R.choice(sorted((POOL / 'worlds').iterdir()))); size = len(world.parent); j = R.randrange(size); others = [i for i in (0, 1, 3, 13, 44, 369, 571, 777, 12345 if FIVE_DIGITS else 9999) if i != chosen]
         ids = R.sample(others, size)
         if chosen is not None: ids[j] = chosen
         node = {i: k for k, i in enumerate(ids)}; parent = {i: ids[world.parent[k]] if world.parent[k] >= 0 else -1 for i, k in node.items()}
@@ -180,7 +180,7 @@ def one():
         for i in found:
             tiles = [tile] if tile else R.sample([(1, 2), (3, 4), (63, 63), (0, 63), (0, 0)], R.choice([0, 0, 1, 1, 2])); made[i] = tiles; wdt = 'loaded'; missing = 0
             if available and v != 12:
-                if not tiles and chance(50): wdt = 'encrypted' if build > 70862 and chance(50) else 'unavailable'
+                if not tiles and chance(50) and not (AGREEING and i in parent.values()): wdt = 'encrypted' if build > 70862 and chance(50) else 'unavailable'
                 elif chance(30): missing = R.randrange(1, 9)
             for x, y in tiles:
                 b = read(f'maps/{build}/{R.randrange(6)}')
@@ -210,6 +210,8 @@ def one():
             for m in maps: m['listed'] = m['id'] in keep
         for m in maps:
             if (old or G.level(v) >= 3) and m['listed'] and (m['id'] not in parent.values() or chance(4)) and chance(25): m['present'] = False; m['encrypted'] = v == 62 and chance(50)
+            if AGREEING and v in (51, 62):  # Terrain and geometry miss the same maps.
+                q = next((o[1] for o in outcomes if o[0] == m['id']), 'loaded'); m['present'] = q == 'loaded'; m['encrypted'] = q == 'encrypted'
         inventory = []; used = set(); put = lambda path, b: inventory.append((path, b))
         for m in maps:
             if not m['listed'] or not m['present']: continue
@@ -253,7 +255,7 @@ def one():
         if not SOUND and chance(25): b = nudge(b)
         have = {p for p, _ in inventory}; files += [[4, p, b2] for p, b2 in inventory]; files.append([4, path, b])
         if proof is not None and v in (50, 51): files.append([4, 'vmaps/liquid-object-complete-source-v1.bin', nudge(proof) if chance(2) else proof])
-    R.shuffle(files); out = blob(plan) + blob(context) + P('<I', len(files))
+    LAST.update(locals()); R.shuffle(files); out = blob(plan) + blob(context) + P('<I', len(files))
     for k, p, b in files: out += P('<I', k) + blob(p) + blob(b)
     out += declared(global_sections) + P('<I', len(tables))
     for p, l in tables.items(): out += blob(p) + declared(l)

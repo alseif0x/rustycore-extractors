@@ -33,4 +33,8 @@ packages() {
 for s in 1 2 3 4; do packages "$s" > "$work/packages$s.txt" & pids+=($!); done
 for s in 5 6 7 8; do GEOMETRY=1 packages "$s" > "$work/packages$s.txt" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
-tail -qn1 "$work"/commands[1-4].txt "$work"/packages[1-8].txt
+pids=(); for s in 1 2 3 4; do  # Navigation is also made, by both programs under one name.
+  python3 "$here/navigation.py" "$s" "$((count / 20))" "$places/navigation$s" "$work/pool" "$reference" "$work/target/release/forever-extractor" "$work/forever-extractor" "$work/target/release/signed" > "$work/navigation$s.txt" & pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+tail -qn1 "$work"/commands[1-4].txt "$work"/packages[1-8].txt "$work"/navigation[1-4].txt

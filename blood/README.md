@@ -16,7 +16,7 @@ a new comparison run.
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
 | `forever-navigation` | `forever-navigation` | ported; synthetic comparison identical |
-| `forever-extractor` | `forever-extractor` | plans, options, reports and the checks of packages up to collision geometry ported; synthetic comparison identical; navigation checks and all runs pending |
+| `forever-extractor` | `forever-extractor` | plans, options, reports, all checks of packages and navigation for all available maps ported; synthetic comparison identical; every run that reads a client pending |
 
 ```bash
 cd blood && blood check && blood test && blood lint
@@ -24,7 +24,7 @@ terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
 navigation-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR
-extractor-parity/run.sh NEW_WORK_DIR
+extractor-parity/run.sh NEW_WORK_DIR   # PACKAGE_DIR for a place outside any Git checkout
 casc-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR   # the second outside any Git checkout
 casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 ```
@@ -42,6 +42,11 @@ again with room for only the fullest tile, and refuses a sound tree that needs
 more with `assembly_bih`. The port accepts it, and the comparison allows for it.
 
 The checks of collision geometry leave out the Rust crate's own count of its memory.
+
+Navigation is made from finished packages. The Rust crate keeps them locked while
+it works; the port checks them before and once more afterwards, so a package that
+changes for a moment and changes back would go unseen. The switches
+`RCE_V52_DEBUG` to `RCE_V57_DEBUG`, which print Rust values, have no counterpart.
 
 The comparison uses synthetic cases only. It does not establish extraction of
 a real client.

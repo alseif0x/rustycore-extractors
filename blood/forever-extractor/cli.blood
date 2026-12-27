@@ -96,18 +96,24 @@ fn check_pairs(command: str, p: extractor.plan.Plan, o: Options) fails { extract
 }
 
 /// Versions that make navigation for all available maps from a finished package.
-fn available_navigation(command: str, p: extractor.plan.Plan, o: Options) -> str needs { std.os.Libc } fails { extractor.Error } {
+fn available_navigation(command: str, p: extractor.plan.Plan, o: Options) -> str needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
     let about = extractor.report.available_navigation(p.version())
     if command == "inspect" && o.names.len() == 1 { return "{\"contract\":\"${p.contract()}\",\"status\":\"planned\",\"components\":32$about,\"full_extractor_complete\":false}" }
     let good = runs(command) || checks(command)
     for name in o.names { good = good && (is_one_of(name, ["--plan", "--output", "--expect-context"]) || (command != "verify" && (name == "--terrain-package" || name == "--terrain-plan"))) }
     if !good { fail no("product_usage") }
-    let _ = read_context(o)?
-    for name in ["--terrain-package", "--terrain-plan", "--output"] { if command != "verify" || name == "--output" { let _ = o.need(name, "product_navigation_inputs_required")? } }
-    fail no(PENDING)
+    let expected = read_context(o)?
+    let missing = "product_navigation_inputs_required"
+    let summary = if command == "verify" { extractor.verify.package(p, o.need("--output", missing)?, expected, false)? } else {
+        let source = o.need("--terrain-package", missing)?
+        let source_plan = o.need("--terrain-plan", missing)?
+        let output = o.need("--output", missing)?
+        if runs(command) { extractor.verify.make_available_navigation(p, source, source_plan, output, extractor.input.program()?, command == "resume")? } else { extractor.verify.available_navigation(p, source, source_plan, output, expected)? }
+    }
+    "{\"contract\":\"${p.contract()}\",\"status\":\"selected_producers_complete\",\"components\":32$about,\"full_extractor_complete\":false,\"package\":${summary.json()}}"
 }
 
-fn run(args: [str], mut contract: str) -> str needs { std.os.Libc } fails { extractor.Error } {
+fn run(args: [str], mut contract: str) -> str needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
     if args.is_empty() { fail no("product_usage") }
     let command = args[0].clone()
     let most: u64 = if takes_ids(command) { 137 } else { 16 }
@@ -116,9 +122,12 @@ fn run(args: [str], mut contract: str) -> str needs { std.os.Libc } fails { extr
     if command == "verify-trinity-compat" {
         contract = "forever-trinity-compat-v1"
         if o.names.len() != 4 { fail no("product_navigation_inputs_required") }
-        let _ = read_plan(o.need("--terrain-plan", "product_usage")?)?
-        let _ = read_plan(o.need("--navigation-plan", "product_usage")?)?
-        fail no(PENDING)
+        let source_plan = o.need("--terrain-plan", "product_usage")?
+        let (terrain, _) = read_plan(source_plan)?
+        let (p, _) = read_plan(o.need("--navigation-plan", "product_usage")?)?
+        terrain.validate()?
+        p.validate()?
+        return extractor.verify.trinity_compat(terrain, o.need("--terrain-package", "product_usage")?, source_plan, p, o.need("--navigation-package", "product_usage")?)?
     }
     let (p, plan_sha256) = read_plan(o.need("--plan", "product_usage")?)?
     contract = p.contract()
@@ -141,7 +150,11 @@ fn run(args: [str], mut contract: str) -> str needs { std.os.Libc } fails { extr
     if checks(command) {
         let expected = read_context(o)?
         let links = command == "verify-links"
-        let summary = extractor.verify.package(p, o.need("--output", "product_usage")?, expected, links)?
+        let output = o.need("--output", "product_usage")?
+        let summary = if v == 23 && links {
+            let given = extractor.verify.SelectedInputs { terrain_package: o.need("--terrain-package", "product_usage")?, terrain_plan: o.need("--terrain-plan", "product_usage")?, vmap_package: o.need("--vmap-package", "product_usage")?, vmap_plan: o.need("--vmap-plan", "product_usage")? }
+            extractor.verify.selected_navigation(p, output, expected, given)?
+        } else { extractor.verify.package(p, output, expected, links)? }
         return extractor.report.verified(p, links, summary)
     }
     fail no(PENDING)
@@ -160,7 +173,7 @@ fn help() -> str {
     out
 }
 
-pub fn answer(args: [str]) -> Answer needs { std.os.Libc } {
+pub fn answer(args: [str]) -> Answer needs { std.os.Libc, vmap.Libm } {
     if args.len() == 1 && args[0] == "--help" { return Answer { text: help(), exit: 0 } }
     let contract = extractor.CONTRACT
     match move (try run(args, mut contract)) {

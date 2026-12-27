@@ -39,11 +39,24 @@ pub fn canonical(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } 
     let f = std.os.open(path, O_PATH | platform.files.O_CLOEXEC, 0)?
     defer std.os.close(move f) catch { _ => {} }
     let raw = f.borrow().raw_fd()
-    let dir = std.os.DirFd.open_dir("/proc/self/fd")?
+    target_of("fd/$raw")?
+}
+
+/// Where a link of this very process leads.
+fn target_of(name: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir("/proc/self")?
     defer dir.close_quiet()
     let b = Vec.filled<u8>(4096, 0)
-    let n = std.os.readlinkat(dir, "$raw", mut b)?
+    let n = std.os.readlinkat(dir, name, mut b)?
     std.bytes.to_str(b[0..n]) ?? fail std.os.Errno { code: 84 }
+}
+
+/// The path from the root; unlike `canonical` this needs no right to search
+/// the current folder.
+pub fn from_here(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if path.starts_with("/") { return path.clone() }
+    let here = target_of("cwd")?
+    if here == "/" { "/$path" } else { "$here/$path" }
 }
 
 /// `path` is `folder` or lies inside it. Both are canonical.

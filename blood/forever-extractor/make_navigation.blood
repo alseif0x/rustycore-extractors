@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/navigation_v23.rs, driver/navigation_v23/v52.rs to v57.rs).
+/// Makes navigation from finished packages, map by map.
+namespace extractor.verify
+
+/// Writes the files of one map as they come, and notes them in its record.
+fn put_event(mut m: navigation.sealed.MapCoverage, mut run: casc.package.Run, e: navigation.run.Event) needs { std.os.Libc } fails { extractor.Error } {
+    let wrong = "product_navigation_output"
+    match e {
+        .Global(id, b) => {
+            if m.global.is_some() || !m.tiles.is_empty() || id != m.id { fail no(wrong) }
+            let g = navigation.mmap.parse_global(b, id, navigation.mmap.Limits {}) catch { x => fail no(x.code()) }
+            if !g.sources.is_empty() { fail no("product_navigation_offmesh") }
+            let _ = run.put(.Navigation, navigation.mmap.global_path(id), b) catch { x => fail no(x.code()) }
+            m.global = .Some(navigation.sealed.TileOutput { tile: navigation.tilebuilder.Coordinate { row: 0, column: 0 }, written: true, bytes: b.len(), sha256: casc.sha256(b) })
+        }
+        .Tile(id, tile, o) => {
+            if m.global.is_none() || id != m.id || m.tiles.len() >= 4096 { fail no(wrong) }
+            m.partial_triangulations += o.statistics.builder.losses.partial_triangulations
+            m.center_fallbacks += o.statistics.builder.losses.center_fallbacks
+            m.unset_height_samples += o.statistics.builder.losses.unset_height_samples
+            if o.empty.is_some() {
+                m.tiles.push(navigation.sealed.TileOutput { tile, written: false, bytes: 0, sha256: [0; 32] })
+                return
+            }
+            let _ = navigation.mmap.parse_tile(o.bytes, navigation.mmap.Limits {}) catch { x => fail no(x.code()) }
+            let name = navigation.mmap.tile_path(id, tile.row, tile.column) catch { x => fail no(x.code()) }
+            let _ = run.put(.Navigation, name, o.bytes) catch { x => fail no(x.code()) }
+            m.tiles.push(navigation.sealed.TileOutput { tile, written: true, bytes: o.bytes.len(), sha256: casc.sha256(o.bytes) })
+        }
+    }
+}
+
+fn open_run(output: str, c: casc.package.Context, protected: [str], l: casc.package.Limits, resume: bool) -> casc.package.Run needs { std.os.Libc } fails { extractor.Error } {
+    if resume { casc.package.Run.resume(output, c, protected, l) catch { e => fail no(e.code()) } } else { casc.package.Run.create(output, c, protected, l) catch { e => fail no(e.code()) } }
+}
+
+fn profile_of(r: navigation.sealed.Revision) -> navigation.run.Profile { match r { .V52 => .V52, .V53 => .V53, .V54 => .V54, .V55 => .V55, .V56 => .V56, .V57 | .V63 => .V57 } }
+
+/// Every tile of one map. What it takes is gone from the limits.
+fn make_map(mut run: casc.package.Run, mut p: navigation.folders.Package, types: navigation.models.LiquidTypes, mut m: navigation.sealed.MapCoverage, mut l: navigation.run.Chosen) -> navigation.run.Tour needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let t = navigation.run.start_chosen(mut p, [], navigation.run.Options { selection: .One(m.id) }, l) catch { e => fail no(e.code()) }
+    while true {
+        let next = t.next(mut p, types, []) catch { e => fail no(e.code()) }
+        let .Some(e) = move next else { break }
+        put_event(mut m, mut run, e)?
+    }
+    l.run.output_bytes -= t.progress.output_bytes
+    l.builder_work -= t.builder_work
+    l.save_work -= t.save_work
+    t
+}
+
+/// Every map that has something to walk on, and then the record.
+fn make_maps(mut run: casc.package.Run, s: NavigationSource, revision: navigation.sealed.Revision, c: casc.package.Context, move maps: Vec<navigation.sealed.MapCoverage>, move l: navigation.run.Chosen) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let record = navigation.sealed.Available { revision, context: c, source: s.summary, maps: [], builder: 0, save: 0 }
+    for i in 0..maps.len() {
+        let m = maps[i].clone()
+        if m.state is .Planned {
+            let p = s.open(m.id)?
+            let done = try make_map(mut run, mut p, s.liquids, mut m, mut l)
+            p.close()
+            let t = done?
+            record.builder += t.builder_work
+            record.save += t.save_work
+        }
+        record.maps.push(move m)
+    }
+    let b = record.render() catch { e => fail no(e.code()) }
+    let _ = run.put(.Navigation, revision.path(), b.view_of()) catch { e => fail no(e.code()) }
+}
+
+/// Makes navigation for all available maps; `resume` goes on with an earlier try.
+pub fn make_available_navigation(p: extractor.plan.Plan, source: str, source_plan: str, given: str, producer: [u8; 32], resume: bool) -> casc.package.Summary needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let root = without_links(source, false)?
+    let file = PlanFile.open(source_plan)?
+    let output = output_folder(given)?
+    if overlap(root, output) || overlap(file.path, output) || overlap(root, file.path) { fail no("product_navigation_path_overlap") }
+    let s = navigation_source(root, file, p)?
+    let maps = s.inventory()?
+    let tiles: u64 = 0
+    for m in maps { tiles += m.planned.len() }
+    let revision = if navigation_record(p.version()) is .Some(r) { r } else { navigation.sealed.Revision.for_build(p.build) catch { e => fail no(e.code()) } }
+    let l = navigation.run.Chosen.later(profile_of(revision), maps.len(), tiles) catch { e => fail no(e.code()) }
+    let c = casc.package.Context { build: p.build, locale: p.locale, components: 32, source_sha256: revision.identity(s.summary), plan_sha256: casc.sha256(std.bytes.of_str(p.render())), producer_sha256: producer }
+    let protected = [root.clone(), file.path.clone()]
+    let run = open_run(output, c, protected, navigation_limits(), resume)?
+    finish_maps(mut run, s, file, revision, c, move maps, move l) catch { e => {
+        run.close()
+        fail e
+    } }
+    run.finish() catch { e => fail no(e.code()) }
+}
+
+fn finish_maps(mut run: casc.package.Run, s: NavigationSource, file: PlanFile, revision: navigation.sealed.Revision, c: casc.package.Context, move maps: Vec<navigation.sealed.MapCoverage>, move l: navigation.run.Chosen) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    make_maps(mut run, s, revision, c, move maps, move l)?
+    still_the_same(s.root, s.summary, s.files, s.limits)?
+    file.verify()?
+    run.finish_component(.Navigation) catch { e => fail no(e.code()) }
+}

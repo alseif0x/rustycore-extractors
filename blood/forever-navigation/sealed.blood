@@ -496,13 +496,18 @@ pub struct MapCoverage {
 
 /// The versions of this file. 63 is 57 for later builds.
 @derive(Copy, Eq)
-pub enum Revision { V56, V57, V63 }
+pub enum Revision { V52, V53, V54, V55, V56, V57, V63 }
 
-pub fn Revision.version(r: Revision) -> u32 { match r { .V56 => 56, .V57 => 57, .V63 => 63 } }
-pub fn Revision.path(r: Revision) -> str { match r { .V56 => PATH_V56, .V57 => PATH_V57, .V63 => PATH_V63 } }
+pub fn Revision.version(r: Revision) -> u32 { match r { .V52 => 52, .V53 => 53, .V54 => 54, .V55 => 55, .V56 => 56, .V57 => 57, .V63 => 63 } }
+pub fn Revision.path(r: Revision) -> str { "mmaps/available-navigation-v${r.version()}.tsv" }
+fn Revision.profile(r: Revision) -> navigation.run.Profile { match r { .V52 => .V52, .V53 => .V53, .V54 => .V54, .V55 => .V55, .V56 => .V56, _ => .V57 } }
+/// The counts of tiles with a repaired shape; each came with a later version.
+fn Revision.has_partials(r: Revision) -> bool { r.version() >= 53 }
+fn Revision.has_fallbacks(r: Revision) -> bool { r.version() >= 55 }
+fn Revision.has_unset(r: Revision) -> bool { r.version() >= 56 }
 /// What the package that served as input must hold.
 pub fn Revision.source_components(r: Revision) -> u8 { if r is .V63 { 31 } else { 25 } }
-fn Revision.domain(r: Revision) -> str { match r { .V56 => "rustycore-navigation-v56-sealed-v51", .V57 => "rustycore-navigation-v57-sealed-v51", .V63 => "rustycore-navigation-v63-sealed-v62" } }
+fn Revision.domain(r: Revision) -> str { "rustycore-navigation-v${r.version()}-sealed-v${if r is .V63 { "62" } else { "51" }}" }
 
 pub fn Revision.for_build(build: u32) -> Revision fails { Error } {
     if build == 70450 { .V57 } else if casc.admission.is_schema_bound_build(build) { .V63 } else { fail .Coverage }
@@ -523,7 +528,9 @@ pub fn Available.render(c: Available) -> std.bytes.Bytes fails { Error } {
         o.push_str("map\t${m.id}\t${m.root}\t${m.state.name()}\t${m.planned.len()}\n")
         if m.global is .Some(g) { o.push_str("global\t${g.bytes}\t${casc.hex(g.sha256)}\n") }
         for t in m.tiles { o.push_str("tile\t${t.tile.row}\t${t.tile.column}\t${t.written}\t${t.bytes}\t${casc.hex(t.sha256)}\n") }
-        o.push_str("partials\t${m.partial_triangulations}\ncenter-fallbacks\t${m.center_fallbacks}\nunset-heights\t${m.unset_height_samples}\n")
+        if c.revision.has_partials() { o.push_str("partials\t${m.partial_triangulations}\n") }
+        if c.revision.has_fallbacks() { o.push_str("center-fallbacks\t${m.center_fallbacks}\n") }
+        if c.revision.has_unset() { o.push_str("unset-heights\t${m.unset_height_samples}\n") }
     }
     o.push_str("work\t${c.builder}\t${c.save}\n")
     if o.len() > MAX_V56 { fail .CoverageLimit }
@@ -541,8 +548,8 @@ pub fn Available.validate(c: Available) fails { Error } {
         for t in m.tiles { bytes = sum(bytes, t.bytes) catch { _ => fail .CoverageLimit } }
     }
     if bytes > MAX_OUTPUT_BYTES || c.maps.len() * 256 + tiles * 128 + 4096 > MAX_V56 { fail .CoverageLimit }
-    let old = c.revision is .V56
-    let limits = navigation.run.Chosen.later(if old { .V56 } else { .V57 }, c.maps.len(), tiles) catch { e => fail .Run(e) }
+    let old = c.revision.version() < 57
+    let limits = navigation.run.Chosen.later(c.revision.profile(), c.maps.len(), tiles) catch { e => fail .Run(e) }
     if old && c.context.build != 70450 { fail .Coverage }
     if !old && Revision.for_build(c.context.build)? != c.revision { fail .Coverage }
     if c.context.components != 32 || c.source.context.build != c.context.build || c.source.context.components != c.revision.source_components() || c.source.context.locale != c.context.locale || c.context.source_sha256 != c.revision.identity(c.source) { fail .Coverage }
@@ -561,14 +568,18 @@ fn MapCoverage.is_sound(m: MapCoverage, r: Revision) -> bool {
 }
 
 /// Reads version 56, or 57 and 63.
-pub fn Available.parse(b: [u8], old: bool) -> Available fails { Error } {
-    if b.len() > MAX_V56 || !is_ascii(b) { fail .CoverageLimit }
+pub fn Available.parse(b: [u8], old: bool) -> Available fails { Error } { Available.read(b, if old { .Some(.V56) } else { .None })? }
+
+/// Reads one version, or without it 57 or 63, whichever the build has.
+pub fn Available.read(b: [u8], only: Option<Revision>) -> Available fails { Error } {
+    // Before version 56 a strange letter is a fault of its own line.
+    if b.len() > MAX_V56 || ((only ?? Revision.V57).has_unset() && !is_ascii(b)) { fail .CoverageLimit }
     let t = std.bytes.to_str(b) ?? fail .Coverage
     let at: u64 = 0
     let .Some(first) = line(t, mut at) else { fail .Coverage }
-    if old && first != "navigation-coverage\t56" { fail .Coverage }
+    if only is .Some(r) { if first != "navigation-coverage\t${r.version()}" { fail .Coverage } }
     let c = context(words(t, mut at, "context", 1)?[0])?
-    let revision = if old { Revision.V56 } else { Revision.for_build(c.build)? }
+    let revision = only ?? Revision.for_build(c.build)?
     if first != "navigation-coverage\t${revision.version()}" { fail .Coverage }
     let from = context(words(t, mut at, "source-context", 1)?[0])?
     let w = words(t, mut at, "source", 3)?
@@ -577,7 +588,7 @@ pub fn Available.parse(b: [u8], old: bool) -> Available fails { Error } {
     let total: u64 = 0
     while follows(t, at, "map\t") {
         if maps.len() >= MAX_MAPS { fail .CoverageLimit }
-        maps.push(read_map(t, mut at, old, mut total)?)
+        maps.push(read_map(t, mut at, revision, mut total)?)
     }
     let e = words(t, mut at, "work", 2)?
     let out = Available { revision, context: c, source, maps: move maps, builder: loose(e[0], u64.MAX)?, save: loose(e[1], u64.MAX)? }
@@ -585,11 +596,11 @@ pub fn Available.parse(b: [u8], old: bool) -> Available fails { Error } {
     out
 }
 
-fn read_map(t: str, mut at: u64, old: bool, mut total: u64) -> MapCoverage fails { Error } {
+fn read_map(t: str, mut at: u64, r: Revision, mut total: u64) -> MapCoverage fails { Error } {
     let w = words(t, mut at, "map", 4)?
     let id = loose(w[0], u32.MAX.to_u64())?.to_u32()
     let root = loose(w[1], u32.MAX.to_u64())?.to_u32()
-    let state: State = if w[2] == "planned" { .Planned } else if w[2] == "empty" { .Empty } else if w[2] == "root-absent" { .RootAbsent } else if w[2] == "wdt-encrypted" && !old { .WdtEncrypted } else { fail .Coverage }
+    let state: State = if w[2] == "planned" { .Planned } else if w[2] == "empty" { .Empty } else if w[2] == "root-absent" { .RootAbsent } else if w[2] == "wdt-encrypted" && r.version() >= 57 { .WdtEncrypted } else { fail .Coverage }
     let count = loose(w[3], u64.MAX)?
     if count > 4096 || total + count > MAX_TILES { fail .CoverageLimit }
     total += count
@@ -604,8 +615,8 @@ fn read_map(t: str, mut at: u64, old: bool, mut total: u64) -> MapCoverage fails
         m.planned.push(tile)
         m.tiles.push(TileOutput { tile, written: flag(f[2])?, bytes: loose(f[3], u64.MAX)?, sha256: hash(f[4])? })
     }
-    m.partial_triangulations = loose(words(t, mut at, "partials", 1)?[0], u64.MAX)?
-    m.center_fallbacks = loose(words(t, mut at, "center-fallbacks", 1)?[0], u64.MAX)?
-    m.unset_height_samples = loose(words(t, mut at, "unset-heights", 1)?[0], u64.MAX)?
+    if r.has_partials() { m.partial_triangulations = loose(words(t, mut at, "partials", 1)?[0], u64.MAX)? }
+    if r.has_fallbacks() { m.center_fallbacks = loose(words(t, mut at, "center-fallbacks", 1)?[0], u64.MAX)? }
+    if r.has_unset() { m.unset_height_samples = loose(words(t, mut at, "unset-heights", 1)?[0], u64.MAX)? }
     m
 }
