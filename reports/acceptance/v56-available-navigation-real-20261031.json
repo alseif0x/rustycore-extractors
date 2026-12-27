@@ -1,0 +1,59 @@
+{
+  "accepted_prefix": false,
+  "binary_sha256": "3c5dc57054c5d538c4057af07645ad64a877c68db577c61c53932abe03a0b681",
+  "bytes": 1589926833,
+  "coverage_sha256": "15b9c474ed630d406a4198d3fa281b87eb64f6c6e1e73f19b9a53765c22960f9",
+  "cpu_time_ns": null,
+  "files": 3137,
+  "full_extractor_complete": false,
+  "full_world_complete": false,
+  "inventory_sha256": "722b10264ae1969dcf35198b253166376fb80ca72ae94bd2fc8b0713f817fd22",
+  "manifest_sha256": "91e63500b41c2598d6ae60845ee1f2254ec235b2351118c61c8a8e4fa4139cd8",
+  "memory_peak_bytes": null,
+  "navigation_scope_complete": true,
+  "network_attempted": false,
+  "notes": "Bounded v56 MMap acceptance from the sealed v51 esES package. Native partial triangulations are preserved and counted. No client reacquisition, complete extractor, whole-client coverage, native parity or RustyCore runtime acceptance is claimed.",
+  "outcomes": {
+    "bytes": 1589588416,
+    "detail_center_fallbacks": 0,
+    "empty": 0,
+    "maps": 71,
+    "maps_with_detail_center_fallbacks": 0,
+    "maps_with_partial_triangulations": 7,
+    "maps_with_unset_height_samples": 1,
+    "partial_triangulations": 21,
+    "planned": 69,
+    "root_absent": 2,
+    "tiles": 3722,
+    "unset_height_samples": 4,
+    "written": 3067
+  },
+  "profile": "forever-product-v56",
+  "real_acceptance_gate": true,
+  "run_id": "v56-available-navigation-esES-20261030T233828Z",
+  "runtime_accepted": false,
+  "schema": "forever-redacted-navigation-acceptance-v1",
+  "source": {
+    "components": 25,
+    "inventory_sha256": "7d1eb897fca3a1699e7fcaf007db2cc7abdb5b2558d7206bff14f1d789981fff",
+    "profile": "forever-product-v51",
+    "reacquired": false,
+    "unchanged": true
+  },
+  "status": "passed",
+  "target_status": "accepted-available-navigation-v56",
+  "verification": {
+    "fresh_equals_independent_audit": true,
+    "independent_artifact_rehash": {
+      "all_hashes_matched": true,
+      "files": 3137
+    },
+    "inspect": true,
+    "verify": true,
+    "verify_links": true
+  },
+  "work": {
+    "builder": 3609235832595,
+    "save": 174709374
+  }
+}

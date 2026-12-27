@@ -1,0 +1,41 @@
+{
+  "schema": "forever-redacted-rustycore-navigation57-acceptance-v1",
+  "profile": "forever-product-v57",
+  "status": "passed",
+  "scope": "bounded-real-native-worker-lifecycle-and-detour-query",
+  "package": {
+    "files": 3137,
+    "inventory_sha256": "7bf0f9ae9c4d642375cfb37a5cfcd2ebe7d5e18e0e0a17947b44ce5cbd1a1dd2",
+    "reacquired": false,
+    "modified": false
+  },
+  "real_worker": {
+    "map": 0,
+    "tile": {
+      "row": 20,
+      "column": 35
+    },
+    "native_loaded": 1,
+    "native_unloaded": 1,
+    "query_status": 1073741824,
+    "path_polys": 2,
+    "final_loaded_tiles": 0,
+    "final_instance_queries": 0
+  },
+  "validation": {
+    "public_worker_tests": 11,
+    "runtime_admission_tests": 2,
+    "real_call_wall_seconds": 75.589,
+    "binary_sha256": "517fc7fbb9f5eb3907f1a84b005a5a9f56482c01373249b23796c7334219d4ba"
+  },
+  "network_attempted": false,
+  "offline": true,
+  "bounded_native_worker_accepted": true,
+  "available_world_pathfinding_accepted": false,
+  "server_runtime_accepted": false,
+  "gameplay_accepted": false,
+  "full_world_complete": false,
+  "full_extractor_complete": false,
+  "accepted_prefix": false,
+  "release_authorized": false
+}

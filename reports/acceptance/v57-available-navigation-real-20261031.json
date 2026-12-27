@@ -1,0 +1,64 @@
+{
+  "accepted_prefix": false,
+  "binary_sha256": "08654fa118024e25a3cbc3c5d95f05d509a09e8d0c7a2e5cdc4b89aed6fdb836",
+  "bytes": 1589926833,
+  "coverage_sha256": "ef33949b4d807dda2d17745244dac5ebea25d49f51d9407307d0b9f0575017d3",
+  "cpu_time_ns": null,
+  "files": 3137,
+  "full_extractor_complete": false,
+  "full_world_complete": false,
+  "inventory_sha256": "7bf0f9ae9c4d642375cfb37a5cfcd2ebe7d5e18e0e0a17947b44ce5cbd1a1dd2",
+  "manifest_sha256": "aaf3027f1121bb1353213e02f2ce1fefc2d64c28c19b1a89a495fadaf459217c",
+  "memory_peak_bytes": null,
+  "navigation_scope_complete": true,
+  "network_attempted": false,
+  "notes": "Bounded v57 MMap acceptance from the sealed v51 esES package. Native partial triangulations are preserved and counted. No client reacquisition, complete extractor, whole-client coverage, native parity or RustyCore runtime acceptance is claimed.",
+  "outcomes": {
+    "bytes": 1589588416,
+    "detail_center_fallbacks": 0,
+    "empty": 0,
+    "maps": 71,
+    "maps_with_detail_center_fallbacks": 0,
+    "maps_with_partial_triangulations": 7,
+    "maps_with_unset_height_samples": 1,
+    "partial_triangulations": 21,
+    "planned": 69,
+    "root_absent": 2,
+    "tiles": 3722,
+    "unset_height_samples": 4,
+    "written": 3067
+  },
+  "profile": "forever-product-v57",
+  "real_acceptance_gate": true,
+  "run_id": "v57-available-navigation-esES-20261031T123222Z",
+  "runtime_accepted": false,
+  "schema": "forever-redacted-navigation-acceptance-v1",
+  "source": {
+    "components": 25,
+    "inventory_sha256": "7d1eb897fca3a1699e7fcaf007db2cc7abdb5b2558d7206bff14f1d789981fff",
+    "profile": "forever-product-v51",
+    "reacquired": false,
+    "unchanged": true
+  },
+  "status": "passed",
+  "target_status": "accepted-available-navigation-v57",
+  "verification": {
+    "fresh_equals_independent_audit": true,
+    "independent_artifact_rehash": {
+      "all_hashes_matched": true,
+      "files": 3137
+    },
+    "inspect": true,
+    "verify": true,
+    "verify_links": true,
+    "vertical_bounds": {
+      "invalid": 0,
+      "report_sha256": "16c56fbd9e0473349bd5ed7d81911b74ff27a24c646b6e964928dbfc051f2e18",
+      "tiles": 3067
+    }
+  },
+  "work": {
+    "builder": 3609235832595,
+    "save": 174709374
+  }
+}

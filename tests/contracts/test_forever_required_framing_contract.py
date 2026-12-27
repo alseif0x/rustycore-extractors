@@ -9,7 +9,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PROFILE = 'forever-seven-crate-linux-product-db2-gt-cameras-available-navigation57-consumer-source-v15'
+PROFILE = 'forever-seven-crate-linux-product-later-builds63-navigation-consumer-source-v16'
 HISTORICAL_PROFILE = 'forever-seven-crate-windows-navigation-readers-source-v7'
 
 

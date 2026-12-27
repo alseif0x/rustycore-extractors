@@ -1,0 +1,35 @@
+{
+  "schema": "forever-redacted-trinity-compatibility-acceptance-v1",
+  "contract": "forever-trinity-compat-v1",
+  "status": "passed",
+  "target_status": "compatible-partial",
+  "maps": 71,
+  "planned": 69,
+  "root_absent": 2,
+  "verification": {
+    "terrain_verify_links": true,
+    "navigation_verify_links": true,
+    "omission_sets_match": true,
+    "empty_tilelists": 2,
+    "unexpected_globals": 0,
+    "unexpected_tiles": 0,
+    "files": 3137,
+    "bytes": 1589926833,
+    "inventory_sha256": "7bf0f9ae9c4d642375cfb37a5cfcd2ebe7d5e18e0e0a17947b44ce5cbd1a1dd2"
+  },
+  "wall_seconds": 567.564,
+  "network_attempted": false,
+  "output_bytes_modified": false,
+  "reextraction": false,
+  "binary_sha256": "6ff7f913809b78cc0f49d2178effd3bb8bec2008ba26fef5f283a39cc1fd3d3d",
+  "retained_failures": [
+    "the 30-minute debug verification timed out without an error and was not accepted",
+    "the first release invocation passed the navigation PLAN as the source PLAN and was rejected; the corrected invocation uses the v51 PLAN for both source checks"
+  ],
+  "compatible_partial": true,
+  "full_world_complete": false,
+  "runtime_accepted": false,
+  "full_extractor_complete": false,
+  "release_authorized": false,
+  "publication_authorized": false
+}

@@ -1,0 +1,71 @@
+{
+  "available_world_native_query_accepted": true,
+  "cross_tile_binary_sha256": "9922cccd9e015a97e77e963118e7ddc40d66e3ee82bd75c7590a7295fd78304f",
+  "cross_tile_census": "only these three planned maps have zero internal polygon links; each uses four tiles and external links",
+  "cross_tile_maps": [
+    25,
+    29,
+    42
+  ],
+  "every_tile_query_accepted": false,
+  "final_instance_queries": 0,
+  "final_loaded_tiles": 0,
+  "full_extractor_complete": false,
+  "full_world_complete": false,
+  "gameplay_accepted": false,
+  "internal_binary_sha256": "3861fa1b53d73cd428c34564b1314299cab5c8f2f546e1990e3dc2d367d2d428",
+  "maps_completed": 69,
+  "maps_planned": 69,
+  "maximum_path_polys": 2,
+  "minimum_path_polys": 2,
+  "native_queries_passed": 69,
+  "native_tiles_loaded": 78,
+  "native_tiles_unloaded": 78,
+  "network_attempted": false,
+  "package_inventory_sha256": "7bf0f9ae9c4d642375cfb37a5cfcd2ebe7d5e18e0e0a17947b44ce5cbd1a1dd2",
+  "profile": "forever-product-v57",
+  "release_authorized": false,
+  "retained_harness_failures": [
+    "initial internal-pair selection rejected maps 25 and 29 before the external-link census",
+    "resumed internal-pair selection rejected map 42; the complete census found no further cross-tile-only maps",
+    "initial harness lockfile and error-conversion compile defects were corrected without changing extractor or package bytes"
+  ],
+  "root_absent_maps": 2,
+  "schema": "forever-redacted-rustycore-navigation57-world-acceptance-v1",
+  "scope": "all-available-planned-maps-one-real-native-detour-query-per-map",
+  "server_runtime_accepted": false,
+  "shards": [
+    {
+      "exit": 0,
+      "maps": 18,
+      "name": "internal-0",
+      "network_attempted": false
+    },
+    {
+      "exit": 0,
+      "maps": 17,
+      "name": "internal-1",
+      "network_attempted": false
+    },
+    {
+      "exit": 0,
+      "maps": 15,
+      "name": "internal-2",
+      "network_attempted": false
+    },
+    {
+      "exit": 0,
+      "maps": 16,
+      "name": "internal-3",
+      "network_attempted": false
+    },
+    {
+      "exit": 0,
+      "maps": 3,
+      "name": "cross-tile",
+      "network_attempted": false
+    }
+  ],
+  "status": "passed",
+  "unique_map_ids": 69
+}

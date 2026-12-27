@@ -24,7 +24,7 @@ import tomllib
 import zlib
 
 SCHEMA = "forever-distribution-v1"
-SOURCE_PROFILE = "forever-seven-crate-linux-product-db2-gt-cameras-available-navigation57-consumer-source-v15"
+SOURCE_PROFILE = "forever-seven-crate-linux-product-later-builds63-navigation-consumer-source-v16"
 CONTRACT_MARKDOWN = "contracts/WOWDBDEFS-LICENSE.md"
 CRATES = ("forever-casc", "forever-db2", "forever-extractor", "forever-navigation", "forever-platform", "forever-terrain", "forever-vmap")
 DEPENDENCIES = {
@@ -226,9 +226,60 @@ NAVIGATION57_SOURCE = (
     "reports/acceptance/v57-rustycore-real-20261031.json",
     "reports/acceptance/v57-rustycore-world-20261031.json",
 )
-# Unlike optional QA additions, the current profile always requires the v23/v56/v57
+# v16: build 70862 (v58) and later wowf builds (v59-v63).
+LATER_BUILDS_SOURCE = (
+    "contracts/forever-product-contract-v58.json",
+    "contracts/forever-product-contract-v59.json",
+    "contracts/forever-product-contract-v60.json",
+    "contracts/forever-product-contract-v61.json",
+    "contracts/forever-product-contract-v62.json",
+    "contracts/forever-product-contract-v63.json",
+    "contracts/wowdbdefs-70862-v1.json",
+    "crates/forever-casc/src/admission/bootstrap_70862_tests.rs",
+    "crates/forever-casc/src/admission/schema_bound_tests.rs",
+    "crates/forever-casc/src/cameras/tests/build70862.rs",
+    "crates/forever-casc/src/terrain/available_schema_bound.rs",
+    "crates/forever-db2/src/records/available_sections/target_70862_tests.rs",
+    "crates/forever-db2/src/records/terrain_sources/target_70862_tests.rs",
+    "crates/forever-db2/src/records/wowdbdefs_70862_generated.rs",
+    "crates/forever-extractor/src/driver/v58_tests.rs",
+    "crates/forever-extractor/src/driver/v59_tests.rs",
+    "crates/forever-extractor/src/driver/v60_tests.rs",
+    "crates/forever-extractor/src/driver/v61_tests.rs",
+    "crates/forever-extractor/src/plan/v58_tests.rs",
+    "crates/forever-extractor/src/plan/v59_tests.rs",
+    "crates/forever-extractor/src/plan/v60_tests.rs",
+    "crates/forever-extractor/src/plan/v61_tests.rs",
+    "crates/forever-extractor/src/plan/v62_tests.rs",
+    "crates/forever-extractor/src/plan/v63_tests.rs",
+    "crates/forever-extractor/src/verify/v58_tests.rs",
+    "docs/forever-70862.md",
+    "docs/forever-product-v58.md",
+    "docs/forever-product-v59.md",
+    "docs/forever-product-v60.md",
+    "docs/forever-product-v61.md",
+    "docs/forever-product-v62.md",
+    "docs/forever-product-v63.md",
+    "tests/contracts/fixtures/forever-product-v58/multiple.tsv",
+    "tests/contracts/fixtures/forever-product-v58/single.tsv",
+    "tests/contracts/fixtures/forever-product-v59/multiple.tsv",
+    "tests/contracts/fixtures/forever-product-v59/single.tsv",
+    "tests/contracts/fixtures/forever-product-v60/selected.tsv",
+    "tests/contracts/fixtures/forever-product-v61/available.tsv",
+    "tests/contracts/fixtures/forever-product-v61/map2.tsv",
+    "tests/contracts/fixtures/forever-product-v62/available.tsv",
+    "tests/contracts/fixtures/forever-product-v63/all.tsv",
+    "tests/contracts/fixtures/forever-schema-bound-navigation-source-delta-v1.json",
+    "tests/contracts/test_forever_product_v58_contract.py",
+    "tests/contracts/test_forever_product_v59_contract.py",
+    "tests/contracts/test_forever_product_v60_contract.py",
+    "tests/contracts/test_forever_product_v61_contract.py",
+    "tests/contracts/test_forever_product_v62_contract.py",
+    "tests/contracts/test_forever_product_v63_contract.py",
+)
+# Unlike optional QA additions, the current profile always requires the v23/v56/v57/v58-v63
 # source closures. Removing a contract cannot silently skip this admission.
-REQUIRED = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "AUTHORS", "tools/package_forever.py", "tests/distribution/test_package_forever.py", "docs/licensing/forever-rust-casc.md", "licensing/import-manifest.json", "licensing/inventory.json", "licensing/source-files.json", ".github/workflows/forever-rust.yml", "tests/contracts/test_forever_ci_contract.py") + DOCS + WINDOWS_INPUT_SOURCE + WINDOWS_PRODUCER_SOURCE + WINDOWS_VMAP_SOURCE + INPUT_DIAGNOSTICS_SOURCE + REQUIRED_FRAMING_SOURCE + WINDOWS_NAVIGATION_SOURCE + LINUX_COLLISION_ARCHIVE_SOURCE + PRODUCT_COLLISION_DISK_SOURCE + PRODUCT_DB2_CATALOG_SOURCE + PRODUCT_70374_GT_CAMERAS_SOURCE + PRODUCT_V23_SOURCE + NAVIGATION_CONSUMER_SOURCE + NAVIGATION56_SOURCE + NAVIGATION57_SOURCE
+REQUIRED = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "AUTHORS", "tools/package_forever.py", "tests/distribution/test_package_forever.py", "docs/licensing/forever-rust-casc.md", "licensing/import-manifest.json", "licensing/inventory.json", "licensing/source-files.json", ".github/workflows/forever-rust.yml", "tests/contracts/test_forever_ci_contract.py") + DOCS + WINDOWS_INPUT_SOURCE + WINDOWS_PRODUCER_SOURCE + WINDOWS_VMAP_SOURCE + INPUT_DIAGNOSTICS_SOURCE + REQUIRED_FRAMING_SOURCE + WINDOWS_NAVIGATION_SOURCE + LINUX_COLLISION_ARCHIVE_SOURCE + PRODUCT_COLLISION_DISK_SOURCE + PRODUCT_DB2_CATALOG_SOURCE + PRODUCT_70374_GT_CAMERAS_SOURCE + PRODUCT_V23_SOURCE + NAVIGATION_CONSUMER_SOURCE + NAVIGATION56_SOURCE + NAVIGATION57_SOURCE + LATER_BUILDS_SOURCE
 MAX_FILES = 8192
 MAX_FILE = 32 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024

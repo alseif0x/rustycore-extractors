@@ -975,10 +975,6 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(contract["source"]["qualified_navigation_consumer_candidate"]["release_authorized"])
 
     def test_v15_requires_and_ships_navigation57_source_and_evidence(self):
-        self.assertEqual(
-            m.SOURCE_PROFILE,
-            "forever-seven-crate-linux-product-db2-gt-cameras-available-navigation57-consumer-source-v15",
-        )
         self.assertTrue(set(m.NAVIGATION56_SOURCE) <= set(m.REQUIRED))
         self.assertTrue(set(m.NAVIGATION57_SOURCE) <= set(m.REQUIRED))
         self.build()
@@ -1006,6 +1002,29 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(contract["source"]["navigation57_consumer_acceptance"]["available_world_native_query_accepted"])
         self.assertFalse(contract["source"]["navigation57_consumer_acceptance"]["server_listener_started"])
         self.assertFalse(contract["source"]["qualified_navigation57_consumer_candidate"]["release_authorized"])
+
+    def test_v16_requires_and_ships_later_build_source(self):
+        self.assertEqual(m.SOURCE_PROFILE, "forever-seven-crate-linux-product-later-builds63-navigation-consumer-source-v16")
+        self.assertTrue(set(m.LATER_BUILDS_SOURCE) <= set(m.REQUIRED))
+        # Every tracked file of these revisions is listed, and every required file exists.
+        for name in m.REQUIRED:
+            self.assertTrue((REPO / name).is_file(), name)
+        for revision in range(58, 64):
+            self.assertIn(f"docs/forever-product-v{revision}.md", m.LATER_BUILDS_SOURCE)
+            self.assertIn(f"contracts/forever-product-contract-v{revision}.json", m.LATER_BUILDS_SOURCE)
+        self.build()
+        manifest = json.loads((self.root / "output/distribution-manifest.json").read_bytes())
+        for name in m.LATER_BUILDS_SOURCE:
+            with self.subTest(name=name):
+                self.assertIn(name, manifest["source_snapshot"]["files"])
+                incomplete = copy.deepcopy(manifest)
+                incomplete["inventory"].pop("source/" + name)
+                self.assertFailure("manifest_missing", m.validate_manifest, incomplete)
+        historical = copy.deepcopy(manifest)
+        historical["source_snapshot"]["profile"] = "forever-seven-crate-linux-product-db2-gt-cameras-available-navigation57-consumer-source-v15"
+        self.assertFailure("manifest_snapshot", m.validate_manifest, historical)
+        contract = json.loads((REPO / "contracts/forever-distribution-contract-v1.json").read_bytes())
+        self.assertTrue(set(m.LATER_BUILDS_SOURCE) <= set(contract["source"]["required"]))
 
     def test_navigation_to_casc_edge_is_mandatory_with_existing_registry_closure(self):
         lock = synthetic_lock()

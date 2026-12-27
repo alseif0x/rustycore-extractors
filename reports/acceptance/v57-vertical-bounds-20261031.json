@@ -1,0 +1,74 @@
+{
+  "schema": "forever-redacted-navigation57-vertical-bounds-acceptance-v1",
+  "profile": "forever-product-v57",
+  "status": "passed",
+  "scope": "two-real-tile-generations-and-native-queries",
+  "source": {
+    "profile": "forever-product-v56",
+    "package_unchanged": true,
+    "full_vertical_audit": {
+      "tiles": 3067,
+      "invalid": 1309,
+      "report_sha256": "7592f44f599da614d4226ca8d3d6a65e48be0d1eb9e24959e04bd353dc96436d"
+    }
+  },
+  "corrected_tiles": [
+    {
+      "map": 0,
+      "row": 20,
+      "column": 35,
+      "vertices": 677,
+      "vertical_outside": 0,
+      "unset_height_samples": 0,
+      "vertex_bytes_preserved": true,
+      "sha256": "057e9a7299c2998470f93b09b2454a128831c4f19378800f5a67d8913f9b715d",
+      "native_query": {
+        "start_resolved": true,
+        "destination_resolved": true,
+        "query_status": 1073741824,
+        "path_polys": 2,
+        "network_attempts": 0
+      }
+    },
+    {
+      "map": 1,
+      "row": 0,
+      "column": 0,
+      "vertices": 677,
+      "vertical_outside": 0,
+      "unset_height_samples": 0,
+      "sha256": "e798146e73ee80a59a628626ded5d56af4f506a337b146bfdaed63144684b950",
+      "native_query": {
+        "start_resolved": true,
+        "destination_resolved": true,
+        "query_status": 1073741824,
+        "path_polys": 2,
+        "network_attempts": 0
+      }
+    }
+  ],
+  "synthetic_consumer": {
+    "worker_tests_passed": 11,
+    "worker_tests_failed": 0,
+    "runtime_admission_tests_passed": 2,
+    "runtime_admission_tests_failed": 0,
+    "v56_identity_projection_rejected": true,
+    "real_v57_package_admitted": false
+  },
+  "software_closeout": {
+    "status": "passed",
+    "suites": 101,
+    "passed": 4867,
+    "failed": 0,
+    "ignored": 31,
+    "contracts": 613,
+    "log_sha256": "6e1b1dc743420d694ffb2d055cfdd1faa4c60e441151464de24e7b9dcafcfe01",
+    "release_binary_sha256": "08654fa118024e25a3cbc3c5d95f05d509a09e8d0c7a2e5cdc4b89aed6fdb836"
+  },
+  "full_v57_extraction_accepted": false,
+  "available_world_pathfinding_accepted": false,
+  "gameplay_accepted": false,
+  "full_world_complete": false,
+  "full_extractor_complete": false,
+  "release_authorized": false
+}

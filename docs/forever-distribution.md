@@ -1250,3 +1250,14 @@ documentation-only relative to the frozen archive.
 Full server bootstrap, per-tile pathfinding, gameplay, full-world and release
 authorization remain open. V14 and earlier profiles retain their frozen inputs
 and historical evidence.
+
+## Later-build source profile v16 — 2026-12-27
+
+The current recipe defines
+`forever-seven-crate-linux-product-later-builds63-navigation-consumer-source-v16`.
+It retains the v15 closure and additionally requires the build-70862 (v58) and later
+`wowf` build (v59-v63) source, tests, contracts and documents. The seven workspace
+crates and two pinned registry packages are unchanged.
+
+The six v56/v57 reports that v15 already required were ignored by Git, so a clean
+checkout could not build the package. They are now tracked.

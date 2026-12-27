@@ -1,0 +1,45 @@
+{
+  "schema": "forever-redacted-rustycore-navigation56-acceptance-v1",
+  "profile": "forever-product-v56",
+  "status": "passed",
+  "scope": "bounded-real-native-worker-lifecycle",
+  "package": {
+    "files": 3137,
+    "inventory_sha256": "722b10264ae1969dcf35198b253166376fb80ca72ae94bd2fc8b0713f817fd22",
+    "reacquired": false,
+    "modified": false
+  },
+  "real_worker": {
+    "map": 0,
+    "tile": {
+      "row": 20,
+      "column": 35,
+      "bytes": 102364
+    },
+    "native_loaded": 1,
+    "native_unloaded": 1,
+    "final_loaded_tiles": 0,
+    "final_instance_queries": 0
+  },
+  "validation": {
+    "public_worker_tests": 10,
+    "navigation_library_passed": 368,
+    "navigation_library_ignored": 20,
+    "diff_check": true,
+    "real_call_wall_seconds": 733.242
+  },
+  "offline": true,
+  "retained_harness_failures": [
+    "initial offline resolution selected yanked spin 0.9.8 before the RustyCore lockfile was supplied",
+    "the copied lockfile required registration of only the external harness root package; offline resolution then succeeded"
+  ],
+  "clippy": {
+    "completed": false,
+    "reason": "pre-existing errors in wow-packet and wow-world session/mod.rs; no new owner error was reported and the large-enum warning was corrected"
+  },
+  "bounded_native_worker_accepted": true,
+  "server_runtime_accepted": false,
+  "full_world_complete": false,
+  "full_extractor_complete": false,
+  "accepted_prefix": false
+}

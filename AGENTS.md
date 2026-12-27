@@ -73,8 +73,8 @@ The candidate must also retain `THIRD_PARTY_NOTICES.md` and the exact pinned
 Rust standard-library copyright index/license texts under toolchain-notices;
 these are notice documents, without a claim that every listed component links.
 The current source profile is
-`forever-seven-crate-linux-product-db2-gt-cameras-available-navigation57-consumer-source-v15`;
-its explicit v23/v56/v57 producer/consumer source, test, contract and redacted-evidence closure is mandatory.
+`forever-seven-crate-linux-product-later-builds63-navigation-consumer-source-v16`;
+its explicit v23/v56/v57 and v58-v63 source, test, contract, document and redacted-evidence closure is mandatory.
 V15 has available real v57 extraction, 69 planned-map native queries, matching fresh/offline-rebuild
 archives and packaged real `inspect`/`verify`/`verify-links` acceptance. Its frozen archive
 retains earlier pending-status prose. V14 retains its frozen inputs and scoped v56 acceptance.
