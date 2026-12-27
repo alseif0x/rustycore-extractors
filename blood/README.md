@@ -14,7 +14,7 @@ a new comparison run.
 | `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
-| `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages and terrain runs ported, synthetic comparison identical; collision sources pending |
+| `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs and collision (runs and assembly) ported, synthetic comparison identical; collision runs with omitted files (builds 70425 and 70450) and the source probe pending |
 | `forever-navigation` | | pending |
 | `forever-extractor` | | pending |
 
@@ -24,6 +24,10 @@ terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
 ```
+
+Known differences: the Rust crate counts every byte a collision run holds, and
+stops at a memory ceiling. The port bounds the counts and sizes instead. When a
+collision run fails, the events before the failure may differ; the code does not.
 
 The comparison uses synthetic cases only. It does not establish extraction of
 a real client.

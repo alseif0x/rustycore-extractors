@@ -86,7 +86,8 @@ pub struct Stats {
     bih_work: u64 = 0
 }
 
-pub struct Tile { x: u16, y: u16, payload: Option<std.bytes.Bytes>, index: std.bytes.Bytes }
+/// `payload` is empty when only an ancestor has the file.
+pub struct Tile { x: u16, y: u16, payload: std.bytes.Bytes, index: std.bytes.Bytes }
 
 /// `ordered` is the complete list the tile positions refer to.
 pub struct AssembledMap { map_id: u32, tree: std.bytes.Bytes, ordered: std.bytes.Bytes, tiles: Vec<Tile>, stats: Stats }
@@ -231,7 +232,7 @@ pub fn build(map_id: u32, records: [vmap.placement.Placement], limits: Limits) -
         index.push_bytes(MAGIC)
         index.push_u32_le(rows.len().to_u32())
         for r in rows { index.push_u32_le(ordinal_of(r).to_u32()) }
-        let payload: Option<std.bytes.Bytes> = .None
+        let payload = std.bytes.Bytes.new()
         if payload_size != 0 {
             memory.grow(payload_size)?
             let o = std.bytes.Bytes.with_capacity(payload_size)
@@ -241,7 +242,7 @@ pub fn build(map_id: u32, records: [vmap.placement.Placement], limits: Limits) -
                 let p = plans[ordinal_of(r)]
                 o.push_bytes(ordered.view_of()[p.start..p.start + p.size])
             }
-            payload = .Some(move o)
+            payload = move o
         }
         tiles.push(Tile { x: (rows[0] >> 37).to_u16(), y: ((rows[0] >> 21) & 0xFF).to_u16(), payload: move payload, index: move index })
         at = end
@@ -255,7 +256,7 @@ pub fn build(map_id: u32, records: [vmap.placement.Placement], limits: Limits) -
     for t in tiles {
         let index = IndexView.parse(t.index, count, rest)?
         memory.observe(index.count * 4)?
-        if t.payload is .Some(b) { if TileView.parse(b, rest)?.count != index.count { fail .Association } }
+        if t.payload.len() > 0 && TileView.parse(t.payload, rest)?.count != index.count { fail .Association }
     }
     memory.live -= records.len() * PLAN_BYTES
     let stats = Stats {

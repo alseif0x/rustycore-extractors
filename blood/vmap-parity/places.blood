@@ -134,10 +134,11 @@ fn map(mut o: std.bytes.Bytes, c: Case) needs { vmap.Libm } fails { Stop } {
         o.push_u32_le(t.y.to_u32())
         blob(mut o, t.index)
         let payload: Vec<u8> = []
-        let inherited = t.payload.is_none()
-        if t.payload is .Some(p) {
+        let inherited = t.payload.len() == 0
+        if t.payload.len() > 0 {
+            let p = t.payload.view_of()
             blob(mut o, p)
-            payload = p.view_of().to_vec()
+            payload = p.to_vec()
         } else {
             payload = t.index.view_of()[..12].to_vec()
             let all_records = vmap.placement.DirBin.parse(m.ordered, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }

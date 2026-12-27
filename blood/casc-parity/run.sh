@@ -6,8 +6,9 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 here=$(cd "$(dirname "$0")" && pwd); mkdir "$1" "$2"; work=$(cd "$1" && pwd); cases=$(cd "$2" && pwd); count=${3:-4000}; clients=$((count / 4)); scripts=$((count / 13)); worlds=$((count / 10))
-(cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target")
+(cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target") & rust=$!
 (cd "$here/.." && blood build casc_parity.main -o "$work/blood")
+wait "$rust"
 seed() {
   python3 "$here/cases.py" "$1" "$count" "$work/$1.in"
   "$work/target/release/casc-parity" "$work/$1.in" "$work/$1.rust"
@@ -24,6 +25,11 @@ seed() {
   "$work/target/release/casc-parity" "$work/w$1.in" "$work/w$1.rust" "$cases/w$1"
   "$work/blood" "$work/w$1.in" "$work/w$1.blood" "$cases/w$1"
   cmp "$work/w$1.rust" "$work/w$1.blood"
+  # Whole clients with models to place, and the files they make.
+  python3 "$here/collisions.py" "$1" "$worlds" "$cases/m$1" "$work/m$1.in"
+  "$work/target/release/casc-parity" "$work/m$1.in" "$work/m$1.rust" "$cases/m$1"
+  "$work/blood" "$work/m$1.in" "$work/m$1.blood" "$cases/m$1"
+  cmp "$work/m$1.rust" "$work/m$1.blood"
   # Output packages: made, stopped, spoiled, resumed and verified.
   mkdir "$cases/r$1" "$cases/b$1"
   python3 "$here/packages.py" "$1" "$scripts" "$work/p$1.in"
@@ -34,4 +40,4 @@ seed() {
 }
 pids=(); for s in 1 2 3 4 5 6 7 8; do seed "$s" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
-echo "identical: $((count * 8)) cases, $((clients * 8)) clients, $((worlds * 8)) worlds and $((scripts * 8)) packages"
+echo "identical: $((count * 8)) cases, $((clients * 8)) clients, $((worlds * 16)) worlds and $((scripts * 8)) packages"

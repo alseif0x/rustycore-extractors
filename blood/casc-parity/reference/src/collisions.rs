@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Places the models of a synthetic client and writes every event of the run.
 use super::{Case, Out, all, blob, p};
-use forever_casc::{Locale, collision::{Class, Facts, Model, SourceFacts, Status, available_70374 as av, gameobjects, geometry, resources::Profile, run, world}, local_index::Layout, local_store::{self, LocalStore}, root};
+use forever_casc::{Locale, collision::{Class, Facts, Model, SourceFacts, Status, assemble, available_70374 as av, gameobjects, geometry, resources::Profile, run, world}, local_index::Layout, local_store::{self, LocalStore}, root};
 use std::path::Path;
 
 struct Events(Out);
@@ -45,12 +45,21 @@ fn limits(c: &Case, r: Profile) -> geometry::Limits {
     }
     l
 }
+/// The whole extraction again, now with its files.
+fn files<'a>(o: &mut Out, t: assemble::Stats, list: impl Iterator<Item = assemble::Artifact<'a>>) {
+    all(o, &[t.maps as u64, t.selected_models as u64, t.input_records as u64, t.vertices as u64, t.triangles as u64, t.associations as u64, t.output_bytes as u64, t.files as u64, t.proof_bytes as u64, t.raw_visit_bytes, t.bih_work, t.ancestor_steps as u64, t.validation_bytes]);
+    for a in list { blob(o, a.name().to_string().as_bytes()); blob(o, a.bytes()) }
+}
+fn open(c: &Case, base: &Path) -> Result<LocalStore, &'static str> {
+    let client = &base.join(std::str::from_utf8(c.b[0]).unwrap());
+    let options = local_store::OpenOptions { locale: Locale::EnUs, index_layouts: [Layout::Contiguous; 16], root_layout: root::Layout::Header50893V2, limits: Default::default() };
+    let mut s = match c.n[0] { 0 => LocalStore::open(client, options), 1 => LocalStore::open_db2_70374(client, options), 24 => LocalStore::open_db2_schema_bound(client, options), _ => LocalStore::open_db2_70450(client, options) }.map_err(|e| e.code())?;
+    if c.n[2] != 0 { s.enable_names(Default::default()).map_err(|e| e.code())?; }
+    Ok(s)
+}
 pub fn run(o: &mut Out, c: &Case, base: &Path) -> Result<(), &'static str> {
     use geometry as g; use Profile::*;
-    let client = &base.join(std::str::from_utf8(c.b[0]).unwrap()); let scope = c.u(0);
-    let options = local_store::OpenOptions { locale: Locale::EnUs, index_layouts: [Layout::Contiguous; 16], root_layout: root::Layout::Header50893V2, limits: Default::default() };
-    let mut s = match scope { 0 => LocalStore::open(client, options), 1 => LocalStore::open_db2_70374(client, options), 24 => LocalStore::open_db2_schema_bound(client, options), _ => LocalStore::open_db2_70450(client, options) }.map_err(|e| e.code())?;
-    if c.n[2] != 0 { s.enable_names(Default::default()).map_err(|e| e.code())?; }
+    let scope = c.u(0); let mut s = open(c, base)?;
     let resources = match scope { 0..=5 => BoundedV1, 6..=10 => RequestHeavyV1, 11 => DependencyHeavyV1, 12 => SourceHeavyV1, 13 => ReadHeavyV1, 14 => ModelHeavyV1, 15 => SourceExpandedV1, 16 => ModelOutputExpandedV1, 17 => ModelBytesExpandedV1, 18 => SourceExpandedV2, 19 => PlacementExpandedV1, 20 => AssemblyExpandedV1, 21 => GameObjectExpandedV1, 22 => GameObjectMissingRootExpandedV1, _ => GameObjectRootAndEncryptedUnavailableExpandedV1 };
     let l = limits(c, resources); let mut e = Events(vec![]); let s = &mut s;
     if scope == 0 {
@@ -59,7 +68,9 @@ pub fn run(o: &mut Out, c: &Case, base: &Path) -> Result<(), &'static str> {
         for m in w.topology().all() { map(o, m.id(), m.parent_map_id(), m.wdt_file_data_id(), m.depth(), m.is_parent(), w.topology().contains_selected(m.id())) }
         for t in w.tables() { whole(o, t) } all(o, &w.tables().each_ref().map(|t| t.materialized_rows as u64));
         let f = d.source(); all(o, &[f.file_data_id() as u64, f.byte_count() as u64, d.stats().direct_rows as u64, d.stats().copy_records as u64]); o.extend_from_slice(&f.content_key());
-        objects(o, d.outcomes(), d.stats(), d.lists()); return Ok(());
+        objects(o, d.outcomes(), d.stats(), d.lists());
+        let mut again = open(c, base)?; let start = gameobjects::extract_startup_fdid(&mut again, l.startup).map_err(|e| e.code())?;
+        match assemble::extract(start, assemble::Limits { world: l.world, ..Default::default() }) { Ok(p) => files(o, p.stats(), p.artifacts()), Err(e) => super::put_code(o, Err(e.code())) } return Ok(());
     }
     let held; let direct;
     let w: &av::Completed = if scope == 1 {
@@ -78,6 +89,10 @@ pub fn run(o: &mut Out, c: &Case, base: &Path) -> Result<(), &'static str> {
     partial(o, w.map()); for t in w.liquids() { whole(o, t) } all(o, &[w.map().materialized_rows as u64, w.liquids()[0].materialized_rows as u64, w.liquids()[1].materialized_rows as u64]);
     if d.table().file_data_id() != 0 { partial(o, d.table()) }
     objects(o, d.outcomes(), d.stats(), d.lists());
+    if scope == 1 {
+        let mut again = open(c, base)?; let start = av::extract_startup_fdid(&mut again, l.startup).map_err(|e| e.code())?;
+        match assemble::available_70374::extract(start, assemble::Limits { world: l.world, ..Default::default() }) { Ok(p) => files(o, p.stats(), p.artifacts()), Err(e) => super::put_code(o, Err(e.code())) }
+    }
     for a in w.root_absent() { all(o, &[a.map_id as u64, a.wdt_file_data_id as u64, a.encrypted as u64]) }
     for v in [w.missing_m2(), w.missing_wmo(), w.empty_wmo(), w.unselected_wmo(), w.material_filtered_wmo(), w.gameobject_missing_root(), d.encrypted_unavailable()] { list(o, v) }
     blob(o, w.profile().as_bytes()); Ok(())

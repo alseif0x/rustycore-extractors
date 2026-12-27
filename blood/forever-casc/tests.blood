@@ -124,3 +124,23 @@ test "a tile list keeps the last tile first" {
     assert (try casc.terrain.verify_list(list, .Build70374, 70374)) is .Err(_)
     assert casc.terrain.map_relative_path(1, 5, 12)? == "maps/0001_12_05.map"
 }
+
+test "collision files are named as the server's tools name them" {
+    let p = casc.collision.prepare(.FileDataId(5001), .M2)?
+    assert p.name == "FILE00001389.xxx"
+    assert (try casc.collision.prepare(.FileDataId(0), .M2)) is .Err(.Name)
+    assert (try casc.collision.prepare(.Name(b"dir\\house_001.wmo"), .Wmo)) is .Err(.GroupName)
+    assert casc.collision.prepare(.Name(b"World/Tree/OAK.MDL"), .M2)?.name == "Oak.m2"
+}
+
+test "assembly keeps maps in order and wants every active map" {
+    provide { vmap.Libm } {
+        let s = casc.collision.Staged.new(casc.collision.AssemblyLimits { max_maps: 2 })?
+        s.add(530, b"")?
+        s.add(0, b"")?
+        s.add(530, b"")?
+        assert (try s.add(1, b"")) is .Err(.Limit(.Assembly))
+        assert (try s.add(0, b"xx")) is .Err(.Placement(_))
+        assert (try casc.collision.Staged.new(casc.collision.AssemblyLimits { max_files: 65_537 })) is .Err(.InvalidLimits(.Assembly))
+    }
+}

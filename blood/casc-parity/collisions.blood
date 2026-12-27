@@ -52,6 +52,9 @@ fn collision(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, vm
     }
     let r = casc.collision.Run.new(mut s, policy, l) catch { e => fail Stop { code: e.code() } }
     let out = std.bytes.Bytes.with_capacity(4096)
+    // Assembled at the end, so a failure there comes after every event.
+    let staged = casc.collision.Staged.new(casc.collision.AssemblyLimits {}) catch { e => fail Stop { code: e.code() } }
+    let refused: Option<casc.collision.Error> = .None
     while true {
         match move (r.next(mut s) catch { e => fail Stop { code: e.code() } }) {
             .Model(h) => model(mut out, r.extractor.models[h])
@@ -59,6 +62,7 @@ fn collision(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, vm
                 all(mut out, [2, t.map_id.to_u64(), t.original_map_id.to_u64(), flag(t.replayed)])
                 if t.tile is .Some((x, y)) { all(mut out, [x.to_u64(), y.to_u64()]) }
                 blob(mut out, b)
+                if refused.is_none() { staged.add(t.map_id, b) catch { e => { refused = .Some(e) } } }
             }
             .Done => break
         }
@@ -83,6 +87,20 @@ fn collision(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, vm
     all(mut o, [g.direct_rows, g.copy_records, g.candidate_requests, g.zero_fdids, g.textures, g.m2_no_collision, g.wmo_doodad_only, g.collision_rows, g.encrypted_unavailable_rows])
     blob(mut o, r.startup.lists.temp)
     blob(mut o, r.startup.lists.dtree)
+    // The Rust crate assembles only these two kinds of run by itself.
+    if c.n[0] > 1 {} else if refused is .Some(e) { say(mut o, e.code()) } else {
+        match move (try staged.assemble(r.world.maps, r.extractor.models, r.startup.lists)) {
+            .Err(e) => say(mut o, e.code())
+            .Ok(p) => {
+                let t = p.stats
+                all(mut o, [t.maps, t.selected_models, t.input_records, t.vertices, t.triangles, t.associations, t.output_bytes, t.files, t.proof_bytes, t.raw_visit_bytes, t.bih_work, t.ancestor_steps, t.validation_bytes])
+                for a in p.artifacts(r.extractor.models, r.startup.lists) {
+                    blob(mut o, std.bytes.of_str(a.name))
+                    blob(mut o, a.bytes)
+                }
+            }
+        }
+    }
     if whole { return }
     for a in r.root_absent { all(mut o, [a.map_id.to_u64(), a.wdt_file_data_id.to_u64(), flag(a.encrypted)]) }
     id_list(mut o, r.omissions.missing_m2)

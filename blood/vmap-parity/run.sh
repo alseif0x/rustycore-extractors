@@ -4,8 +4,9 @@
 # Needs `blood` and `cargo` on PATH. Builds and output stay in NEW_WORK_DIR.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); mkdir "$1"; work=$(cd "$1" && pwd); count=${2:-3000}; packages=$((count / 3))
-(cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target")
+(cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target") & rust=$!
 (cd "$here/.." && blood build vmap_parity.main -o "$work/blood")
+wait "$rust"
 seed() {
   python3 "$here/cases.py" "$1" "$count" "$work/$1.in"
   "$work/target/release/vmap-parity" "$work/$1.in" "$work/$1.rust"

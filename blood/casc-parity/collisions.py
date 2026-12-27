@@ -30,7 +30,11 @@ def root(ids, children, named, spawns, sets):
 
 def placements(m2s, wmos, few=False):
     """Object chunks that place some of these models, by number or by name."""
-    out = b''; near = lambda: words(V.flt(2) for _ in range(3)); turn = lambda: words(V.fb(R.uniform(-90, 90)) for _ in range(3)); uid = lambda: R.choice([R.randrange(9), R.getrandbits(32)])
+    out = b''; wild = R.random() < .03; turn = lambda: words(V.fb(R.uniform(-90, 90)) for _ in range(3)); uid = lambda: R.choice([R.randrange(9), R.getrandbits(32)])
+    def near(size=0):
+        if wild: return words(V.flt(2) for _ in range(3)) + (turn() + V.box(2) if size else b'')
+        c = [R.uniform(9000, 12000) if R.random() < .5 else R.uniform(0, 25000), R.uniform(-900, 900), R.uniform(9000, 12000)]
+        return P('<3f', *c) + (turn() + P('<6f', *(v - R.uniform(0, size) for v in c), *(v + R.uniform(0, size) for v in c)) if size else b'')
     ids = [m for m in m2s if isinstance(m, int)]; texts = [m for m in m2s if not isinstance(m, int)]; big = [m for m in wmos if isinstance(m, int)]; long = [m for m in wmos if not isinstance(m, int)]
     out += ch(b'MMDX', b''.join(t + b'\0' for t in texts)) + ch(b'MWMO', b''.join(t + b'\0' for t in long)); a = b''; b = b''
     for _ in range(R.choice([0, 1, 2, 5])):
@@ -38,7 +42,7 @@ def placements(m2s, wmos, few=False):
         if m is not None and not few: a += P('<II', m if isinstance(m, int) else texts.index(m), uid()) + near() + turn() + P('<HH', R.choice([1024, 512, R.randrange(1, 5000)]), 0x40 if isinstance(m, int) else 0)
     for _ in range(R.choice([0, 1, 1, 3])):
         m = R.choice(wmos) if wmos else None
-        if m is not None: b += P('<II', m if isinstance(m, int) else long.index(m), uid()) + near() + turn() + V.box(2) + P('<4H', (8 if isinstance(m, int) else 0) | R.choice([0, 4]), R.randrange(3), R.randrange(9), R.choice([0, 1024]))
+        if m is not None: b += P('<II', m if isinstance(m, int) else long.index(m), uid()) + near(R.choice([9, 200, 900])) + P('<4H', (8 if isinstance(m, int) else 0) | R.choice([0, 4]), R.randrange(3), R.randrange(9), R.choice([0, 1024]))
     return out + ch(b'MDDF', a) + ch(b'MODF', b)
 
 def build_world(scope, named):
@@ -110,7 +114,7 @@ def build_world(scope, named):
     return build, files, names, seal, lost, locked, order
 
 def one(path):
-    scope = R.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22)]); named = R.random() < .5
+    scope = R.choice([0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 22, 23, 23, 24, 24, 24, R.randrange(11, 22)]); named = R.random() < .5
     build, files, names, seal, lost, locked, order = build_world(scope, named); routes = {}; records = []; rows = []
     for i, d in sorted(files.items()):
         ck = md5(d); sealed = seal.get(i); rows.append((i, ck, names.get(i, i)))

@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (collision/assemble).
+/// Makes the server's collision files of a whole run: one tree per map, its
+/// tiles, every model that a map or a game object uses, and the object list.
+namespace casc.collision
+
+const MAX_ASSEMBLED: u64 = 536_870_912
+const MAX_VISIT: u64 = 1_073_741_824
+const MAX_BIH_WORK: u64 = 128_000_000
+
+@derive(Copy)
+pub struct AssemblyLimits {
+    max_stage_bytes: u64 = 268_435_456
+    max_output_bytes: u64 = MAX_ASSEMBLED
+    max_files: u64 = 65_536
+    max_maps: u64 = 4096
+    max_models: u64 = 4096
+    max_records: u64 = 1_000_000
+    max_vertices: u64 = MANY
+    max_triangles: u64 = MANY
+    max_associations: u64 = MANY
+    max_raw_visit_bytes: u64 = MAX_VISIT
+    max_bih_work: u64 = MAX_BIH_WORK
+    max_ancestor_steps: u64 = MANY
+    max_validation_bytes: u64 = 4_294_967_296
+}
+
+fn AssemblyLimits.check(l: AssemblyLimits) fails { Error } {
+    let most = AssemblyLimits {}
+    if l.max_stage_bytes > 1_073_741_824 || l.max_output_bytes > most.max_output_bytes || l.max_files > most.max_files || l.max_maps > most.max_maps || l.max_models > most.max_models || l.max_records > most.max_records
+        || l.max_vertices > most.max_vertices || l.max_triangles > most.max_triangles || l.max_associations > most.max_associations || l.max_raw_visit_bytes > most.max_raw_visit_bytes
+        || l.max_bih_work > most.max_bih_work || l.max_ancestor_steps > most.max_ancestor_steps || l.max_validation_bytes > most.max_validation_bytes { fail .InvalidLimits(.Assembly) }
+}
+
+@derive(Copy)
+pub struct AssemblyStats {
+    maps: u64 = 0
+    selected_models: u64 = 0
+    input_records: u64 = 0
+    vertices: u64 = 0
+    triangles: u64 = 0
+    associations: u64 = 0
+    output_bytes: u64 = 0
+    files: u64 = 0
+    proof_bytes: u64 = 0
+    raw_visit_bytes: u64 = 0
+    bih_work: u64 = 0
+    ancestor_steps: u64 = 0
+    validation_bytes: u64 = 0
+}
+
+priv struct StagedMap { id: u32, bytes: Vec<u8> }
+
+/// The placements of a run, by rising map id.
+pub struct Staged { priv maps: Vec<StagedMap> = [], priv records: u64 = 0, priv bytes: u64 = 0, limits: AssemblyLimits }
+
+pub fn Staged.new(limits: AssemblyLimits) -> Staged fails { Error } {
+    limits.check()?
+    Staged { limits }
+}
+
+/// Adds the placements of one event.
+pub fn Staged.add(mut s: Staged, id: u32, bytes: [u8]) fails { Error } {
+    let parsed = vmap.placement.DirBin.parse(bytes, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
+    let records = s.records + parsed.count
+    if records > s.limits.max_records { fail .Limit(.Assembly) }
+    let at: u64 = 0
+    while at < s.maps.len() && s.maps[at].id < id { at += 1 }
+    if at == s.maps.len() || s.maps[at].id != id {
+        if s.maps.len() >= s.limits.max_maps { fail .Limit(.Assembly) }
+        s.maps.insert(at, StagedMap { id, bytes: [] }) catch { _ => fail .State(.Assembly) }
+    }
+    if s.maps[at].bytes.len() + bytes.len() > vmap.placement.MAX_BYTES || s.bytes + bytes.len() > s.limits.max_stage_bytes { fail .Limit(.Assembly) }
+    s.maps[at].bytes.append_copy(bytes.to_vec())
+    s.bytes += bytes.len()
+    s.records = records
+}
+
+/// A converted model; `source` is its place in the extractor.
+pub struct NamedModel { source: u64, model: vmap.vmo.Model }
+
+pub struct Package { maps: Vec<vmap.assembly.AssembledMap> = [], models: Vec<NamedModel> = [], stats: AssemblyStats = AssemblyStats {} }
+
+/// One file to write below `vmaps/`.
+pub struct Artifact { name: str, bytes: [u8] }
+
+fn padded(v: u64, width: u64) -> str {
+    let s = "$v"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// The files in the order they are written.
+pub fn Package.artifacts(p: Package, models: [Model], lists: vmap.lists.Lists) -> Vec<Artifact> {
+    let out: Vec<Artifact> = []
+    out.push(Artifact { name: "GameObjectModels.dtree", bytes: lists.dtree.view_of() })
+    for i in 0..p.models.len() {
+        let name = std.bytes.to_str(models[p.models[i].source].file_name) ?? ""
+        out.push(Artifact { name: "$name.vmo", bytes: p.models[i].model.bytes.view_of() })
+    }
+    for i in 0..p.maps.len() {
+        let id = padded(p.maps[i].map_id.to_u64(), 4)
+        out.push(Artifact { name: "$id/$id.vmtree", bytes: p.maps[i].tree.view_of() })
+        for j in 0..p.maps[i].tiles.len() {
+            let x = padded(p.maps[i].tiles[j].x.to_u64(), 2)
+            let y = padded(p.maps[i].tiles[j].y.to_u64(), 2)
+            let own = p.maps[i].tiles[j].payload.view_of()
+            if own.len() > 0 { out.push(Artifact { name: "$id/${id}_${x}_$y.vmtile", bytes: own }) }
+            out.push(Artifact { name: "$id/${id}_${x}_$y.vmtileidx", bytes: p.maps[i].tiles[j].index.view_of() })
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Indexed { source: u64, selected: bool, bounds: Option<[u32; 6]> }
+
+fn earlier(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// Which entry of `index`, sorted by file name, a record names.
+fn binding(index: [Indexed], models: [Model], name: [u8]) -> u64 fails { Error } {
+    let low: u64 = 0
+    let high = index.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if earlier(models[index[mid].source].file_name, name) { low = mid + 1 } else { high = mid }
+    }
+    if low == index.len() || models[index[low].source].file_name.view_of() != name { fail .ModelBinding }
+    let m = index[low].source
+    if models[m].status != Status.Collision || models[m].raw.is_empty() { fail .ModelBinding }
+    low
+}
+
+fn bump(mut value: u64, amount: u64, most: u64) fails { Error } {
+    value += amount
+    if value > most { fail .Limit(.Assembly) }
+}
+
+fn raw_m2(b: [u8]) -> vmap.RawM2 fails { Error } { vmap.RawM2.parse(b, vmap.Limits {}) catch { e => fail .M2(e) } }
+fn raw_wmo(b: [u8]) -> vmap.wmo.RawWmo fails { Error } { vmap.wmo.RawWmo.parse(b, vmap.wmo.ConversionLimits {}) catch { e => fail .Wmo(e) } }
+
+/// Assembles a finished run.
+pub fn Staged.assemble(s: Staged, maps: Maps, models: [Model], lists: vmap.lists.Lists) -> Package needs { vmap.Libm } fails { Error } {
+    let l = s.limits
+    let p = Package {}
+    let active: u64 = 0
+    for m in maps.rows { if m.wdt_file_data_id != 0 { active += 1 } }
+    if active != s.maps.len() || active > l.max_maps { fail .Inventory }
+    for i in 0..s.maps.len() {
+        let .Some(m) = maps.get(s.maps[i].id) else { fail .Inventory }
+        if m.wdt_file_data_id == 0 { fail .Inventory }
+    }
+    p.stats.maps = active
+    p.stats.input_records = s.records
+    if models.len() > 4096 { fail .Limit(.Assembly) }
+    let index: Vec<Indexed> = []
+    for i in 0..models.len() { index.push(Indexed { source: i, selected: false, bounds: .None }) }
+    index.sort_by_key { x => models[x.source].file_name.clone() }
+    for i in 1..index.len() { if models[index[i - 1].source].file_name.view_of() == models[index[i].source].file_name.view_of() { fail .ModelBinding } }
+    for i in 0..s.maps.len() { select(mut index, models, s.maps[i].bytes)? }
+    let list = vmap.lists.List.parse(lists.temp, false, vmap.lists.Limits {}) catch { e => fail .Lists(e) }
+    let at: u64 = 8
+    while list.next(mut at) is .Some(row) {
+        let k = binding(index, models, row.name)?
+        index[k].selected = true
+    }
+    for x in index { if x.selected { p.stats.selected_models += 1 } }
+    if p.stats.selected_models > l.max_models { fail .Limit(.Assembly) }
+    for i in 0..index.len() { if index[i].selected { index[i].bounds = measure(models[index[i].source], l, mut p.stats)? } }
+    bump(mut p.stats.files, 1, l.max_files)?
+    bump(mut p.stats.output_bytes, lists.dtree.len(), l.max_output_bytes)?
+    for i in 0..s.maps.len() { p.maps.push(assemble_map(s.maps[i].id, s.maps[i].bytes, index, models, l, mut p.stats)?) }
+    p.verify_parents(maps, l)?
+    for x in index { if x.selected { p.models.push(NamedModel { source: x.source, model: convert_model(models[x.source], l, mut p.stats)? }) } }
+    p
+}
+
+fn select(mut index: Vec<Indexed>, models: [Model], bytes: [u8]) fails { Error } {
+    let view = vmap.placement.DirBin.parse(bytes, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
+    let at: u64 = 0
+    while view.next(mut at) is .Some(r) {
+        let k = binding(index, models, r.name)?
+        index[k].selected = true
+    }
+}
+
+/// Counts a model's geometry. Only an M2 gives the box its placements lack.
+fn measure(m: Model, l: AssemblyLimits, mut s: AssemblyStats) -> Option<[u32; 6]> fails { Error } {
+    bump(mut s.raw_visit_bytes, m.raw.len(), l.max_raw_visit_bytes)?
+    if m.class == Class.M2 {
+        let r = raw_m2(m.raw)?
+        bump(mut s.vertices, r.vertices.len() / 12, l.max_vertices)?
+        bump(mut s.triangles, r.indices.len() / 12, l.max_triangles)?
+        return .Some(r.bounds)
+    }
+    let r = raw_wmo(m.raw)?
+    bump(mut s.raw_visit_bytes, m.raw.len(), l.max_raw_visit_bytes)?
+    let at: u64 = 0
+    while r.group_at(mut at) is .Some(g) {
+        bump(mut s.vertices, g.vertices.len() / 12, l.max_vertices)?
+        bump(mut s.triangles, g.indices.len() / 12, l.max_triangles)?
+    }
+    .None
+}
+
+fn assemble_map(id: u32, bytes: [u8], index: [Indexed], models: [Model], l: AssemblyLimits, mut s: AssemblyStats) -> vmap.assembly.AssembledMap needs { vmap.Libm } fails { Error } {
+    let view = vmap.placement.DirBin.parse(bytes, vmap.placement.Limits {}) catch { e => fail .Placement(e) }
+    let list: Vec<vmap.placement.Placement> = []
+    let at: u64 = 0
+    while view.next(mut at) is .Some(r) {
+        let k = binding(index, models, r.name)?
+        if models[index[k].source].class == Class.Wmo && r.bounds.is_none() { fail .ModelClass }
+        list.push(vmap.placement.complete(r, index[k].bounds, vmap.placement.Limits {}) catch { e => fail .Bounds(e) })
+    }
+    let c = vmap.assembly.Limits {}
+    c.max_output_bytes = std.num.min(c.max_output_bytes, l.max_output_bytes - s.output_bytes)
+    c.max_associations = std.num.min(c.max_associations, l.max_associations - s.associations)
+    c.max_spawns = std.num.min(c.max_spawns, l.max_records)
+    c.max_tiles = std.num.min(c.max_tiles, l.max_files - s.files)
+    c.bih.max_work = std.num.min(c.bih.max_work, l.max_bih_work - s.bih_work)
+    let map = vmap.assembly.build(id, list, c) catch { e => fail .Assembly(e) }
+    bump(mut s.files, 1 + map.stats.tiles + map.stats.payload_tiles, l.max_files)?
+    bump(mut s.output_bytes, map.stats.output_bytes, l.max_output_bytes)?
+    bump(mut s.associations, map.stats.associations, l.max_associations)?
+    bump(mut s.bih_work, map.stats.bih_work, l.max_bih_work)?
+    s.proof_bytes += map.stats.proof_bytes
+    map
+}
+
+/// A tile without a file of its own must match the nearest ancestor's.
+fn Package.verify_parents(mut p: Package, maps: Maps, l: AssemblyLimits) fails { Error } {
+    for i in 0..p.maps.len() {
+        let .Some(own) = maps.get(p.maps[i].map_id) else { fail .Inventory }
+        for j in 0..p.maps[i].tiles.len() {
+            if p.maps[i].tiles[j].payload.len() > 0 { continue }
+            let parent = own.parent_map_id
+            while true {
+                let .Some(id) = parent else { fail .MissingAncestor }
+                bump(mut p.stats.ancestor_steps, 1, l.max_ancestor_steps)?
+                let .Some(entry) = maps.get(id) else { fail .Inventory }
+                if p.tile_of(id, p.maps[i].tiles[j].x, p.maps[i].tiles[j].y) is .Some((m, t)) {
+                    let payload = p.maps[m].tiles[t].payload.view_of()
+                    if payload.len() > 0 {
+                        bump(mut p.stats.validation_bytes, p.maps[i].ordered.len() + p.maps[i].tiles[j].index.len() + payload.len(), l.max_validation_bytes)?
+                        vmap.assembly.verify_associations(payload, p.maps[i].tiles[j].index, p.maps[i].ordered, vmap.assembly.Limits {}, true) catch { e => fail .Assembly(e) }
+                        break
+                    }
+                }
+                parent = entry.parent_map_id
+            }
+        }
+    }
+}
+
+fn Package.tile_of(p: Package, map: u32, x: u16, y: u16) -> Option<(u64, u64)> {
+    for i in 0..p.maps.len() {
+        if p.maps[i].map_id != map { continue }
+        for j in 0..p.maps[i].tiles.len() { if p.maps[i].tiles[j].x == x && p.maps[i].tiles[j].y == y { return .Some((i, j)) } }
+    }
+    .None
+}
+
+fn convert_model(m: Model, l: AssemblyLimits, mut s: AssemblyStats) -> vmap.vmo.Model fails { Error } {
+    // The same number of strict readings as the Rust crate counts.
+    let visits: u64 = if m.class == Class.Wmo { 3 } else { 2 }
+    for _ in 0..visits { bump(mut s.raw_visit_bytes, m.raw.len(), l.max_raw_visit_bytes)? }
+    let c = vmap.vmo.Limits {}
+    c.max_bytes = std.num.min(c.max_bytes, l.max_output_bytes - s.output_bytes)
+    c.max_work = std.num.min(c.max_work, l.max_bih_work - s.bih_work)
+    let out = convert_raw(m.class, m.raw, c)?
+    bump(mut s.files, 1, l.max_files)?
+    bump(mut s.output_bytes, out.stats.bytes, l.max_output_bytes)?
+    bump(mut s.bih_work, out.stats.build_work, l.max_bih_work)?
+    out
+}
+
+fn convert_raw(class: Class, raw: [u8], c: vmap.vmo.Limits) -> vmap.vmo.Model fails { Error } {
+    if class == Class.M2 {
+        let m = raw_m2(raw)?
+        return vmap.vmo.convert_m2(m, c) catch { e => fail .Vmo(e) }
+    }
+    let w = raw_wmo(raw)?
+    vmap.vmo.convert_wmo(w, c) catch { e => fail .Vmo(e) }
+}
