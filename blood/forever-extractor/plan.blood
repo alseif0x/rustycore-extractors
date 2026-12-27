@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (plan.rs, plan/publication.rs).
+/// The plan of a product run. Its first line is a version, and every version
+/// allows one fixed set of parts for one client build or one line of builds.
+namespace extractor.plan
+
+pub struct Entry { pub name: str, pub id: u32 }
+
+pub struct Plan {
+    /// The version, or 0 for versions 1 to 8, which follow from the other parts.
+    pub profile: u8
+    pub build: u32
+    pub catalog: db2.catalog.Catalog
+    pub locale: casc.Locale
+    pub index: casc.index.Layout
+    pub root: casc.root.Layout
+    /// Whether the run takes keys from the caller.
+    pub keys: bool
+    /// None when the collision run keeps its records in memory.
+    pub disk: Option<DiskBudget>
+    pub map_domain: Option<u32>
+    pub components: u8
+    pub db2: Vec<Entry>
+    pub terrain: Selection
+    pub navigation: Selection
+    pub pack: bool
+    pub big_base_unit: bool
+    pub skip_liquids: bool
+    pub maximum_slope: u8
+    pub non_steep_slope: u8
+    pub offmesh: Option<Vec<OffMeshConnection>>
+}
+
+const DB2: u8 = 1
+const TERRAIN: u8 = 8
+const COLLISION: u8 = 16
+const NAVIGATION: u8 = 32
+const ALL_MAPS: str = "all-available-maps"
+
+fn between(v: u8, a: u8, b: u8) -> bool { v >= a && v <= b }
+/// Versions whose terrain can cover all maps that the client has.
+fn has_available_terrain(v: u8) -> bool { v == 12 || v == 13 || v == 20 || v == 24 || v == 25 || v == 27 || v == 51 || v == 61 || v == 62 }
+/// Versions that make navigation for all available maps from a finished package.
+pub fn is_available_navigation(v: u8) -> bool { between(v, 52, 57) || v == 63 }
+
+/// The catalogue that a version names, or the first one without naming it.
+fn catalog_of(v: u8) -> db2.catalog.Catalog {
+    if v == 4 { .Build70205 } else if v == 5 || v == 9 { .Build70338 } else if between(v, 10, 13) { .Build70374 } else if v == 14 { .Build70425 } else if between(v, 15, 57) { .Build70450 } else if v >= 58 { .Build70862 } else { .Pinned }
+}
+fn most_tables(c: db2.catalog.Catalog) -> u64 { if c == db2.catalog.Catalog.Pinned { 1126 } else { 1161 } }
+
+// The names of the collision profiles.
+
+/// What a version with available or selected geometry calls its parts.
+pub struct Geometry { pub product: str, pub coverage: str, pub objects: str, pub models: str }
+
+/// The middle of the names of versions 30 to 49.
+pub fn series(v: u8) -> Option<str> {
+    let material = "material-filtered-wmo"
+    let front = match v {
+        30 => return .Some("available-map-root-omissions")
+        31 => return .Some("available-map-model-root-omissions")
+        32 => return .Some("available-map-model-root-omissions-request-capacity")
+        33 => return .Some("available-vacated-wmo")
+        34 => return .Some("available-empty-wmo")
+        35 => return .Some("available-unselected-wmo")
+        36 => return .Some(material)
+        37 => "dependency-heavy"
+        38 => "source-heavy"
+        39 => "read-heavy"
+        40 => "model-heavy"
+        41 => "source-expanded"
+        42 => "model-output-expanded"
+        43 => "model-bytes-expanded"
+        44 => "source-expanded-v2"
+        45 => "placement-expanded"
+        46 => "assembly-expanded"
+        47 => "gameobject-expanded"
+        48 => "gameobject-missing-root"
+        49 => "gameobject-root-encrypted-unavailable"
+        _ => return .None
+    }
+    .Some("$front-$material")
+}
+
+pub fn geometry(v: u8) -> Option<Geometry> {
+    let objects = "excluded-by-profile-v1"
+    let models = "placement-only-v1"
+    if v == 47 {
+        objects = "available-fdid-direct-v1"
+        models = "placement-and-gameobject-v1"
+    } else if v == 48 {
+        objects = "available-fdid-direct-missing-root-v1"
+        models = "placement-and-gameobject-with-missing-root-v1"
+    } else if v == 49 || v == 51 || v == 62 {
+        objects = "available-fdid-direct-root-absent-or-encrypted-unavailable-v1"
+        models = "placement-and-gameobject-with-root-absent-or-encrypted-unavailable-v1"
+    } else if v == 50 {
+        objects = "source-only-v1"
+        models = "source-only-v1"
+    }
+    let product = ""
+    let coverage = ""
+    if series(v) is .Some(name) {
+        product = "linux70450-$name-vmap-product-v1"
+        coverage = "linux70450-$name-coverage-v${v - 27}"
+    } else if v == 22 || v == 28 {
+        product = "linux70450-selected-map-geometry-vmap-product-v1"
+        coverage = "linux70450-selected-map-geometry-coverage-v1"
+    } else if v == 29 {
+        product = "linux70450-authenticated-available-map-geometry-vmap-product-v1"
+        coverage = "linux70450-available-map-geometry-coverage-v2"
+    } else if v == 50 {
+        product = "linux70450-liquid-object-complete-source-vmap-product-v1"
+        coverage = "linux70450-liquid-object-complete-source-coverage-v23"
+    } else if v == 51 {
+        product = "linux70450-db2-terrain-liquid-vmap-product-v1"
+        coverage = "linux70450-db2-terrain-liquid-vmap-coverage-v1"
+    } else if v == 62 {
+        product = "linux-schema70862-db2-gt-cameras-terrain-vmap-product-v1"
+        coverage = "linux-schema70862-available-map-geometry-coverage-v1"
+    } else { return .None }
+    .Some(Geometry { product, coverage, objects, models })
+}
+
+fn is_compatible(v: u8) -> bool { v == 14 || v == 15 || v == 18 }
+/// The name of the collision profile that matches the C++ tools.
+pub fn compatible(v: u8) -> str { if v == 14 { "linux70425-compatible-gnu15-vmap-product-v1" } else { "linux70450-compatible-gnu15-vmap-product-v1" } }
+const COMPATIBLE_COVERAGE: str = "compatible-collision-coverage-v1"
+
+// Questions about a plan.
+
+pub fn Plan.contains(p: Plan, c: casc.package.Component) -> bool { p.components & c.bit() != 0 }
+pub fn Plan.has_table(p: Plan, name: str) -> bool {
+    for e in p.db2 { if e.name == name { return true } }
+    false
+}
+
+pub fn Plan.version(p: Plan) -> u8 {
+    if p.profile != 0 { return p.profile }
+    if p.map_domain.is_some() { return 8 }
+    if p.offmesh.is_some() { return 6 }
+    if p.catalog == db2.catalog.Catalog.Build70205 { return 4 }
+    if p.catalog == db2.catalog.Catalog.Build70338 { return 5 }
+    if p.disk.is_some() { 3 } else if p.keys { 2 } else { 1 }
+}
+pub fn Plan.contract(p: Plan) -> str { "forever-product-v${p.version()}" }
+
+/// Exactly these tables in this order.
+fn Plan.only(p: Plan, names: [str]) -> bool {
+    if p.db2.len() != names.len() { return false }
+    for i in 0..names.len() { if p.db2[i].name != names[i] { return false } }
+    true
+}
+fn Plan.default_slopes(p: Plan) -> bool { !p.big_base_unit && !p.skip_liquids && p.maximum_slope == 55 && p.non_steep_slope == 55 }
+
+// Reading.
+
+/// Newer navigation plans are an older plan with other words in a few lines.
+fn parse_available(t: str, v: u8) -> Plan fails { extractor.Error } {
+    let p = parse(replace_first(replace_first(t, "forever-product\t$v\n", "forever-product\t23\n"), "navigation\t$ALL_MAPS\n", "navigation\tmap:0\n"))?
+    p.profile = v
+    p.navigation = .All
+    p.finish(t)?
+    p
+}
+
+fn parse_later_navigation(t: str) -> Plan fails { extractor.Error } {
+    let l = Lines { text: t.clone() }
+    let _ = l.next()
+    let .Some(line) = l.next() else { fail no("product_plan_format") }
+    if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+    if !line.starts_with("build\t") { fail no("product_plan_format") }
+    let build = line[6..line.len()].clone()
+    let older = replace_first(replace_first(replace_first(t, "forever-product\t63\n", "forever-product\t57\n"), "build\t$build\n", "build\t70450\n"), "schema-catalog\twowdbdefs-70862-v1\n", "schema-catalog\twowdbdefs-70450-v1\n")
+    let p = parse(older)?
+    p.profile = 63
+    p.build = decimal(build)?
+    p.catalog = .Build70862
+    p.finish(t)?
+    p
+}
+
+/// The plan is sound, and the text is its only spelling.
+fn Plan.finish(p: Plan, t: str) fails { extractor.Error } {
+    p.validate()?
+    if p.render() != t { fail no("product_plan_noncanonical") }
+}
+
+pub fn parse(t: str) -> Plan fails { extractor.Error } {
+    if t.len() > extractor.MAX_PLAN_BYTES { fail no("product_plan_size") }
+    if t.starts_with("forever-product\t63\n") { return parse_later_navigation(t)? }
+    for v in 52..58u8 { if t.starts_with("forever-product\t$v\n") { return parse_available(t, v)? } }
+    for b in std.bytes.of_str(t) { if b != 9 && b != 10 && (b < 32 || b > 126) { fail no("product_plan_format") } }
+    let l = Lines { text: t.clone() }
+    let version = l.field("forever-product")?
+    let v = decimal(version) catch { _ => fail no("product_plan_version") }
+    if v < 1 || v > 62 || v == 7 { fail no("product_plan_version") }
+    let p = read(mut l, v.to_u8())?
+    p.finish(t)?
+    p
+}
+
+fn read(mut l: Lines, v: u8) -> Plan fails { extractor.Error } {
+    let build = decimal(l.field("build")?)?
+    let .Some(locale) = casc.Locale.parse(l.field("locale")?) else { fail no("product_plan_locale") }
+    let index: casc.index.Layout = match l.field("index")? {
+        "contiguous" => .Contiguous
+        "paged" => .Paged
+        _ => fail no("product_plan_index")
+    }
+    let root: casc.root.Layout = match l.field("root")? {
+        "headerless-18125" => .Headerless18125
+        "header-30080" => .Header30080
+        "header-50893-v1" => .Header50893V1
+        "header-50893-v2" => .Header50893V2
+        _ => fail no("product_plan_root")
+    }
+    let catalog = catalog_of(v)
+    if catalog != db2.catalog.Catalog.Pinned { l.expect("schema-catalog", catalog.id(), "product_plan_schema_catalog")? }
+    let keys = false
+    if v > 1 {
+        let word = l.field("decryption")?
+        keys = word == "provided-salsa20-v1"
+        if !keys && (v == 2 || word != "disabled") { fail no("product_plan_decryption") }
+    }
+    if between(v, 25, 51) || v >= 58 {
+        let word = l.field("partial_encrypted_sections") catch { _ => fail no("product_plan_partial_encrypted_sections") }
+        if word != "declared-skip" { fail no("product_plan_partial_encrypted_sections") }
+    }
+    let disk: Option<DiskBudget> = .None
+    if v == 3 || v == 8 || is_compatible(v) || v == 21 || v == 22 || between(v, 28, 51) || v == 62 || (between(v, 4, 6) && l.follows("collision-storage\t")) { disk = .Some(DiskBudget.parse(mut l)?) }
+    let map_domain: Option<u32> = .None
+    if geometry(v) is .Some(g) {
+        l.expect("collision-profile", g.product, "product_plan_collision_profile")?
+        let domain = l.field("collision-domain")?
+        if v == 22 || v == 28 { map_domain = .Some(one_map(domain)?) } else if domain != ALL_MAPS { fail no("product_plan_collision_domain") }
+        l.expect("collision-coverage", g.coverage, "product_plan_collision_coverage")?
+        l.expect("gameobject-scope", g.objects, "product_plan_gameobject_scope")?
+        l.expect("model-scope", g.models, "product_plan_model_scope")?
+    } else if is_compatible(v) {
+        l.expect("collision-profile", compatible(v), "product_plan_collision_profile")?
+        let domain = l.field("collision-domain")?
+        if domain != ALL_MAPS { map_domain = .Some(one_map(domain)?) }
+        l.expect("collision-coverage", COMPATIBLE_COVERAGE, "product_plan_collision_coverage")?
+    } else if v == 8 || v == 21 { map_domain = .Some(parse_domain(mut l)?) }
+    let components: u8 = 0
+    for name in l.field("components")?.split(",") {
+        let c = casc.package.Component.named(name) catch { _ => fail no("product_plan_components") }
+        if components & c.bit() != 0 { fail no("product_plan_components") }
+        components |= c.bit()
+    }
+    let word = l.field("terrain")?
+    let terrain: Selection = .All
+    if !has_available_terrain(v) || word != ALL_MAPS {
+        terrain = Selection.parse(word)?
+        if has_available_terrain(v) && terrain == Selection.All { fail no("product_plan_selection") }
+    }
+    let pack = boolean(l.field("pack")?)?
+    let navigation = Selection.parse(l.field("navigation")?)?
+    let big_base_unit = boolean(l.field("big-base-unit")?)?
+    let skip_liquids = boolean(l.field("skip-liquids")?)?
+    let maximum_slope = decimal(l.field("maximum-slope")?)?
+    let non_steep_slope = decimal(l.field("non-steep-slope")?)?
+    if maximum_slope > 90 || non_steep_slope > 90 { fail no("product_plan_slopes") }
+    let offmesh: Option<Vec<OffMeshConnection>> = .None
+    if v == 6 || ((v == 8 || v == 21) && navigation != Selection.None) {
+        l.expect("offmesh", OFFMESH_PROFILE, "product_plan_offmesh")?
+        let links: Vec<OffMeshConnection> = []
+        while l.follows("offmesh-connection\t") {
+            if links.len() == MAX_OFFMESH_CONNECTIONS { fail no("product_plan_offmesh_limit") }
+            links.push(OffMeshConnection.parse(l.next() ?? "")?)
+        }
+        offmesh = .Some(move links)
+    }
+    let tables: Vec<Entry> = []
+    while l.next() is .Some(line) {
+        if tables.len() == most_tables(catalog) { fail no("product_plan_size") }
+        let f: Vec<str> = []
+        for w in line.split("\t") { f.push(w.clone()) }
+        if f.len() != 3 || f[0] != "db2" { fail no("product_plan_format") }
+        tables.push(Entry { name: f[1].clone(), id: decimal(f[2])? })
+    }
+    Plan { profile: if v >= 9 { v } else { 0 }, build, catalog, locale, index, root, keys, disk, map_domain, components, db2: move tables, terrain, navigation, pack, big_base_unit, skip_liquids, maximum_slope: maximum_slope.to_u8(), non_steep_slope: non_steep_slope.to_u8(), offmesh: move offmesh }
+}
+
+fn one_map(t: str) -> u32 fails { extractor.Error } {
+    if !t.starts_with("map:") { fail no("product_plan_collision_domain") }
+    decimal(t[4..t.len()])?
+}
+
+// Checking.
+
+pub fn Plan.validate(p: Plan) fails { extractor.Error } {
+    p.check_version()?
+    if p.profile == 0 || p.profile == 21 { check_domain(p)? }
+    if p.offmesh is .Some(links) {
+        let fits = p.profile == 21 || (p.catalog == db2.catalog.Catalog.Pinned && (p.build == 70170 || p.build == 70205))
+        if !fits || !p.contains(.Navigation) { fail no("product_plan_offmesh_scope") }
+        if links.len() > MAX_OFFMESH_CONNECTIONS { fail no("product_plan_offmesh_limit") }
+    }
+    if p.profile == 0 {
+        if p.build != 70170 && p.build != 70205 && p.build != 70338 { fail no("product_plan_build") }
+        let expected: db2.catalog.Catalog = if p.build == 70338 { .Build70338 } else { .Pinned }
+        if p.catalog != expected && !(p.build == 70205 && p.catalog == db2.catalog.Catalog.Build70205) { fail no("product_plan_schema_catalog") }
+        if p.build == 70338 && p.components != DB2 { fail no("product_plan_component_scope") }
+    }
+    if p.disk.is_some() && !p.contains(.Collision) { fail no("product_plan_dependencies") }
+    p.check_tables()?
+    if p.contains(.Db2) == p.db2.is_empty() { fail no("product_plan_dependencies") }
+    if p.contains(.Terrain) == (p.terrain == Selection.None) || p.contains(.Navigation) == (p.navigation == Selection.None) { fail no("product_plan_dependencies") }
+    if p.non_steep_slope > p.maximum_slope { fail no("product_plan_slopes") }
+    if p.contains(.Cameras) && (!p.contains(.Db2) || !p.has_table("CinematicCamera")) { fail no("product_plan_dependencies") }
+    if p.contains(.Navigation) && p.profile != 23 && !is_available_navigation(p.profile) {
+        let needed = DB2 | TERRAIN | COLLISION
+        if p.components & needed != needed || (p.map_domain.is_none() && p.terrain != Selection.All) || !p.has_table("Map") || !p.has_table("LiquidType") { fail no("product_plan_dependencies") }
+    } else if !p.default_slopes() { fail no("product_plan_options") }
+    if p.render().len() > extractor.MAX_PLAN_BYTES { fail no("product_plan_size") }
+}
+
+fn Plan.check_tables(p: Plan) fails { extractor.Error } {
+    if p.db2.len() > most_tables(p.catalog) { fail no("product_plan_size") }
+    let ids: std.Set<u32> = std.Set.new()
+    for i in 0..p.db2.len() {
+        let e = p.db2[i]
+        let .Some(t) = db2.catalog.declared(p.catalog, e.name) else { fail no("product_plan_schema") }
+        // The two versions with a fixed list already checked its order.
+        let ordered = i == 0 || p.profile == 50 || p.profile == 51 || std.text.cmp(p.db2[i - 1].name, e.name) == Ordering.Less
+        if t.file_data_id != e.id || ids.contains(e.id) || !ordered { fail no("product_plan_schema") }
+        ids.insert(e.id)
+    }
+}
+
+/// The build, the parts and the options that the version allows.
+fn Plan.check_version(p: Plan) fails { extractor.Error } {
+    let v = p.profile
+    if v == 0 { return }
+    let build: u32 = if v == 9 { 70338 } else if v <= 13 { 70374 } else if v == 14 { 70425 } else if v == 58 { 70862 } else { 70450 }
+    if if v >= 59 { !casc.admission.is_schema_bound_build(p.build) } else { p.build != build } { fail no("product_plan_build") }
+    if p.catalog != catalog_of(v) { fail no("product_plan_schema_catalog") }
+    let components: u8 = match v {
+        9 | 11 | 19 | 60 => 7
+        12 | 13 | 20 => TERRAIN
+        14 | 15 | 18 | 22 => COLLISION
+        21 => DB2 | TERRAIN | COLLISION | NAVIGATION
+        23 | 63 => NAVIGATION
+        24 | 25 | 27 => DB2 | TERRAIN
+        51 => DB2 | TERRAIN | COLLISION
+        61 => 7 | TERRAIN
+        62 => 7 | TERRAIN | COLLISION
+        10 | 16 | 17 | 26 | 58 | 59 => DB2
+        _ => if between(v, 28, 50) { DB2 | COLLISION } else { NAVIGATION }
+    }
+    let scope = p.components == components && p.disk.is_some() == p.contains(.Collision)
+    // The first versions leave the keys to a later check, or allow them.
+    if v > 13 && v != 16 && v != 19 { scope = scope && p.keys == (v == 17 || v == 18) }
+    // One map, no map, or the choice of the caller.
+    if v == 21 || v == 28 { scope = scope && p.map_domain.is_some() } else if !is_compatible(v) && v != 22 { scope = scope && p.map_domain.is_none() }
+    if v == 21 {
+        if !scope || !p.has_table("Map") || !p.has_table("LiquidType") { fail no("product_plan_component_scope") }
+        let id = p.map_domain ?? 0
+        if p.terrain != Selection.Map(id) || p.navigation != Selection.Map(id) { fail no("product_plan_map_domain_selection") }
+        return
+    }
+    scope = scope && p.offmesh.is_none()
+    let terrain = p.terrain == Selection.All || p.terrain.is_map()
+    // The first versions of each kind check less here and more afterwards.
+    if between(v, 9, 13) || v == 16 || v == 17 || v == 19 || v == 20 {
+        if v == 12 || v == 13 {
+            if !scope { fail no("product_plan_component_scope") }
+            if p.keys || !p.db2.is_empty() || !terrain || p.navigation != Selection.None { fail no("product_plan_dependencies") }
+            return
+        }
+        if v == 20 {
+            if !scope { fail no("product_plan_component_scope") }
+            if !p.db2.is_empty() || p.navigation != Selection.None { fail no("product_plan_dependencies") }
+            if !terrain { fail no("product_terrain_selection") }
+            return
+        }
+        // Keys are compared last.
+        if p.components != components || p.disk.is_some() || p.map_domain.is_some() || p.offmesh.is_some() { fail no("product_plan_component_scope") }
+        if p.terrain != Selection.None || p.navigation != Selection.None { fail no("product_plan_dependencies") }
+        if (v == 17) != p.keys && (v == 16 || v == 17 || v == 19) { fail no("product_plan_component_scope") }
+        return
+    }
+    if v != 24 { scope = scope && p.pack && p.default_slopes() }
+    if v == 23 || v == 52 || is_compatible(v) || v == 22 { scope = scope && p.db2.is_empty() }
+    if !p.contains(.Terrain) { scope = scope && p.terrain == Selection.None }
+    if v == 51 { scope = scope && p.terrain == Selection.All }
+    if v == 23 { scope = scope && p.navigation.is_map() } else if is_available_navigation(v) { scope = scope && p.navigation == Selection.All } else { scope = scope && p.navigation == Selection.None }
+    if !scope { fail no("product_plan_component_scope") }
+    let tables = match v {
+        24 | 25 | 28 => p.only(["Map"])
+        27 | 61 | 62 => p.has_table("Map")
+        47 | 48 | 49 => p.only(["GameObjectDisplayInfo", "Map"])
+        50 => p.only(["GameObjectDisplayInfo", "Map", "LiquidObject"])
+        51 => p.only(["GameObjectDisplayInfo", "Map", "LiquidObject", "LiquidMaterial", "LiquidType"])
+        _ => if between(v, 29, 46) { p.only(["Map"]) } else if is_available_navigation(v) { p.db2.is_empty() } else { true }
+    }
+    if v == 27 {
+        let maps: u64 = 0
+        for e in p.db2 { if e.name == "Map" { maps += 1 } }
+        tables = maps == 1 && p.db2.len() <= 1161
+    }
+    if !tables { fail no("product_plan_dependencies") }
+    if p.contains(.Terrain) && !terrain { fail no("product_terrain_selection") }
+    if v == 62 {
+        if p.terrain != Selection.All { fail no("product_terrain_selection") }
+        for name in ["GameObjectDisplayInfo", "LiquidMaterial", "LiquidType"] { if !p.has_table(name) { fail no("product_plan_dependencies") } }
+    }
+    if (between(v, 48, 51) || v == 62) && p.disk is .Some(b) { if !b.is_small() { fail no("product_plan_disk_budget") } }
+}
+
+// Writing.
+
+/// The plan in its only spelling.
+pub fn Plan.render(p: Plan) -> str {
+    let v = p.version()
+    let index = match p.index { .Contiguous => "contiguous", .Paged => "paged" }
+    let root = match p.root { .Headerless18125 => "headerless-18125", .Header30080 => "header-30080", .Header50893V1 => "header-50893-v1", .Header50893V2 => "header-50893-v2" }
+    let out = "forever-product\t$v\nbuild\t${p.build}\nlocale\t${p.locale.name()}\nindex\t$index\nroot\t$root\n"
+    if p.catalog != db2.catalog.Catalog.Pinned { out.push("schema-catalog\t${p.catalog.id()}\n") }
+    if p.keys { out.push("decryption\tprovided-salsa20-v1\n") } else if v >= 3 { out.push("decryption\tdisabled\n") }
+    if between(v, 25, 51) || between(v, 58, 62) { out.push("partial_encrypted_sections\tdeclared-skip\n") }
+    if p.disk is .Some(b) { out.push(b.render()) }
+    if geometry(v) is .Some(g) {
+        out.push("collision-profile\t${g.product}\ncollision-domain\t${p.domain_name()}\ncollision-coverage\t${g.coverage}\ngameobject-scope\t${g.objects}\nmodel-scope\t${g.models}\n")
+    } else if is_compatible(v) {
+        out.push("collision-profile\t${compatible(v)}\ncollision-domain\t${p.domain_name()}\ncollision-coverage\t$COMPATIBLE_COVERAGE\n")
+    } else if p.map_domain is .Some(id) { out.push(render_domain(id)) }
+    let names = ""
+    for c in casc.package.COMPONENTS {
+        if p.contains(c) {
+            if !names.is_empty() { names.push(",") }
+            names.push(c.name())
+        }
+    }
+    let terrain = if has_available_terrain(v) && p.terrain == Selection.All { ALL_MAPS } else { p.terrain.render() }
+    let navigation = if is_available_navigation(v) { ALL_MAPS } else { p.navigation.render() }
+    out.push("components\t$names\nterrain\t$terrain\npack\t${p.pack}\nnavigation\t$navigation\nbig-base-unit\t${p.big_base_unit}\nskip-liquids\t${p.skip_liquids}\nmaximum-slope\t${p.maximum_slope}\nnon-steep-slope\t${p.non_steep_slope}\n")
+    if p.offmesh is .Some(links) {
+        out.push("offmesh\t$OFFMESH_PROFILE\n")
+        for c in links { out.push(c.render()) }
+    }
+    for e in p.db2 { out.push("db2\t${e.name}\t${e.id}\n") }
+    out
+}
+fn Plan.domain_name(p: Plan) -> str { if p.map_domain is .Some(id) { "map:$id" } else { ALL_MAPS } }

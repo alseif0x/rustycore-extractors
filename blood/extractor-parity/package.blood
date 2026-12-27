@@ -1,0 +1,9 @@
+/// Runs `forever-extractor` over a case file, for a byte comparison with the Rust crate.
+Package {
+    name: "extractor-parity"
+    src: "."
+    entry: "extractor_parity.main"
+    caps: [.Fs, .Env, .Clock]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "forever-extractor", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-db2", caps: [] }]
+}

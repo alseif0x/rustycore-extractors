@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (plan.rs, plan/disk.rs, plan/offmesh.rs, plan/map_domain.rs).
+/// The lines of a plan and the smaller records in it.
+namespace extractor.plan
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+
+/// Hands out the lines of a plan in their order.
+struct Lines { text: str, at: u64 = 0 }
+
+fn Lines.next(mut l: Lines) -> Option<str> {
+    if l.at >= l.text.len() { return .None }
+    let b = std.bytes.of_str(l.text)
+    let end = std.bytes.find_byte(b, l.at, b.len(), 10)
+    let out = l.text[l.at..end].clone()
+    l.at = end + 1
+    .Some(out)
+}
+fn Lines.follows(l: Lines, start: str) -> bool { std.text.matches_at(l.text, l.at, start) }
+
+/// The value of the next line, which must have this name.
+fn Lines.field(mut l: Lines, key: str) -> str fails { extractor.Error } {
+    let .Some(line) = l.next() else { fail no("product_plan_format") }
+    let parts = std.text.split_once(line, "\t") catch { _ => fail no("product_plan_format") }
+    if parts.before != key || parts.after.is_empty() || parts.after.contains("\t") { fail no("product_plan_format") }
+    parts.after.clone()
+}
+fn Lines.expect(mut l: Lines, key: str, value: str, code: str) fails { extractor.Error } { if l.field(key)? != value { fail no(code) } }
+
+/// A number in its only spelling.
+fn decimal64(t: str, most: u64) -> u64 fails { extractor.Error } {
+    if t.is_empty() || (t.len() > 1 && t.byte(0) == 48) { fail no("product_plan_decimal") }
+    let v: u64 = 0
+    for b in std.bytes.of_str(t) {
+        if !casc.is_digit(b) { fail no("product_plan_decimal") }
+        let d = (b - 48).to_u64()
+        if v > (most - d) / 10 { fail no("product_plan_decimal") }
+        v = v * 10 + d
+    }
+    v
+}
+fn decimal(t: str) -> u32 fails { extractor.Error } { decimal64(t, u32.MAX.to_u64())?.to_u32() }
+fn boolean(t: str) -> bool fails { extractor.Error } { if t == "true" { true } else if t == "false" { false } else { fail no("product_plan_boolean") } }
+
+/// The text with the first occurrence replaced.
+fn replace_first(t: str, from: str, to: str) -> str {
+    let .Ok(at) = try std.text.find(t, from) else { return t.clone() }
+    let a = t[0..at]
+    let b = t[at + from.len()..t.len()]
+    "$a$to$b"
+}
+
+// Which maps a part covers.
+
+@derive(Copy, Eq)
+pub enum Selection {
+    None
+    All
+    Map(u32)
+    Tile(u32, u8, u8)
+}
+
+fn Selection.parse(t: str) -> Selection fails { extractor.Error } {
+    let f: Vec<str> = []
+    for w in t.split(":") { f.push(w.clone()) }
+    if f.len() == 1 && f[0] == "none" { return .None }
+    if f.len() == 1 && f[0] == "all" { return .All }
+    if f.len() == 2 && f[0] == "map" { return .Map(decimal(f[1])?) }
+    if f.len() != 4 || f[0] != "tile" { fail no("product_plan_selection") }
+    let x = decimal(f[2])?
+    let y = decimal(f[3])?
+    if x >= 64 || y >= 64 { fail no("product_plan_selection") }
+    .Tile(decimal(f[1])?, x.to_u8(), y.to_u8())
+}
+
+fn Selection.render(s: Selection) -> str {
+    match s {
+        .None => "none"
+        .All => "all"
+        .Map(m) => "map:$m"
+        .Tile(m, x, y) => "tile:$m:$x:$y"
+    }
+}
+pub fn Selection.is_map(s: Selection) -> bool { match s { .Map(_) => true, _ => false } }
+
+// Where the collision run keeps its records.
+
+@derive(Copy, Eq)
+pub struct DiskBudget { pub raw_bytes: u64, pub wdt_bytes: u64, pub cache_bytes: u64, pub placement_bytes: u64, pub vmo_bytes: u64, pub map_bytes: u64, pub output_bytes: u64 }
+
+pub const MIN_RECORD_BYTES: u64 = 32
+pub const MAX_RECORD_BYTES: u64 = 137_438_953_472
+pub const MAX_DISK_OUTPUT_BYTES: u64 = 68_719_476_736
+const STORAGE: str = "linux-leased-append-disk-world-v1"
+
+fn DiskBudget.validate(b: DiskBudget) fails { extractor.Error } {
+    for n in [b.raw_bytes, b.wdt_bytes, b.cache_bytes, b.placement_bytes, b.vmo_bytes, b.map_bytes] {
+        if n < MIN_RECORD_BYTES || n > MAX_RECORD_BYTES { fail no("product_plan_disk_budget") }
+    }
+    if b.output_bytes < 1 || b.output_bytes > MAX_DISK_OUTPUT_BYTES { fail no("product_plan_disk_budget") }
+}
+
+/// Small enough for the profiles that promise a small run.
+fn DiskBudget.is_small(b: DiskBudget) -> bool {
+    let gib: u64 = 1_073_741_824
+    b.raw_bytes <= 2 * gib && b.output_bytes <= 2 * gib && b.wdt_bytes <= gib / 4 && b.cache_bytes <= gib / 4 && b.placement_bytes <= gib / 4 && b.map_bytes <= gib / 4 && b.vmo_bytes <= gib / 2
+}
+
+fn DiskBudget.parse(mut l: Lines) -> DiskBudget fails { extractor.Error } {
+    l.expect("collision-storage", STORAGE, "product_plan_collision_storage")?
+    let n: [u64; 7] = [0; 7]
+    let names = ["raw", "wdt", "cache", "placement", "vmo", "map", "output"]
+    for i in 0..7u64 {
+        let name = names[i]
+        n[i] = decimal64(l.field("collision-$name-bytes")?, u64.MAX)?
+    }
+    let b = DiskBudget { raw_bytes: n[0], wdt_bytes: n[1], cache_bytes: n[2], placement_bytes: n[3], vmo_bytes: n[4], map_bytes: n[5], output_bytes: n[6] }
+    b.validate()?
+    b
+}
+
+fn DiskBudget.render(b: DiskBudget) -> str {
+    "collision-storage\t$STORAGE\ncollision-raw-bytes\t${b.raw_bytes}\ncollision-wdt-bytes\t${b.wdt_bytes}\ncollision-cache-bytes\t${b.cache_bytes}\ncollision-placement-bytes\t${b.placement_bytes}\ncollision-vmo-bytes\t${b.vmo_bytes}\ncollision-map-bytes\t${b.map_bytes}\ncollision-output-bytes\t${b.output_bytes}\n"
+}
+
+// Links between two points that the ground does not join.
+
+pub const OFFMESH_PROFILE: str = "inline-f32-bits-v1"
+pub const MAX_OFFMESH_CONNECTIONS: u64 = 1024
+
+@derive(Copy)
+pub struct OffMeshConnection { pub map_id: u32, pub row: u8, pub column: u8, pub from_bits: [u32; 3], pub to_bits: [u32; 3], pub radius_bits: u32, pub direction: u8, pub area: u8, pub flags: u16 }
+
+/// The connection as the tile builder takes it.
+pub fn OffMeshConnection.source(c: OffMeshConnection) -> navigation.offmesh.Source {
+    let f = c.from_bits
+    let t = c.to_bits
+    navigation.offmesh.Source { map_id: c.map_id, row: c.row.to_u32(), column: c.column.to_u32(), from: [f32.from_bits(f[0]), f32.from_bits(f[1]), f32.from_bits(f[2])], to: [f32.from_bits(t[0]), f32.from_bits(t[1]), f32.from_bits(t[2])], radius: f32.from_bits(c.radius_bits), connection_flags: c.direction, area: c.area, flags: c.flags }
+}
+
+fn bits(t: str) -> u32 fails { extractor.Error } {
+    if t.len() != 8 { fail no("product_plan_offmesh_bits") }
+    let v: u32 = 0
+    for b in std.bytes.of_str(t) {
+        if !casc.is_digit(b) && !(b >= 'a' && b <= 'f') { fail no("product_plan_offmesh_bits") }
+        v = (v << 4) | (casc.nibble(b) ?? 0).to_u32()
+    }
+    v
+}
+
+fn within(t: str, most: u32) -> u32 fails { extractor.Error } {
+    let v = decimal(t)?
+    if v > most { fail no("product_plan_offmesh") }
+    v
+}
+
+fn OffMeshConnection.parse(line: str) -> OffMeshConnection fails { extractor.Error } {
+    let f: Vec<str> = []
+    for w in line.split("\t") { f.push(w.clone()) }
+    if f.len() != 14 || f[0] != "offmesh-connection" { fail no("product_plan_format") }
+    let map_id = decimal(f[1])?
+    let row = within(f[2], 255)?.to_u8()
+    let column = within(f[3], 255)?.to_u8()
+    let n: [u32; 7] = [0; 7]
+    for i in 0..7u64 { n[i] = bits(f[4 + i])? }
+    let direction = within(f[11], 255)?.to_u8()
+    let area = within(f[12], 255)?.to_u8()
+    let c = OffMeshConnection { map_id, row, column, from_bits: [n[0], n[1], n[2]], to_bits: [n[3], n[4], n[5]], radius_bits: n[6], direction, area, flags: within(f[13], 65535)?.to_u16() }
+    let good = row < 64 && column < 64 && direction <= 1 && area <= 63 && f32.from_bits(n[6]) > 0.0
+    for v in n { good = good && f32.from_bits(v).is_finite() }
+    if !good { fail no("product_plan_offmesh") }
+    c
+}
+
+fn hex8(v: u32) -> str { casc.hex([(v >> 24).to_u8(), (v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()]) }
+
+fn OffMeshConnection.render(c: OffMeshConnection) -> str {
+    let out = "offmesh-connection\t${c.map_id}\t${c.row}\t${c.column}"
+    for v in c.from_bits { out.push("\t${hex8(v)}") }
+    for v in c.to_bits { out.push("\t${hex8(v)}") }
+    out.push("\t${hex8(c.radius_bits)}\t${c.direction}\t${c.area}\t${c.flags}\n")
+    out
+}
+
+// A run for one map and the maps that it builds on.
+
+pub const MAP_DOMAIN_PROFILE: str = "map-and-ancestors-v1"
+pub const GAMEOBJECT_SCOPE_PROFILE: str = "global-startup-v1"
+pub const PLACEMENT_ID_DOMAIN_PROFILE: str = "selected-closure-serial-ids-v1"
+
+fn parse_domain(mut l: Lines) -> u32 fails { extractor.Error } {
+    l.expect("map-domain", MAP_DOMAIN_PROFILE, "product_plan_map_domain")?
+    let id = decimal(l.field("map-id")?)?
+    l.expect("gameobject-scope", GAMEOBJECT_SCOPE_PROFILE, "product_plan_gameobject_scope")?
+    l.expect("placement-ids", PLACEMENT_ID_DOMAIN_PROFILE, "product_plan_placement_ids")?
+    id
+}
+fn render_domain(id: u32) -> str { "map-domain\t$MAP_DOMAIN_PROFILE\nmap-id\t$id\ngameobject-scope\t$GAMEOBJECT_SCOPE_PROFILE\nplacement-ids\t$PLACEMENT_ID_DOMAIN_PROFILE\n" }
+
+/// Whether the parts of the plan agree with its one map.
+fn check_domain(p: Plan) fails { extractor.Error } {
+    let .Some(id) = p.map_domain else { return }
+    let later = p.profile == 21
+    let fits = if later { p.build == 70450 && p.catalog == db2.catalog.Catalog.Build70450 } else { (p.build == 70170 || p.build == 70205) && p.catalog == db2.catalog.Catalog.Pinned }
+    if !fits || p.disk.is_none() { fail no("product_plan_map_domain_scope") }
+    let needed: u8 = if later { 57 } else { 25 }
+    if p.components & needed != needed || !p.has_table("Map") || (later && !p.has_table("LiquidType")) { fail no("product_plan_map_domain_dependencies") }
+    if p.terrain != Selection.Map(id) || !(p.navigation == Selection.Map(id) || (!later && p.navigation == Selection.None)) { fail no("product_plan_map_domain_selection") }
+    if (p.navigation != Selection.None) != p.offmesh.is_some() { fail no("product_plan_map_domain_offmesh") }
+    if p.offmesh is .Some(links) { for c in links { if c.map_id != id { fail no("product_plan_map_domain_offmesh") } } }
+}

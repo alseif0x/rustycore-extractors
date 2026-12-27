@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (lib.rs).
+/// What went wrong in a product command.
+namespace extractor
+
+pub const CONTRACT: str = "forever-product-v1"
+pub const MAX_PLAN_BYTES: u64 = 131_072
+pub const MAX_BINARY_BYTES: u64 = 268_435_456
+
+pub struct Error { pub code: str, pub component: Option<casc.package.Component> }
+
+/// An error that belongs to no component.
+pub fn failure(code: str) -> Error { Error { code: code.clone(), component: .None } }

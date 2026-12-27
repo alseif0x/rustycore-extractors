@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The Blood side of the comparison: the same cases, the same output.
+namespace extractor_parity
+
+struct Words { v: [u8], at: u64 = 0 }
+
+fn Words.u(mut w: Words) -> u32 {
+    w.at += 4
+    std.bytes.load_u32_le(w.v, w.at - 4)
+}
+fn Words.n(mut w: Words) -> u64 { w.u().to_u64() }
+fn Words.text(mut w: Words) -> str {
+    let n = w.n()
+    let out = std.bytes.to_str(w.v[w.at..w.at + n]) ?? ""
+    w.at += (n + 3) / 4 * 4
+    out.clone()
+}
+
+struct Out { b: std.bytes.Bytes }
+
+fn Out.u(mut o: Out, v: u32) { o.b.push_u32_le(v) }
+fn Out.n(mut o: Out, v: u64) { o.b.push_u32_le(v.to_u32()) }
+fn Out.s(mut o: Out, v: str) {
+    o.n(v.len())
+    o.b.push_bytes(std.bytes.of_str(v))
+}
+
+fn plans(mut o: Out, mut w: Words) fails { extractor.Error } {
+    let p = extractor.plan.parse(w.text())?
+    o.u(p.version().to_u32())
+    o.s(p.contract())
+    o.s(p.render())
+    o.u(if p.keys { 1 } else { 0 })
+    if p.offmesh is .Some(links) {
+        for c in links {
+            let s = c.source()
+            for v in [s.map_id, s.row, s.column, s.from[0].to_bits(), s.from[1].to_bits(), s.from[2].to_bits(), s.to[0].to_bits(), s.to[1].to_bits(), s.to[2].to_bits(), s.radius.to_bits(), s.connection_flags.to_u32(), s.area.to_u32(), s.flags.to_u32()] { o.u(v) }
+        }
+    }
+}
+
+fn answer(mut o: Out, mut w: Words, kind: str) fails { extractor.Error } {
+    match kind {
+        "plans" => plans(mut o, mut w)?
+        _ => fail extractor.failure("unknown kind")
+    }
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let kind = args[0]
+    let d = std.sys.Fs.read(args[1])?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at + 4 + std.bytes.load_u32_le(d, at).to_u64() * 4
+        let w = Words { v: d[at + 4..end] }
+        let o = Out { b: std.bytes.Bytes.new() }
+        let result = try answer(mut o, mut w, kind)
+        match result {
+            .Ok(_) => {}
+            .Err(e) => o.s(e.code)
+        }
+        at = end
+        out.push_u32_le(o.b.len().to_u32())
+        out.push_bytes(o.b.view_of())
+    }
+    std.sys.Fs.write(args[2], out.into_vec())?
+}

@@ -16,7 +16,7 @@ a new comparison run.
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
 | `forever-navigation` | `forever-navigation` | ported; synthetic comparison identical |
-| `forever-extractor` | | pending |
+| `forever-extractor` | `forever-extractor` | plans ported; synthetic comparison identical; checks, runs and commands pending |
 
 ```bash
 cd blood && blood check && blood test && blood lint
@@ -24,6 +24,7 @@ terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
 navigation-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR
+extractor-parity/run.sh NEW_WORK_DIR
 casc-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR   # the second outside any Git checkout
 casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 ```

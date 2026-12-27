@@ -1,0 +1,9 @@
+[package]
+name = "extractor-parity"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+forever-casc = { path = "../../../crates/forever-casc" }
+forever-db2 = { path = "../../../crates/forever-db2" }
+forever-extractor = { path = "../../../crates/forever-extractor" }
+[workspace]
