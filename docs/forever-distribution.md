@@ -1261,3 +1261,31 @@ crates and two pinned registry packages are unchanged.
 
 The six v56/v57 reports that v15 already required were ignored by Git, so a clean
 checkout could not build the package. They are now tracked.
+
+The build is reproducible: two fresh builds give the same archive and binary, and
+an offline rebuild from the packaged source gives the same binary. The archive has 1,262
+inventoried files. Archive SHA-256:
+`32fc5543feda7756a301ccf49724fc36d30406e75784f4b141f184343c54dd4f`; binary:
+`f7c2454dde5e78e368a8e09df26ea746682c8751e8a05d47731394cce62d3f5e`; source snapshot:
+`aef5142aa557ebef719b25b3f83253e3eb3b1a22667ec9b4c4223d775a7cbd27`.
+
+The packaged executable then ran a real v62 extraction of build 71619 (run
+`dist16-packaged-71619-20261227T024336Z`): exit 0 in 679 s, and `verify` and
+`verify-links` pass. Compared with the accepted run `v62-all-71619-20261226T201759Z`,
+the extracted data is identical. Twelve files differ, all of them records of the run
+itself: the package and state files and two coverage files that name the producer. The
+client was unchanged. For v63 the packaged executable only repeated `inspect`,
+`verify` and `verify-links` over the accepted navigation package, with identical reports;
+it did not generate navigation again. This text was written after the archive was
+frozen; it is the only difference from the packaged source.
+
+Two earlier packaged runs failed and are retained. In
+`dist16-packaged-71619-20261227T022725Z` the game was open and changed the client's
+`shmem` files, so the extraction stopped with `local_store_input_changed` after 879 s.
+The game must stay closed, or at least not write to `Data`, during an extraction. In
+`dist16-packaged-71619-20261227T024307Z` the output folder was not private and the
+extraction stopped at once with `product_disk_privacy`.
+
+The Rust crates are unchanged from v63, so its closeout stands and was not repeated.
+Server loading, encrypted data, full-world and release authorization remain open. V15 and
+earlier profiles retain their frozen inputs and evidence.

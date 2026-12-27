@@ -6759,3 +6759,12 @@ v63 builds MMaps from a sealed v62 package, without reading the client. Run
 written (655 empty; 2 maps with an encrypted WDT, 2 without one). verify, verify-links
 and the library reader, which checks vertical bounds, pass. RustyCore runtime acceptance
 is the next step. See `docs/forever-product-v63.md`.
+
+### Linux package v16: later builds — 2026-12-27
+
+Source profile v16 packages v58-v63. Two fresh builds and the offline rebuild give the same
+binary. Packaged run `dist16-packaged-71619-20261227T024336Z` repeated the v62
+extraction of build 71619 in 679 s; verify and verify-links pass and the data is
+identical to the accepted run. Two earlier runs failed and are retained: the open game
+changed the client during one, and the output folder of the other was not private. See
+`docs/forever-distribution.md`.
