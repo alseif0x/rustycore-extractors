@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (query: math, model, traverse).
+// The tree walk follows the server's BoundingIntervalHierarchy, whose original
+// author is Christopher Kulla (Sunflow, MIT/X11); see the Rust source.
+/// Rays against checked models. A ray keeps the direction it was given, so a
+/// distance is a ray parameter. Running out of budget is an error, never a miss.
+namespace vmap.query
+
+pub const MAX_NODE_VISITS: u64 = 16_000_000
+pub const MAX_TRIANGLE_TESTS: u64 = 16_000_000
+
+/// `Any` stops at the first hit in tree order, not at the closest one.
+@derive(Copy, Eq)
+pub enum Mode { Nearest, Any }
+
+@derive(Copy)
+pub struct Limits { max_node_visits: u64 = MAX_NODE_VISITS, max_triangle_tests: u64 = MAX_TRIANGLE_TESTS }
+
+/// The work done so far, over every call that shares it.
+@derive(Copy)
+pub struct Budget { limits: Limits, node_visits: u64, triangle_tests: u64 }
+
+pub fn Budget.new(limits: Limits) -> Budget fails { Error } {
+    if limits.max_node_visits > MAX_NODE_VISITS || limits.max_triangle_tests > MAX_TRIANGLE_TESTS { fail .InvalidLimits }
+    Budget { limits, node_visits: 0, triangle_tests: 0 }
+}
+
+fn Budget.charge_node(mut b: Budget) fails { Error } {
+    if b.node_visits >= b.limits.max_node_visits { fail .NodeLimit }
+    b.node_visits += 1
+}
+
+fn Budget.charge_triangle(mut b: Budget) fails { Error } {
+    if b.triangle_tests >= b.limits.max_triangle_tests { fail .TriangleLimit }
+    b.triangle_tests += 1
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, NonFinite, ZeroDirection, InvalidDistance, NodeLimit, TriangleLimit, InvalidTree, StackLimit, UnsafeTraversal, NonFiniteResult, MissingBounds, InvalidScale, SingularTransform, InvalidModel }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "vmap_query_invalid_limits"
+        .NonFinite => "vmap_query_nonfinite_ray"
+        .ZeroDirection => "vmap_query_zero_direction"
+        .InvalidDistance => "vmap_query_invalid_distance"
+        .NodeLimit => "vmap_query_node_limit"
+        .TriangleLimit => "vmap_query_triangle_limit"
+        .InvalidTree => "vmap_query_invalid_tree"
+        .StackLimit => "vmap_query_stack_limit"
+        .UnsafeTraversal => "vmap_query_unsafe_traversal"
+        .NonFiniteResult => "vmap_query_nonfinite_result"
+        .MissingBounds => "vmap_query_missing_bounds"
+        .InvalidScale => "vmap_query_invalid_scale"
+        .SingularTransform => "vmap_query_singular_transform"
+        .InvalidModel => "vmap_query_invalid_model"
+    }
+}
+
+pub fn is_finite(v: f32) -> bool { vmap.finite(v.to_bits()) }
+pub fn all_finite(v: [f32; 3]) -> bool { is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2]) }
+
+@derive(Copy)
+pub struct Ray { origin: [f32; 3], direction: [f32; 3], inverse: [f32; 3] }
+
+pub fn Ray.new(origin: [f32; 3], direction: [f32; 3]) -> Ray fails { Error } {
+    if !all_finite(origin) || !all_finite(direction) { fail .NonFinite }
+    if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 { fail .ZeroDirection }
+    Ray { origin, direction, inverse: [1.0 / direction[0], 1.0 / direction[1], 1.0 / direction[2]] }
+}
+
+pub fn validate_distance(d: f32) fails { Error } { if d.is_nan() || d < 0.0 { fail .InvalidDistance } }
+
+/// The server compares these directions as `f64`, with this tolerance.
+fn fuzzy_nonzero(v: f32) -> bool {
+    let d = v.to_f64()
+    !(d == 0.0 || d.abs() <= 0.0000005 * (d.abs() + 1.0))
+}
+
+/// Where the ray meets a box: 0 inside, infinity for a miss. Only the miss is
+/// used, because the server's own function can give NaN in flat cases.
+pub fn box_intersection(ray: Ray, box: [f32; 6]) -> f32 {
+    let infinity = f32.from_bits(0x7F80_0000)
+    let location: [f32; 3] = [0.0; 3]
+    let candidate: [f32; 3] = [-1.0; 3]
+    let inside = true
+    for axis in 0..3u64 {
+        let side: Option<f32> = if ray.origin[axis] < box[axis] { .Some(box[axis]) } else if ray.origin[axis] > box[axis + 3] { .Some(box[axis + 3]) } else { .None }
+        let .Some(plane) = side else { continue }
+        location[axis] = plane
+        inside = false
+        if ray.direction[axis].to_bits() != 0 { candidate[axis] = (plane - ray.origin[axis]) / ray.direction[axis] }
+    }
+    if inside { return 0.0 }
+    let plane: u64 = 0
+    if candidate[1] > candidate[plane] { plane = 1 }
+    if candidate[2] > candidate[plane] { plane = 2 }
+    if candidate[plane].to_bits() >> 31 != 0 { return infinity }
+    for axis in 0..3u64 {
+        if axis == plane { continue }
+        location[axis] = ray.origin[axis] + candidate[plane] * ray.direction[axis]
+        if location[axis] < box[axis] || location[axis] > box[axis + 3] { return infinity }
+    }
+    length(subtract(location, ray.origin))
+}
+
+pub fn length(v: [f32; 3]) -> f32 { ((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]).sqrt() }
+pub fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+// ---------------------------------------------------------------- tree walk
+
+/// `live` is false for a side that the tree marks as absent.
+@derive(Copy)
+struct Pending { node: u64, near: f32, far: f32, live: bool }
+
+/// A walk through one tree. It gives the objects one at a time; between two of
+/// them the caller may shorten the distance.
+pub struct Walk { now: Pending, stack: [Pending; 65], used: u64, object: u64, objects_end: u64 }
+
+/// None when the ray misses the whole tree. A negative distance is accepted:
+/// a negative scale produces it, and the server walks the tree with it.
+pub fn Walk.start(tree: vmap.bih.View, ray: Ray, distance: f32) -> Option<Walk> {
+    let near: f32 = -1.0
+    let far: f32 = -1.0
+    for axis in 0..3u64 {
+        if !fuzzy_nonzero(ray.direction[axis]) { continue }
+        let a = (f32.from_bits(tree.bounds[axis]) - ray.origin[axis]) * ray.inverse[axis]
+        let b = (f32.from_bits(tree.bounds[axis + 3]) - ray.origin[axis]) * ray.inverse[axis]
+        if a > b {
+            let t = a
+            a = b
+            b = t
+        }
+        if a > near { near = a }
+        if b < far || far < 0.0 { far = b }
+        if far <= 0.0 || near >= distance { return .None }
+    }
+    if near > far { return .None }
+    if near < 0.0 { near = 0.0 }
+    if distance < far { far = distance }
+    let first = Pending { node: 0, near, far, live: true }
+    .Some(Walk { now: first, stack: [first; 65], used: 0, object: 0, objects_end: 0 })
+}
+
+/// The next object to test, or None at the end.
+pub fn Walk.next(mut w: Walk, tree: vmap.bih.View, ray: Ray, distance: f32, mut budget: Budget) -> Option<u32> fails { Error } {
+    while true {
+        if w.object < w.objects_end {
+            let .Some(object) = tree.query_object(w.object) else { fail .InvalidTree }
+            w.object += 1
+            // The next call takes up the waiting nodes once the leaf is done.
+            return .Some(object)
+        }
+        if w.objects_end != 0 {
+            w.objects_end = 0
+            w.object = 0
+            if !w.pop(distance) { return .None }
+        }
+        if !w.descend(tree, ray, mut budget)? && !w.pop(distance) { return .None }
+    }
+    .None
+}
+
+/// Takes the last waiting node that the distance still reaches.
+fn Walk.pop(mut w: Walk, distance: f32) -> bool {
+    while w.used != 0 {
+        w.used -= 1
+        w.now = w.stack[w.used]
+        if !(distance < w.now.near) { return true }
+    }
+    false
+}
+
+/// Goes down from the current node. True at a leaf, or false once the ray leaves.
+fn Walk.descend(mut w: Walk, tree: vmap.bih.View, ray: Ray, mut budget: Budget) -> bool fails { Error } {
+    while true {
+        // Some endless rays reach a side that does not exist; its place may
+        // hold another node, so this cannot be noticed later.
+        if !w.now.live { fail .UnsafeTraversal }
+        budget.charge_node()?
+        let node = w.now.node
+        if node % 3 != 0 { fail .InvalidTree }
+        let .Some(head) = tree.query_word(node) else { fail .InvalidTree }
+        let .Some(left) = tree.query_word(node + 1) else { fail .InvalidTree }
+        let .Some(right) = tree.query_word(node + 2) else { fail .InvalidTree }
+        let axis = (head >> 30).to_u64()
+        let offset = (head & 0x1FFF_FFFF).to_u64()
+        let narrows = head & 0x2000_0000 != 0
+        if axis == 3 {
+            if narrows { fail .InvalidTree }
+            if left == 0 { return false }
+            w.object = offset
+            w.objects_end = offset + left.to_u64()
+            return true
+        }
+        let clips = [f32.from_bits(left), f32.from_bits(right)]
+        let front = (ray.direction[axis].to_bits() >> 31).to_u64()
+        let back = front ^ 1
+        let tf = (clips[front] - ray.origin[axis]) * ray.inverse[axis]
+        let tb = (clips[back] - ray.origin[axis]) * ray.inverse[axis]
+        let near = w.now.near
+        let far = w.now.far
+        if narrows {
+            w.now.node = offset
+            if tf >= near { w.now.near = tf }
+            if tb <= far { w.now.far = tb }
+            if w.now.near > w.now.far { return false }
+            continue
+        }
+        if tf < near && tb > far { return false }
+        let real = [clips[0] != f32.from_bits(0xFF80_0000), clips[1] != f32.from_bits(0x7F80_0000)]
+        let behind = Pending { node: offset + back * 3, near: if tb >= near { tb } else { near }, far, live: real[back] }
+        if tf < near {
+            w.now = behind
+            continue
+        }
+        w.now = Pending { node: offset + front * 3, near, far: if tf <= far { tf } else { far }, live: real[front] }
+        if tb > far { continue }
+        if w.used >= 65 { fail .StackLimit }
+        w.stack[w.used] = behind
+        w.used += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------- models
+
+/// Both ways of holding a model answer the same questions.
+pub trait Geometry {
+    fn model_flags(m: Self) -> u32
+    fn group_total(m: Self) -> u64
+    fn group_at(m: Self, index: u64) -> Option<vmap.vmo.Group>
+    fn tree_over_groups(m: Self) -> Option<vmap.bih.View>
+}
+
+impl Geometry for vmap.vmo.View {
+    fn model_flags(m: Self) -> u32 { m.flags }
+    fn group_total(m: Self) -> u64 { m.groups.len() }
+    fn group_at(m: Self, index: u64) -> Option<vmap.vmo.Group> { if index < m.groups.len() { .Some(m.groups[index]) } else { .None } }
+    fn tree_over_groups(m: Self) -> Option<vmap.bih.View> { m.group_bih }
+}
+
+impl Geometry for vmap.vmo.Owned {
+    fn model_flags(m: Self) -> u32 { m.flags }
+    fn group_total(m: Self) -> u64 { m.groups.len() }
+    fn group_at(m: Self, index: u64) -> Option<vmap.vmo.Group> { m.group(index) }
+    fn tree_over_groups(m: Self) -> Option<vmap.bih.View> { m.tree() }
+}
+
+@derive(Copy)
+pub struct Hit { distance: f32, group: u32, triangle: u32 }
+
+/// A ray in the model's own space. None is a miss.
+pub fn intersect<G: Geometry>(model: G, ray: Ray, max_distance: f32, mode: Mode, ignore_m2: bool, mut budget: Budget) -> Option<Hit> fails { Error } {
+    validate_distance(max_distance)?
+    walk_model<G>(model, ray, max_distance, mode, ignore_m2, mut budget)?
+}
+
+fn walk_model<G: Geometry>(model: G, ray: Ray, max_distance: f32, mode: Mode, ignore_m2: bool, mut budget: Budget) -> Option<Hit> fails { Error } {
+    if ignore_m2 && model.model_flags() & 1 != 0 { return .None }
+    let distance = max_distance
+    let hit: Option<Hit> = .None
+    if model.group_total() == 1 {
+        let .Some(g) = model.group_at(0) else { fail .InvalidModel }
+        let _ = walk_group(g, 0, ray, mut distance, mode, mut budget, mut hit)?
+        return hit
+    }
+    let .Some(tree) = model.tree_over_groups() else {
+        if model.group_total() != 0 { fail .InvalidModel }
+        return .None
+    }
+    let .Some(w) = Walk.start(tree, ray, distance) else { return .None }
+    while w.next(tree, ray, distance, mut budget)? is .Some(ordinal) {
+        let .Some(g) = model.group_at(ordinal.to_u64()) else { fail .InvalidModel }
+        if walk_group(g, ordinal, ray, mut distance, mode, mut budget, mut hit)? && mode == Mode.Any { return hit }
+    }
+    hit
+}
+
+fn walk_group(g: vmap.vmo.Group, ordinal: u32, ray: Ray, mut distance: f32, mode: Mode, mut budget: Budget, mut hit: Option<Hit>) -> bool fails { Error } {
+    if g.triangles.is_empty() { return false }
+    let .Some(tree) = g.mesh_bih else { fail .InvalidModel }
+    let found = false
+    let .Some(w) = Walk.start(tree, ray, distance) else { return false }
+    while w.next(tree, ray, distance, mut budget)? is .Some(triangle) {
+        budget.charge_triangle()?
+        let at = triangle.to_u64() * 12
+        if at + 12 > g.triangles.len() { fail .InvalidModel }
+        let p: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..3u64 {
+            let v = vmap.word(g.triangles, at + i * 4).to_u64() * 12
+            if v + 12 > g.vertices.len() { fail .InvalidModel }
+            p[i] = vmap.floats(vmap.three(g.vertices, v))
+        }
+        if intersect_triangle(p, ray, distance)? is .Some(t) {
+            distance = t
+            hit = .Some(Hit { distance: t, group: ordinal, triangle })
+            found = true
+        }
+        if found && mode == Mode.Any { return true }
+    }
+    found
+}
+
+fn scalar(v: f32) -> f32 fails { Error } {
+    if !is_finite(v) { fail .NonFiniteResult }
+    v
+}
+fn vector(v: [f32; 3]) -> [f32; 3] fails { Error } {
+    if !all_finite(v) { fail .NonFiniteResult }
+    v
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+/// Both faces count. The limits on `u`, `v` and the distance are the server's.
+fn intersect_triangle(p: [[f32; 3]; 3], ray: Ray, distance: f32) -> Option<f32> fails { Error } {
+    let e1 = vector(subtract(p[1], p[0]))?
+    let e2 = vector(subtract(p[2], p[0]))?
+    let h = vector(cross(ray.direction, e2))?
+    let determinant = scalar(vmap.dot(e1, h))?
+    if determinant.abs() < 0.00001f32 { return .None }
+    let factor = scalar(1.0 / determinant)?
+    let s = vector(subtract(ray.origin, p[0]))?
+    let along = scalar(vmap.dot(s, h))?
+    let u = scalar(factor * along)?
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    let q = vector(cross(s, e1))?
+    let across = scalar(vmap.dot(ray.direction, q))?
+    let v = scalar(factor * across)?
+    if v < 0.0 { return .None }
+    if scalar(u + v)? > 1.0 { return .None }
+    let depth = scalar(vmap.dot(e2, q))?
+    let t = scalar(factor * depth)?
+    if t > 0.0 && t < distance { .Some(t) } else { .None }
+}
+
+/// A placed model: its box and the way back into the model's space.
+/// `inverse` is a general inverse; the transpose would give other bits.
+@derive(Copy)
+pub struct Instance { position: [f32; 3], bounds: [f32; 6], inverse: vmap.Matrix, inverse_scale: f32, scale: f32 }
+
+pub fn Instance.new(spawn: vmap.placement.Placement) -> Instance needs { vmap.Libm } fails { Error } {
+    let .Some(b) = spawn.bounds else { fail .MissingBounds }
+    let scale = f32.from_bits(spawn.scale)
+    if !is_finite(scale) || scale == 0.0 { fail .InvalidScale }
+    let inverse_scale = 1.0 / scale
+    if !is_finite(inverse_scale) { fail .InvalidScale }
+    let degrees = vmap.floats(spawn.rotation)
+    for d in degrees { let _ = scalar(vmap.radians(d))? }
+    let m = vmap.rotation(degrees)
+    for row in m.m { let _ = vector(row)? }
+    let bounds = [f32.from_bits(b[0]), f32.from_bits(b[1]), f32.from_bits(b[2]), f32.from_bits(b[3]), f32.from_bits(b[4]), f32.from_bits(b[5])]
+    Instance { position: vmap.floats(spawn.position), bounds, inverse: invert(m.m)?, inverse_scale, scale }
+}
+
+fn invert(m: [[f32; 3]; 3]) -> vmap.Matrix fails { Error } {
+    let out: [[f32; 3]; 3] = [
+        [m[1][1] * m[2][2] - m[1][2] * m[2][1], m[0][2] * m[2][1] - m[0][1] * m[2][2], m[0][1] * m[1][2] - m[0][2] * m[1][1]]
+        [m[1][2] * m[2][0] - m[1][0] * m[2][2], m[0][0] * m[2][2] - m[0][2] * m[2][0], m[0][2] * m[1][0] - m[0][0] * m[1][2]]
+        [m[1][0] * m[2][1] - m[1][1] * m[2][0], m[0][1] * m[2][0] - m[0][0] * m[2][1], m[0][0] * m[1][1] - m[0][1] * m[1][0]]
+    ]
+    for row in out { let _ = vector(row)? }
+    let determinant = scalar(vmap.dot(m[0], [out[0][0], out[1][0], out[2][0]]))?
+    if determinant.abs() <= 0.000001f32 { fail .SingularTransform }
+    let factor = scalar(1.0 / determinant)?
+    for i in 0..3u64 { for j in 0..3u64 { out[i][j] = scalar(out[i][j] * factor)? } }
+    vmap.Matrix { m: out }
+}
+
+pub fn Instance.intersect<G: Geometry>(s: Instance, model: G, ray: Ray, max_distance: f32, mode: Mode, ignore_m2: bool, mut budget: Budget) -> Option<Hit> fails { Error } {
+    validate_distance(max_distance)?
+    if box_intersection(ray, s.bounds) == f32.from_bits(0x7F80_0000) { return .None }
+    let moved = vector(subtract(ray.origin, s.position))?
+    let turned = vector(s.inverse.apply(moved))?
+    let origin = vector([turned[0] * s.inverse_scale, turned[1] * s.inverse_scale, turned[2] * s.inverse_scale])?
+    let direction = vector(s.inverse.apply(ray.direction))?
+    let own = Ray.new(origin, direction)?
+    let reach = max_distance * s.inverse_scale
+    if reach.is_nan() { fail .NonFiniteResult }
+    let .Some(hit) = walk_model<G>(model, own, reach, mode, ignore_m2, mut budget)? else { return .None }
+    hit.distance = hit.distance * s.scale
+    if hit.distance.is_nan() { fail .NonFiniteResult }
+    .Some(hit)
+}

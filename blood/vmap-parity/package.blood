@@ -4,5 +4,6 @@ Package {
     src: "."
     entry: "vmap_parity.main"
     caps: [.Fs, .Env]
-    deps: [Dep { name: "forever-vmap", caps: [] }]
+    ffi: Ffi { symbols: ["sinf", "cosf", "asin", "atan2"] }
+    deps: [Dep { name: "forever-vmap", caps: [], allow_ffi: true }]
 }

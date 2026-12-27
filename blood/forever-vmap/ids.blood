@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (placement/ids).
+/// Numbers every placement as the server's extractor does. The key is the
+/// client's id plus the doodad number; the first answer for a key stays.
+/// After one error every later call fails with the same error.
+namespace vmap.ids
+
+pub const MAX_ENTRIES: u64 = 1_000_000
+pub const MAX_MEMORY_BYTES: u64 = 134_217_728
+pub const MAX_PROBES: u64 = 128
+/// What one table slot costs in the Rust structures: 16 for the key and 8 for the number.
+const SLOT_BYTES: u64 = 24
+
+@derive(Copy)
+pub struct Limits { max_entries: u64 = MAX_ENTRIES, max_memory_bytes: u64 = MAX_MEMORY_BYTES, max_probes: u64 = MAX_PROBES }
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, Allocation, CounterExhausted, AssignedIdCollision, ProbeLimit }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "placement_ids_invalid_limits"
+        .Limit => "placement_ids_policy_limit"
+        .Allocation => "placement_ids_allocation"
+        .CounterExhausted => "placement_ids_counter_exhausted"
+        .AssignedIdCollision => "placement_ids_collision"
+        .ProbeLimit => "placement_ids_probe_limit"
+    }
+}
+
+/// `key` is the client id and doodad number plus one, so zero marks a free slot.
+@derive(Copy)
+struct Entry { key: u64, assigned: u32 }
+
+@derive(Copy)
+pub struct Stats { entries: u64, calls: u64, m2_counter_consumed: u64, next_m2_id: Option<u32>, resident_bytes: u64, peak_bytes: u64 }
+
+/// `assigned` holds each number plus one; zero marks a free slot.
+pub struct IdAllocator { keys: Vec<Entry>, assigned: Vec<u64>, limits: Limits, stats: Stats, failed: Option<Error> }
+
+pub fn IdAllocator.new(limits: Limits) -> IdAllocator fails { Error } {
+    if limits.max_entries > MAX_ENTRIES || limits.max_memory_bytes > MAX_MEMORY_BYTES || limits.max_probes > MAX_PROBES { fail .InvalidLimits }
+    let stats = Stats { entries: 0, calls: 0, m2_counter_consumed: 0, next_m2_id: .Some(0xFFFF_FFFE), resident_bytes: 0, peak_bytes: 0 }
+    IdAllocator { keys: [], assigned: [], limits, stats, failed: .None }
+}
+
+pub fn IdAllocator.assign(mut a: IdAllocator, client: u32, doodad: u16, is_wmo: bool) -> u32 fails { Error } {
+    if a.failed is .Some(e) { fail e }
+    a.assign_new(client, doodad, is_wmo) catch { e => { a.failed = .Some(e); fail e } }
+}
+
+fn IdAllocator.assign_new(mut a: IdAllocator, client: u32, doodad: u16, is_wmo: bool) -> u32 fails { Error } {
+    a.stats.calls += 1
+    let proposed = client
+    if !is_wmo {
+        // The counter moves even when the key is already known.
+        let .Some(id) = a.stats.next_m2_id else { fail .CounterExhausted }
+        a.stats.next_m2_id = if id == 0 { .None } else { .Some(id - 1) }
+        a.stats.m2_counter_consumed += 1
+        proposed = id
+    }
+    let key = ((client.to_u64() << 16) | doodad.to_u64()) + 1
+    let probes = a.limits.max_probes
+    if !a.keys.is_empty() {
+        let found = a.keys[key_slot(a.keys, key, probes)?]
+        if found.key != 0 { return found.assigned }
+    }
+    if a.stats.entries >= a.limits.max_entries { fail .Limit }
+    if !a.assigned.is_empty() && a.assigned[id_slot(a.assigned, proposed, probes)?] != 0 { fail .AssignedIdCollision }
+    if a.stats.entries + 1 > a.keys.len() / 2 { a.grow()? }
+    let key_at = key_slot(a.keys, key, probes)?
+    let id_at = id_slot(a.assigned, proposed, probes)?
+    a.keys[key_at] = Entry { key, assigned: proposed }
+    a.assigned[id_at] = proposed.to_u64() + 1
+    a.stats.entries += 1
+    proposed
+}
+
+fn IdAllocator.grow(mut a: IdAllocator) fails { Error } {
+    let slots = if a.keys.is_empty() { 2 } else { a.keys.len() * 2 }
+    let peak = a.stats.resident_bytes + slots * SLOT_BYTES
+    if peak > a.limits.max_memory_bytes { fail .Limit }
+    a.stats.peak_bytes = std.num.max(a.stats.peak_bytes, peak)
+    let keys = Vec.filled<Entry>(slots, Entry { key: 0, assigned: 0 })
+    let assigned = Vec.filled<u64>(slots, 0)
+    for e in a.keys {
+        if e.key == 0 { continue }
+        let at = key_slot(keys, e.key, a.limits.max_probes)?
+        keys[at] = e
+        let id_at = id_slot(assigned, e.assigned, a.limits.max_probes)?
+        assigned[id_at] = e.assigned.to_u64() + 1
+    }
+    a.keys = move keys
+    a.assigned = move assigned
+    a.stats.resident_bytes = slots * SLOT_BYTES
+}
+
+@overflow(wrap)
+fn hash(v: u64) -> u64 {
+    let x = (v ^ (v >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let y = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    y ^ (y >> 31)
+}
+
+fn key_slot(keys: [Entry], key: u64, probes: u64) -> u64 fails { Error } {
+    let from = hash(key - 1)
+    for step in 0..std.num.min(keys.len(), probes) {
+        let at = from.wrapping_add(step) & (keys.len() - 1)
+        if keys[at].key == 0 || keys[at].key == key { return at }
+    }
+    fail .ProbeLimit
+}
+
+fn id_slot(ids: [u64], id: u32, probes: u64) -> u64 fails { Error } {
+    let from = hash(id.to_u64())
+    for step in 0..std.num.min(ids.len(), probes) {
+        let at = from.wrapping_add(step) & (ids.len() - 1)
+        if ids[at] == 0 || ids[at] == id.to_u64() + 1 { return at }
+    }
+    fail .ProbeLimit
+}

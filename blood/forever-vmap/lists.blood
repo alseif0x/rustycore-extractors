@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (gameobject_models and its streaming part).
+/// The two game-object model lists: display id and name, plus a box in the
+/// final one. The box covers every vertex, used or not; a later vertex wins a tie.
+namespace vmap.lists
+
+pub const TEMP_MAGIC: [u8] = b"VMAP04E\0"
+pub const DTREE_MAGIC: [u8] = b"VMAP_4.E"
+pub const MAX_LIST_BYTES: u64 = 67_108_864
+pub const MAX_RAW_BYTES: u64 = 67_108_864
+pub const MAX_RAW_VISIT_BYTES: u64 = 268_435_456
+pub const MAX_ROWS: u64 = 1_000_000
+pub const MAX_NAME_BYTES: u64 = 499
+pub const MAX_VERTEX_VISITS: u64 = 128_000_000
+pub const MAX_MEMORY_BYTES: u64 = 268_435_456
+pub const PROFILE: str = "gameobject-model-lists-rowwise-v1"
+/// What one row costs while building: the box, or the streaming plan's entry.
+const BOX_BYTES: u64 = 24
+const ENTRY_BYTES: u64 = 24
+
+@derive(Copy)
+pub struct Limits {
+    max_list_bytes: u64 = MAX_LIST_BYTES
+    max_raw_bytes: u64 = MAX_RAW_BYTES
+    max_raw_visit_bytes: u64 = MAX_RAW_VISIT_BYTES
+    max_rows: u64 = MAX_ROWS
+    max_name_bytes: u64 = MAX_NAME_BYTES
+    max_vertex_visits: u64 = MAX_VERTEX_VISITS
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLimits
+    Limit
+    Allocation
+    Framing
+    Name
+    NonFinite
+    InvertedBounds
+    MissingModel
+    EmptyVertices
+    RawM2(vmap.Error)
+    RawWmo(vmap.wmo.Error)
+    /// Only the streaming builder: used out of order, or with other bytes than planned.
+    State
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "gameobject_models_invalid_limits"
+        .Limit => "gameobject_models_policy_limit"
+        .Allocation => "gameobject_models_allocation"
+        .Framing => "gameobject_models_framing"
+        .Name => "gameobject_models_name"
+        .NonFinite => "gameobject_models_nonfinite"
+        .InvertedBounds => "gameobject_models_inverted_bounds"
+        .MissingModel => "gameobject_models_missing_model"
+        .EmptyVertices => "gameobject_models_empty_vertices"
+        .RawM2(_) => "gameobject_models_raw_m2"
+        .RawWmo(_) => "gameobject_models_raw_wmo"
+        .State => "gameobject_streaming_state"
+    }
+}
+
+/// How much repeated work is allowed. Every other limit stays the same.
+@derive(Copy, Eq)
+pub enum Profile { Bounded, RepeatedRows }
+
+pub fn Profile.id(p: Profile) -> str { if p is .Bounded { PROFILE } else { "gameobject-model-lists-repeated-row-work-v1" } }
+
+pub fn Profile.limits(p: Profile) -> Limits {
+    if p is .Bounded { Limits {} } else { Limits { max_raw_visit_bytes: 274_877_906_944, max_vertex_visits: 4_000_000_000 } }
+}
+
+pub fn Profile.validate_limits(p: Profile, l: Limits) fails { Error } {
+    let cap = p.limits()
+    if l.max_raw_visit_bytes > cap.max_raw_visit_bytes || l.max_vertex_visits > cap.max_vertex_visits { fail .InvalidLimits }
+    reader_limits(l).validate()?
+}
+
+/// The two running totals mean nothing to the list readers.
+fn reader_limits(l: Limits) -> Limits {
+    let out = l
+    out.max_raw_visit_bytes = std.num.min(l.max_raw_visit_bytes, MAX_RAW_VISIT_BYTES)
+    out.max_vertex_visits = std.num.min(l.max_vertex_visits, MAX_VERTEX_VISITS)
+    out
+}
+
+fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_list_bytes > MAX_LIST_BYTES || l.max_raw_bytes > MAX_RAW_BYTES || l.max_raw_visit_bytes > MAX_RAW_VISIT_BYTES || l.max_rows > MAX_ROWS || l.max_name_bytes > MAX_NAME_BYTES || l.max_vertex_visits > MAX_VERTEX_VISITS || l.max_memory_bytes > MAX_MEMORY_BYTES { fail .InvalidLimits }
+}
+
+@derive(Copy)
+pub enum RawModel { M2([u8]), Wmo([u8]) }
+
+@derive(Copy, Eq)
+pub enum Class { M2, Wmo }
+
+@derive(Copy)
+pub struct Row { display_id: u32, name: [u8], model: Option<RawModel> }
+
+@derive(Copy)
+pub struct ModelInfo { class: Class, raw_bytes: u64 }
+
+@derive(Copy)
+pub struct Metadata { display_id: u32, name: [u8], model: Option<ModelInfo> }
+
+@derive(Copy)
+pub struct Stats {
+    rows: u64 = 0
+    m2_rows: u64 = 0
+    wmo_rows: u64 = 0
+    vertex_visits: u64 = 0
+    raw_visit_bytes: u64 = 0
+    temp_bytes: u64 = 0
+    dtree_bytes: u64 = 0
+    resident_bytes: u64 = 0
+    peak_bytes: u64 = 0
+}
+
+pub struct Lists { temp: std.bytes.Bytes, dtree: std.bytes.Bytes, stats: Stats }
+
+struct Sizes { temp: u64, dtree: u64, visits: u64 }
+
+/// Checks one row and adds it to the sizes, before any model is read.
+fn Sizes.add(mut s: Sizes, text: [u8], raw_bytes: Option<u64>, limits: Limits) fails { Error } {
+    name(text, limits)?
+    let .Some(raw) = raw_bytes else { fail .MissingModel }
+    if raw > limits.max_raw_bytes { fail .Limit }
+    s.visits += raw
+    if s.visits > limits.max_raw_visit_bytes { fail .Limit }
+    s.temp += 8 + text.len()
+    s.dtree += 32 + text.len()
+    s.check(limits)?
+}
+
+fn Sizes.check(s: Sizes, limits: Limits) fails { Error } { if s.temp > limits.max_list_bytes || s.dtree > limits.max_list_bytes { fail .Limit } }
+
+pub fn build(rows: [Row], limits: Limits) -> Lists fails { Error } {
+    limits.validate()?
+    if rows.len() > limits.max_rows { fail .Limit }
+    let sizes = Sizes { temp: 8, dtree: 8, visits: 0 }
+    for r in rows { sizes.add(r.name, if r.model is .Some(m) { .Some(raw_len(m)) } else { .None }, limits)? }
+    sizes.check(limits)?
+    // Boxes first: a memory limit that only the lists break is reported after bad models.
+    if rows.len() * BOX_BYTES > limits.max_memory_bytes { fail .Limit }
+    let stats = Stats { rows: rows.len(), temp_bytes: sizes.temp, dtree_bytes: sizes.dtree, raw_visit_bytes: sizes.visits }
+    let boxes = Vec.with_capacity<[u32; 6]>(rows.len())
+    for r in rows {
+        let .Some(m) = r.model else { fail .MissingModel }
+        boxes.push(model_box(m, limits, mut stats)?)
+    }
+    let peak = rows.len() * BOX_BYTES + sizes.temp + sizes.dtree
+    if peak > limits.max_memory_bytes { fail .Limit }
+    let temp = std.bytes.Bytes.with_capacity(sizes.temp)
+    let dtree = std.bytes.Bytes.with_capacity(sizes.dtree)
+    temp.push_bytes(TEMP_MAGIC)
+    dtree.push_bytes(DTREE_MAGIC)
+    for i in 0..rows.len() {
+        entry(mut temp, rows[i].display_id, rows[i].name)
+        entry(mut dtree, rows[i].display_id, rows[i].name)
+        for v in boxes[i] { dtree.push_u32_le(v) }
+    }
+    stats.resident_bytes = sizes.temp + sizes.dtree
+    stats.peak_bytes = peak
+    finished(move temp, move dtree, stats, limits)?
+}
+
+fn finished(move temp: std.bytes.Bytes, move dtree: std.bytes.Bytes, stats: Stats, limits: Limits) -> Lists fails { Error } {
+    let _ = List.parse(temp, false, limits)?
+    let _ = List.parse(dtree, true, limits)?
+    Lists { temp: move temp, dtree: move dtree, stats }
+}
+
+fn entry(mut o: std.bytes.Bytes, id: u32, text: [u8]) {
+    o.push_u32_le(id)
+    o.push_u32_le(text.len().to_u32())
+    o.push_bytes(text)
+}
+
+fn raw_len(m: RawModel) -> u64 { match m { .M2(b) | .Wmo(b) => b.len() } }
+
+fn model_box(m: RawModel, limits: Limits, mut stats: Stats) -> [u32; 6] fails { Error } {
+    let found: Option<[u32; 6]> = .None
+    match m {
+        .M2(b) => {
+            let raw = vmap.RawM2.parse(b, vmap.Limits { max_input_bytes: limits.max_raw_bytes }) catch { e => fail .RawM2(e) }
+            merge(mut found, raw.vertices, limits, mut stats)?
+            stats.m2_rows += 1
+        }
+        .Wmo(b) => {
+            let raw = vmap.wmo.RawWmo.parse(b, vmap.wmo.ConversionLimits { max_raw_bytes: limits.max_raw_bytes }) catch { e => fail .RawWmo(e) }
+            let at: u64 = 0
+            while raw.group_at(mut at) is .Some(g) { merge(mut found, g.vertices, limits, mut stats)? }
+            stats.wmo_rows += 1
+        }
+    }
+    let .Some(b) = found else { fail .EmptyVertices }
+    b
+}
+
+fn merge(mut found: Option<[u32; 6]>, vertices: [u8], limits: Limits, mut stats: Stats) fails { Error } {
+    let count = vertices.len() / 12
+    stats.vertex_visits += count
+    if stats.vertex_visits > limits.max_vertex_visits { fail .Limit }
+    if count == 0 { return }
+    if !vmap.all_finite(vertices) { fail .NonFinite }
+    let b: [u32; 6] = match found {
+        .Some(b) => b
+        .None => {
+            let v = vmap.three(vertices, 0)
+            [v[0], v[1], v[2], v[0], v[1], v[2]]
+        }
+    }
+    for i in 0..count {
+        for axis in 0..3u64 {
+            let bits = vmap.word(vertices, i * 12 + axis * 4)
+            let v = f32.from_bits(bits)
+            if v <= f32.from_bits(b[axis]) { b[axis] = bits }
+            if v >= f32.from_bits(b[axis + 3]) { b[axis + 3] = bits }
+        }
+    }
+    found = .Some(b)
+}
+
+// ---------------------------------------------------------------- reading
+
+/// A checked list. `boxed` tells the final list from the temporary one.
+@derive(Copy)
+pub struct List { bytes: [u8], count: u64, boxed: bool, limits: Limits }
+
+@derive(Copy)
+pub struct ListRow { display_id: u32, name: [u8], bounds: [u32; 6] }
+
+pub fn List.parse(b: [u8], boxed: bool, limits: Limits) -> List fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_list_bytes { fail .Limit }
+    if b.len() < 8 || b[..8] != (if boxed { DTREE_MAGIC } else { TEMP_MAGIC }) { fail .Framing }
+    let at: u64 = 8
+    let count: u64 = 0
+    while at < b.len() {
+        if count == limits.max_rows { fail .Limit }
+        let _ = row(b, mut at, boxed, limits)?
+        count += 1
+    }
+    List { bytes: b, count, boxed, limits }
+}
+
+/// The row at `at`, which starts at 8 and moves to the next one; None at the end.
+pub fn List.next(l: List, mut at: u64) -> Option<ListRow> {
+    if at >= l.bytes.len() { return .None }
+    .Some(row(l.bytes, mut at, l.boxed, l.limits) catch { _ => return .None })
+}
+
+fn row(b: [u8], mut at: u64, boxed: bool, limits: Limits) -> ListRow fails { Error } {
+    if at + 8 > b.len() { fail .Framing }
+    let start = at
+    let size = vmap.word(b, start + 4).to_u64()
+    if size > limits.max_name_bytes { fail .Limit }
+    let end = start + 8 + size
+    if end > b.len() { fail .Framing }
+    let text = b[start + 8..end]
+    name(text, limits)?
+    at = end
+    let bounds: [u32; 6] = [0; 6]
+    if boxed {
+        if end + 24 > b.len() { fail .Framing }
+        bounds = vmap.six(b, end)
+        for v in bounds { if !vmap.finite(v) { fail .NonFinite } }
+        if !vmap.ordered(bounds) { fail .InvertedBounds }
+        at = end + 24
+    }
+    ListRow { display_id: vmap.word(b, start), name: text, bounds }
+}
+
+fn name(b: [u8], limits: Limits) fails { Error } {
+    if b.len() > limits.max_name_bytes { fail .Limit }
+    if b.is_empty() { fail .Name }
+    for c in b { if c == 0 || c > 127 { fail .Name } }
+}
+
+// ---------------------------------------------------------------- one model at a time
+
+@derive(Copy, Eq)
+pub struct Plan { profile: Profile, rows: u64, temp: u64, dtree: u64, raw_visits: u64, planned: u64 }
+
+/// Checks names, sizes and total work. The models themselves come later.
+pub fn Plan.preflight(rows: [Metadata], limits: Limits, profile: Profile) -> Plan fails { Error } {
+    profile.validate_limits(limits)?
+    if rows.len() > limits.max_rows { fail .Limit }
+    let s = Sizes { temp: 8, dtree: 8, visits: 0 }
+    for r in rows { s.add(r.name, if r.model is .Some(m) { .Some(m.raw_bytes) } else { .None }, limits)? }
+    s.check(limits)?
+    let planned = s.temp + s.dtree + rows.len() * ENTRY_BYTES
+    if planned > limits.max_memory_bytes { fail .Limit }
+    Plan { profile, rows: rows.len(), temp: s.temp, dtree: s.dtree, raw_visits: s.visits, planned }
+}
+
+@derive(Copy)
+struct Entry { model: ModelInfo, bound_offset: u64 }
+
+/// Takes the models in row order, one at a time. After one error every later
+/// call fails with the same error, and no partial list can be read.
+pub struct Builder { entries: Vec<Entry>, temp: std.bytes.Bytes, dtree: std.bytes.Bytes, next: u64, limits: Limits, stats: Stats, failed: Option<Error> }
+
+pub fn Builder.new(plan: Plan, rows: [Metadata], limits: Limits, profile: Profile) -> Builder fails { Error } {
+    if Plan.preflight(rows, limits, profile)? != plan { fail .State }
+    let entries = Vec.with_capacity<Entry>(rows.len())
+    let temp = std.bytes.Bytes.with_capacity(plan.temp)
+    let dtree = std.bytes.Bytes.with_capacity(plan.dtree)
+    temp.push_bytes(TEMP_MAGIC)
+    dtree.push_bytes(DTREE_MAGIC)
+    for r in rows {
+        let .Some(model) = r.model else { fail .MissingModel }
+        entry(mut temp, r.display_id, r.name)
+        entry(mut dtree, r.display_id, r.name)
+        entries.push(Entry { model, bound_offset: dtree.len() })
+        for _ in 0..6u64 { dtree.push_u32_le(0) }
+    }
+    let stats = Stats { rows: plan.rows, temp_bytes: plan.temp, dtree_bytes: plan.dtree, raw_visit_bytes: plan.raw_visits, peak_bytes: plan.planned }
+    Builder { entries: move entries, temp: move temp, dtree: move dtree, next: 0, limits, stats, failed: .None }
+}
+
+pub fn Builder.resident_bytes(b: Builder) -> u64 { b.temp.len() + b.dtree.len() + b.entries.len() * ENTRY_BYTES }
+
+pub fn Builder.push(mut b: Builder, m: RawModel) fails { Error } {
+    if b.failed is .Some(e) { fail e }
+    b.push_next(m) catch { e => { b.failed = .Some(e); fail e } }
+}
+
+fn Builder.push_next(mut b: Builder, m: RawModel) fails { Error } {
+    if b.next >= b.entries.len() { fail .State }
+    let e = b.entries[b.next]
+    let class: Class = if m is .M2(_) { .M2 } else { .Wmo }
+    if class != e.model.class || raw_len(m) != e.model.raw_bytes { fail .State }
+    let box = model_box(m, b.limits, mut b.stats)?
+    for i in 0..6u64 { b.dtree.put_u32_le(e.bound_offset + i * 4, box[i]) }
+    b.next += 1
+}
+
+pub fn Builder.finish(move b: Builder) -> Lists fails { Error } {
+    if b.failed is .Some(e) { fail e }
+    if b.next != b.entries.len() { fail .State }
+    let stats = b.stats
+    stats.resident_bytes = b.temp.len() + b.dtree.len()
+    let limits = reader_limits(b.limits)
+    finished(move b.temp, move b.dtree, stats, limits)?
+}

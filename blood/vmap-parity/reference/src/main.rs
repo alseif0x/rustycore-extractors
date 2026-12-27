@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Runs the synthetic cases through the Rust crate. main.blood writes the same layout.
 use forever_vmap::{M2Collision, RawM2, bih, vmo, wmo::{self, doodads, liquid::LiquidLookup, raw}};
+mod places;
 type Out = Vec<u8>;
 type Fail = &'static str;
 fn p(o: &mut Out, v: u32) { o.extend_from_slice(&v.to_le_bytes()) }
@@ -76,6 +77,7 @@ fn run(o: &mut Out, c: &Case) -> Result<(), Fail> {
             let r = RawM2::parse(&raw, Default::default()).map_err(|e| e.code())?;
             blob(o, vmo::convert_m2(&r, vlimits(c)).map_err(|e| e.code())?.bytes()); Ok(())
         }
+        7 => places::object_file(o, c), 8 => places::numbers(o, c), 9 => places::map(o, c), 10 => places::model_lists(o, c), 11 => places::rays(o, c),
         2 | 3 | 6 => {
             let mut at = 0; let mut parts = vec![];
             while at < c.data.len() { let n = w(c.data, at) as usize; parts.push(&c.data[at + 4..at + 4 + n]); at += 4 + n }

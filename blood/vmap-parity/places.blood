@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Cases for objects, numbering, placements, map assembly, model lists and rays.
+namespace vmap_parity
+
+fn record(mut o: std.bytes.Bytes, r: vmap.placement.Placement) fails { Stop } {
+    blob(mut o, vmap.placement.encode([r], vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } })
+}
+fn context(c: Case) -> vmap.placement.Context { vmap.placement.Context { map_id: 5, original_map_id: 5 + ((c.arg >> 1) & 1), global_wmo: c.arg & 1 != 0 } }
+
+fn object_file(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let l = vmap.objects.Limits {}
+    if c.memory != 0 { l.max_memory_bytes = c.memory }
+    if c.arg >> 8 != 0 {
+        l.max_records = ((c.arg >> 8) & 15).to_u64()
+        l.max_names = ((c.arg >> 12) & 15).to_u64()
+    }
+    let b = change(c.data, c)
+    let made = if c.arg & 1 != 0 { try vmap.objects.Objects.parse_wdt(b, l) } else { try vmap.objects.Objects.parse_adt(b, l) }
+    let f = match move made { .Ok(v) => v, .Err(e) => fail Stop { code: e.code() } }
+    let s = f.stats
+    sizes(mut o, [s.chunks, s.records, s.names, s.resident_bytes, s.peak_bytes])
+    let i: u32 = 0
+    for r in f.requests {
+        match r.target {
+            .FileDataId(v) => o.push_u32_le(v)
+            .Name(v) => blob(mut o, v)
+        }
+        let x = context(c)
+        x.global_wmo = r.global_wmo
+        let q = match r.source {
+            .M2(m) => {
+                o.push_u32_le(m.unique_id)
+                vmap.placement.project_m2(m, i, b"a.m2", x, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+            }
+            .Wmo(m) => {
+                o.push_u32_le(m.unique_id)
+                o.push_u32_le(m.doodad_set.to_u32())
+                vmap.placement.project_wmo(m, i, b"b.wmo", x, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+            }
+        }
+        record(mut o, q)?
+        i += 1
+    }
+}
+
+fn numbers(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let l = vmap.ids.Limits {}
+    if c.memory != 0 { l.max_memory_bytes = c.memory }
+    if c.arg & 255 != 0 { l.max_probes = (c.arg & 255).to_u64() }
+    if c.arg >> 8 != 0 { l.max_entries = (c.arg >> 8).to_u64() }
+    let a = vmap.ids.IdAllocator.new(l) catch { e => fail Stop { code: e.code() } }
+    let last: Option<vmap.ids.Error> = .None
+    for i in 0..c.data.len() / 8 {
+        match try a.assign(vmap.word(c.data, i * 8), vmap.half(c.data, i * 8 + 4), c.data[i * 8 + 6] & 1 != 0) {
+            .Ok(v) => o.push_u32_le(v)
+            .Err(e) => {
+                o.push_str(e.code())
+                last = .Some(e)
+            }
+        }
+        let s = a.stats
+        sizes(mut o, [s.entries, s.calls, s.m2_counter_consumed, (s.next_m2_id ?? 0).to_u64(), s.resident_bytes, s.peak_bytes])
+    }
+    if last is .Some(e) { fail Stop { code: e.code() } }
+}
+
+fn completed(move r: vmap.placement.Placement, model: Option<[u32; 6]>) -> vmap.placement.Placement needs { vmap.Libm } fails { Stop } {
+    vmap.placement.complete(move r, model, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+}
+
+fn doodad(mut o: std.bytes.Bytes, c: Case, parent: vmap.placement.Modf, model: [u32; 6], i: u64) -> vmap.placement.Placement needs { vmap.Libm } fails { Stop } {
+    let d = c.data
+    let v = 28 + i * 32
+    let s = vmap.wmo.DoodadSpawn { name_index: 0, name_flags: 0, position: vmap.three(d, v), rotation: [vmap.word(d, v + 12), vmap.word(d, v + 16), vmap.word(d, v + 20), vmap.word(d, v + 24)], scale: vmap.word(d, v + 28), color: 0 }
+    let r = vmap.placement.project_doodad(parent, s, 7000 + i.to_u32(), b"d.m2", context(c), vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+    record(mut o, r)?
+    let given: Option<[u32; 6]> = .Some(model)
+    let q = completed(move r, given)?
+    record(mut o, q)?
+    q
+}
+
+fn map(mut o: std.bytes.Bytes, c: Case) needs { vmap.Libm } fails { Stop } {
+    let d = c.data
+    let n = vmap.word(d, 24).to_u64()
+    let at = 28 + n * 32
+    let model = vmap.six(d, 0)
+    let tail = d[at + 64..]
+    let b = if c.arg & 4 != 0 { change(tail, c) } else { tail.to_vec() }
+    let records = vmap.placement.DirBin.parse(b, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let l = vmap.placement.CacheLimits {}
+    if c.memory != 0 { l.max_memory_bytes = c.memory }
+    match try vmap.placement.Cached.from_bytes(b, l) {
+        .Ok(k) => {
+            blob(mut o, k.bytes)
+            match try k.replay(5, context(c).original_map_id, l) {
+                .Ok(v) => blob(mut o, v)
+                .Err(e) => o.push_str(e.code())
+            }
+        }
+        .Err(e) => o.push_str(e.code())
+    }
+    let full: Vec<vmap.placement.Placement> = []
+    let from: u64 = 0
+    for _ in 0..records.count {
+        let .Some(r) = records.next(mut from) else { break }
+        let model_box: Option<[u32; 6]> = if (c.arg >> 3) & 31 == 0 { .None } else { .Some(model) }
+        let q = completed(move r, model_box)?
+        record(mut o, q)?
+        full.push(q)
+    }
+    if n != 0 {
+        let parent = vmap.placement.Modf.parse(d[at..at + 64], vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+        for i in 0..n {
+            let q = doodad(mut o, c, parent, model, i)?
+            if c.arg & 8 != 0 { full.push(vmap.placement.Placement { flags: q.flags, name_set: q.name_set, id: q.id, position: q.position, rotation: q.rotation, scale: q.scale, bounds: q.bounds, name: b"d.m2" }) }
+        }
+    }
+    let al = vmap.assembly.Limits {}
+    if c.memory != 0 { al.max_memory_bytes = c.memory * 16 }
+    let m = vmap.assembly.build(9, full, al) catch { e => fail Stop { code: e.code() } }
+    blob(mut o, m.tree)
+    blob(mut o, m.ordered)
+    let s = m.stats
+    sizes(mut o, [s.input_records, s.unique_spawns, s.duplicates, s.tiles, s.associations, s.payload_tiles, s.parent_only_tiles, s.output_bytes, s.proof_bytes, s.resident_bytes, s.peak_bytes, s.bih_nodes, s.bih_depth, s.bih_work])
+    let changed = change(m.tree, c)
+    let size = changed.len()
+    match try vmap.assembly.OwnedTree.parse(move changed, size, al) {
+        .Ok(t) => sizes(mut o, [t.count, t.peak_bytes, t.view().stats.node_count])
+        .Err(e) => o.push_str(e.code())
+    }
+    for t in m.tiles {
+        o.push_u32_le(t.x.to_u32())
+        o.push_u32_le(t.y.to_u32())
+        blob(mut o, t.index)
+        let payload: Vec<u8> = []
+        let inherited = t.payload.is_none()
+        if t.payload is .Some(p) {
+            blob(mut o, p)
+            payload = p.view_of().to_vec()
+        } else {
+            payload = t.index.view_of()[..12].to_vec()
+            let all_records = vmap.placement.DirBin.parse(m.ordered, vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+            for i in 0..t.index.len() / 4 - 3 {
+                let k: u64 = 0
+                for _ in 0..vmap.word(t.index, 12 + i * 4) { let _ = all_records.next(mut k) }
+                let start = k
+                let _ = all_records.next(mut k)
+                let first = payload.len()
+                for x in m.ordered.view_of()[start..k] { payload.push(x) }
+                payload[first] = payload[first] & 0xFD
+            }
+        }
+        let which = (c.arg >> 8) & 3
+        let a = if which == 0 { change(payload, c) } else { payload.clone() }
+        let i = if which == 1 { change(t.index, c) } else { t.index.view_of().to_vec() }
+        let r = if which == 2 { change(m.ordered, c) } else { m.ordered.view_of().to_vec() }
+        match try vmap.assembly.verify_associations(a, i, r, vmap.assembly.Limits {}, inherited) {
+            .Ok(_) => o.push_str("good")
+            .Err(e) => o.push_str(e.code())
+        }
+    }
+}
+
+/// Class 0 is an M2 file, class 1 a WMO bundle; None when it has no geometry.
+fn raw_model(b: [u8], class: u32) -> Option<std.bytes.Bytes> fails { Stop } {
+    if class == 0 {
+        let .Some(m) = (vmap.M2Collision.parse(b, vmap.Limits {}) catch { e => fail Stop { code: e.code() } }) else { return .None }
+        return .Some(m.write_raw(vmap.MAX_RAW_BYTES) catch { e => fail Stop { code: e.code() } })
+    }
+    let parts: Vec<[u8]> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let n = vmap.word(b, at).to_u64()
+        let part: [u8] = b[at + 4..at + 4 + n]
+        parts.push(part)
+        at += 4 + n
+    }
+    let root = vmap.wmo.Root.parse(parts[0], vmap.wmo.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let ids = root.detailed_group_ids()
+    let groups: Vec<vmap.wmo.GroupInput> = []
+    for i in 1..parts.len() {
+        let group = vmap.wmo.Group.parse(parts[i], vmap.wmo.Limits {}) catch { e => fail Stop { code: e.code() } }
+        groups.push(vmap.wmo.GroupInput { file_data_id: if i <= ids.len() { ids[i - 1] } else { 1 }, group })
+    }
+    let made = vmap.wmo.convert<Table>(root, groups, Table { seed: 77 }, vmap.wmo.ConversionLimits {}) catch { e => fail Stop { code: e.code() } }
+    let .Some(m) = move made else { return .None }
+    .Some(m.bytes.clone())
+}
+
+fn list_stats(mut o: std.bytes.Bytes, l: vmap.lists.Lists) {
+    let s = l.stats
+    blob(mut o, l.temp)
+    blob(mut o, l.dtree)
+    sizes(mut o, [s.rows, s.m2_rows, s.wmo_rows, s.vertex_visits, s.raw_visit_bytes, s.temp_bytes, s.dtree_bytes, s.resident_bytes, s.peak_bytes])
+}
+
+fn model_lists(mut o: std.bytes.Bytes, c: Case) fails { Stop } {
+    let d = c.data
+    let raws: Vec<std.bytes.Bytes> = []
+    let present: Vec<bool> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let n = vmap.word(d, at + 8).to_u64()
+        let size = vmap.word(d, at + 12).to_u64()
+        let raw = raw_model(d[at + 16 + n..at + 16 + n + size], vmap.word(d, at + 4))?
+        present.push(raw.is_some() || c.arg & 1 == 0)
+        raws.push(raw ?? std.bytes.Bytes.new())
+        at += 16 + n + size
+    }
+    let l = vmap.lists.Limits {}
+    if c.memory != 0 { l.max_memory_bytes = c.memory }
+    if c.arg >> 8 != 0 { l.max_vertex_visits = (c.arg >> 8).to_u64() }
+    let rows: Vec<vmap.lists.Row> = []
+    let meta: Vec<vmap.lists.Metadata> = []
+    at = 0
+    for i in 0..raws.len() {
+        let id = vmap.word(d, at)
+        let is_wmo = vmap.word(d, at + 4) != 0
+        let n = vmap.word(d, at + 8).to_u64()
+        let name: [u8] = d[at + 16..at + 16 + n]
+        at += 16 + n + vmap.word(d, at + 12).to_u64()
+        let model: Option<vmap.lists.RawModel> = .None
+        let info: Option<vmap.lists.ModelInfo> = .None
+        if present[i] {
+            let b: [u8] = raws[i].view_of()
+            model = .Some(if is_wmo { .Wmo(b) } else { .M2(b) })
+            info = .Some(vmap.lists.ModelInfo { class: if is_wmo { .Wmo } else { .M2 }, raw_bytes: b.len() })
+        }
+        rows.push(vmap.lists.Row { display_id: id, name, model })
+        meta.push(vmap.lists.Metadata { display_id: id, name, model: info })
+    }
+    match try vmap.lists.build(rows, l) {
+        .Ok(v) => {
+            list_stats(mut o, v)
+            let f = change(v.dtree, c)
+            match try vmap.lists.List.parse(f, true, l) {
+                .Ok(t) => {
+                    let k: u64 = 8
+                    while t.next(mut k) is .Some(r) {
+                        o.push_u32_le(r.display_id)
+                        blob(mut o, r.name)
+                        all(mut o, r.bounds)
+                    }
+                }
+                .Err(e) => o.push_str(e.code())
+            }
+        }
+        .Err(e) => o.push_str(e.code())
+    }
+    let profile: vmap.lists.Profile = if c.arg & 2 != 0 { .RepeatedRows } else { .Bounded }
+    let plan = vmap.lists.Plan.preflight(meta, l, profile) catch { e => fail Stop { code: e.code() } }
+    let b = vmap.lists.Builder.new(plan, meta, l, profile) catch { e => fail Stop { code: e.code() } }
+    sizes(mut o, [plan.planned, b.resident_bytes()])
+    let skip = ((c.arg >> 2) & 63).to_u64()
+    for i in 0..rows.len() {
+        if i + 1 == skip { continue }
+        let .Some(m) = rows[i].model else { continue }
+        match try b.push(m) {
+            .Ok(_) => {}
+            .Err(e) => o.push_str(e.code())
+        }
+    }
+    let done = b.finish() catch { e => fail Stop { code: e.code() } }
+    list_stats(mut o, done)
+}
+
+fn put(mut o: std.bytes.Bytes, r: Result<Option<vmap.query.Hit>, vmap.query.Error>, b: vmap.query.Budget) {
+    match r {
+        .Ok(.None) => o.push_u32_le(0)
+        .Ok(.Some(h)) => all(mut o, [1, h.distance.to_bits(), h.group, h.triangle])
+        .Err(e) => o.push_str(e.code())
+    }
+    sizes(mut o, [b.node_visits, b.triangle_tests])
+}
+
+fn rays(mut o: std.bytes.Bytes, c: Case) needs { vmap.Libm } fails { Stop } {
+    let d = c.data
+    let n = vmap.word(d, 4).to_u64()
+    let at = 8 + n * 40
+    let size = vmap.word(d, at).to_u64()
+    let .Some(raw) = raw_model(d[at + 4 + size..], vmap.word(d, 0))? else { fail Stop { code: "none" } }
+    let made = if vmap.word(d, 0) == 0 {
+        let r = vmap.RawM2.parse(raw, vmap.Limits {}) catch { e => fail Stop { code: e.code() } }
+        try vmap.vmo.convert_m2(r, vmap.vmo.Limits {})
+    } else {
+        let r = vmap.wmo.RawWmo.parse(raw, vmap.wmo.ConversionLimits {}) catch { e => fail Stop { code: e.code() } }
+        try vmap.vmo.convert_wmo(r, vmap.vmo.Limits {})
+    }
+    let bytes = match move made { .Ok(m) => m.bytes.view_of().to_vec(), .Err(e) => fail Stop { code: e.code() } }
+    let l = vmap.vmo.Limits {}
+    if c.memory != 0 { l.max_memory_bytes = c.memory * 16 }
+    let owned = vmap.vmo.Owned.parse(bytes.clone(), bytes.len(), l) catch { e => fail Stop { code: e.code() } }
+    stats(mut o, owned.stats)
+    let view = vmap.vmo.View.parse(bytes, vmap.vmo.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let place = vmap.placement.DirBin.parse(d[at + 4..at + 4 + size], vmap.placement.Limits {}) catch { e => fail Stop { code: e.code() } }
+    let k: u64 = 0
+    let .Some(p) = place.next(mut k) else { fail Stop { code: "none" } }
+    let instance = try vmap.query.Instance.new(p)
+    match instance {
+        .Ok(i) => {
+            for row in i.inverse.m { all(mut o, vmap.float_bits(row)) }
+            o.push_u32_le(i.scale.to_bits())
+        }
+        .Err(e) => o.push_str(e.code())
+    }
+    let ql = vmap.query.Limits {}
+    if c.arg & 0xFFFF != 0 { ql.max_node_visits = (c.arg & 0xFFFF).to_u64() }
+    if c.arg >> 16 != 0 { ql.max_triangle_tests = (c.arg >> 16).to_u64() }
+    let budget = vmap.query.Budget.new(ql) catch { e => fail Stop { code: e.code() } }
+    for i in 0..n {
+        let v = 8 + i * 40
+        let origin = vmap.floats(vmap.three(d, v))
+        let direction = vmap.floats(vmap.three(d, v + 12))
+        let far = f32.from_bits(vmap.word(d, v + 24))
+        let flags = vmap.word(d, v + 28)
+        // Half of the rays aim at a vertex of the model.
+        if flags & 1 != 0 && !owned.groups.is_empty() {
+            let .Some(g) = owned.group(vmap.word(d, v + 32).to_u64() % owned.groups.len()) else { continue }
+            if !g.vertices.is_empty() { direction = vmap.query.subtract(vmap.floats(vmap.three(g.vertices, vmap.word(d, v + 36).to_u64() % (g.vertices.len() / 12) * 12)), origin) }
+        }
+        let mode: vmap.query.Mode = if flags & 2 != 0 { .Any } else { .Nearest }
+        let ray = match try vmap.query.Ray.new(origin, direction) {
+            .Ok(r) => r
+            .Err(e) => {
+                o.push_str(e.code())
+                continue
+            }
+        }
+        let skip = flags & 4 != 0
+        let first = try vmap.query.intersect<vmap.vmo.View>(view, ray, far, mode, skip, mut budget)
+        put(mut o, first, budget)
+        let second = try vmap.query.intersect<vmap.vmo.Owned>(owned, ray, far, mode, skip, mut budget)
+        put(mut o, second, budget)
+        if instance is .Ok(s) {
+            let third = try s.intersect<vmap.vmo.Owned>(owned, ray, far, mode, skip, mut budget)
+            put(mut o, third, budget)
+        }
+    }
+}

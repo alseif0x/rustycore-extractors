@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (placement/bounds, placement/doodads, query/model).
+/// 3x3 matrices and the C library's trigonometry.
+namespace vmap
+
+/// The C library's own functions, because Rust calls the same ones. Blood's
+/// `f32` sine and cosine differ from them in the last bit for some inputs.
+pub extern service Libm {
+    pub fn sinf(x: f32) -> f32 = "sinf"
+    pub fn cosf(x: f32) -> f32 = "cosf"
+    pub fn asin(x: f64) -> f64 = "asin"
+    pub fn atan2(y: f64, x: f64) -> f64 = "atan2"
+}
+
+pub const PI_BITS: u32 = 0x4049_0FDB
+
+@derive(Copy)
+pub struct Matrix { m: [[f32; 3]; 3] }
+
+pub fn floats(v: [u32; 3]) -> [f32; 3] { [f32.from_bits(v[0]), f32.from_bits(v[1]), f32.from_bits(v[2])] }
+pub fn float_bits(v: [f32; 3]) -> [u32; 3] { [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()] }
+pub fn finite3(v: [u32; 3]) -> bool { finite(v[0]) && finite(v[1]) && finite(v[2]) }
+
+/// The order of these additions decides the last bit; do not rearrange.
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { ((a[0] * b[0]) + (a[1] * b[1])) + (a[2] * b[2]) }
+
+pub fn Matrix.apply(a: Matrix, v: [f32; 3]) -> [f32; 3] { [dot(a.m[0], v), dot(a.m[1], v), dot(a.m[2], v)] }
+
+pub fn Matrix.times(a: Matrix, b: Matrix) -> Matrix {
+    let out = Matrix { m: [[0.0; 3]; 3] }
+    for row in 0..3u64 {
+        for column in 0..3u64 { out.m[row][column] = dot(a.m[row], [b.m[0][column], b.m[1][column], b.m[2][column]]) }
+    }
+    out
+}
+
+pub fn radians(degrees: f32) -> f32 { (f32.from_bits(PI_BITS) * degrees) / 180.0 }
+
+/// Z times (Y times X), from a placement's angles in degrees.
+pub fn rotation(degrees: [f32; 3]) -> Matrix needs { Libm } {
+    let z = radians(degrees[1])
+    let y = radians(degrees[0])
+    let x = radians(degrees[2])
+    let (cz, sz): (f32, f32) = (Libm.cosf(z), Libm.sinf(z))
+    let (cy, sy): (f32, f32) = (Libm.cosf(y), Libm.sinf(y))
+    let (cx, sx): (f32, f32) = (Libm.cosf(x), Libm.sinf(x))
+    let rz = Matrix { m: [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]] }
+    let ry = Matrix { m: [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]] }
+    let rx = Matrix { m: [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]] }
+    rz.times(ry.times(rx))
+}

@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (assembly: build, read, owned).
+/// The files of one map: its tree, and per tile the placements plus their
+/// positions in the sorted list. The first record of an id wins; own records
+/// come before parent ones. A tile with only parent records has no payload.
+/// Tile numbers are X 0..32767 and Y 0..255 after dropping the fraction.
+namespace vmap.assembly
+
+pub const MAGIC: [u8] = b"VMAP_4.E"
+pub const MAX_INPUT_BYTES: u64 = 67_108_864
+pub const MAX_TILE_BYTES: u64 = 67_108_864
+pub const MAX_SPAWNS: u64 = 1_000_000
+pub const MAX_ASSOCIATIONS: u64 = 16_000_000
+pub const MAX_TILES: u64 = 1_000_000
+pub const MAX_OUTPUT_BYTES: u64 = 536_870_912
+pub const MAX_MEMORY_BYTES: u64 = 1_073_741_824
+/// What one item of each working list costs in the Rust structures.
+const PLAN_BYTES: u64 = 64
+const ASSOCIATION_BYTES: u64 = 8
+const BOUNDS_BYTES: u64 = 24
+const TILE_BYTES: u64 = 56
+
+@derive(Copy)
+pub struct Limits {
+    max_input_bytes: u64 = MAX_INPUT_BYTES
+    max_tile_bytes: u64 = MAX_TILE_BYTES
+    max_spawns: u64 = MAX_SPAWNS
+    max_associations: u64 = MAX_ASSOCIATIONS
+    max_tiles: u64 = MAX_TILES
+    max_output_bytes: u64 = MAX_OUTPUT_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+    max_name_bytes: u64 = vmap.placement.MAX_NAME_BYTES
+    bih: vmap.bih.Limits = vmap.bih.Limits {}
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, Allocation, MissingBounds, Coordinates, Framing, Order, Index, Association, Placement(vmap.placement.Error), Bih(vmap.bih.Error) }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "assembly_invalid_limits"
+        .Limit => "assembly_policy_limit"
+        .Allocation => "assembly_allocation"
+        .MissingBounds => "assembly_missing_bounds"
+        .Coordinates => "assembly_tile_coordinates"
+        .Framing => "assembly_framing"
+        .Order => "assembly_order"
+        .Index => "assembly_index"
+        .Association => "assembly_association"
+        .Placement(_) => "assembly_placement"
+        .Bih(_) => "assembly_bih"
+    }
+}
+
+fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_input_bytes > MAX_INPUT_BYTES || l.max_tile_bytes > MAX_TILE_BYTES || l.max_spawns > MAX_SPAWNS || l.max_associations > MAX_ASSOCIATIONS || l.max_tiles > MAX_TILES || l.max_output_bytes > MAX_OUTPUT_BYTES || l.max_memory_bytes > MAX_MEMORY_BYTES || l.max_name_bytes > vmap.placement.MAX_NAME_BYTES { fail .InvalidLimits }
+    l.bih.validate() catch { _ => fail .InvalidLimits }
+}
+
+fn Limits.codec(l: Limits, bytes: u64) -> vmap.placement.Limits {
+    vmap.placement.Limits { max_bytes: std.num.min(bytes, vmap.placement.MAX_BYTES), max_records: l.max_spawns, max_name_bytes: l.max_name_bytes }
+}
+
+fn Limits.tree(l: Limits, resident: u64) -> vmap.bih.Limits fails { Error } {
+    if resident > l.max_memory_bytes { fail .Limit }
+    let out = l.bih
+    out.max_memory_bytes = std.num.min(l.bih.max_memory_bytes, l.max_memory_bytes - resident)
+    out
+}
+
+@derive(Copy)
+pub struct Stats {
+    input_records: u64 = 0
+    unique_spawns: u64 = 0
+    duplicates: u64 = 0
+    tiles: u64 = 0
+    associations: u64 = 0
+    payload_tiles: u64 = 0
+    parent_only_tiles: u64 = 0
+    output_bytes: u64 = 0
+    proof_bytes: u64 = 0
+    resident_bytes: u64 = 0
+    peak_bytes: u64 = 0
+    bih_nodes: u64 = 0
+    bih_depth: u64 = 0
+    bih_work: u64 = 0
+}
+
+pub struct Tile { x: u16, y: u16, payload: Option<std.bytes.Bytes>, index: std.bytes.Bytes }
+
+/// `ordered` is the complete list the tile positions refer to.
+pub struct AssembledMap { map_id: u32, tree: std.bytes.Bytes, ordered: std.bytes.Bytes, tiles: Vec<Tile>, stats: Stats }
+
+@derive(Copy)
+struct Rect { low_x: u32, low_y: u32, high_x: u32, high_y: u32 }
+
+fn rectangle(p: vmap.placement.Placement) -> Rect fails { Error } {
+    let .Some(b) = p.bounds else { fail .MissingBounds }
+    let _ = vmap.bih.Bounds.from_bits(b) catch { e => fail .Bih(e) }
+    Rect { low_x: tile_number(b[0], 32767.0)?, low_y: tile_number(b[1], 255.0)?, high_x: tile_number(b[3], 32767.0)?, high_y: tile_number(b[4], 255.0)? }
+}
+
+fn tile_number(bits: u32, highest: f32) -> u32 fails { Error } {
+    let inverse: f32 = 1.0f32 / 533.33333f32
+    let v = (f32.from_bits(bits) * inverse).trunc()
+    if !vmap.finite(v.to_bits()) || v < 0.0 || v > highest { fail .Coordinates }
+    v.to_u32()
+}
+
+fn Rect.count(r: Rect) -> u64 { (r.high_x - r.low_x + 1).to_u64() * (r.high_y - r.low_y + 1).to_u64() }
+
+struct Memory { live: u64, peak: u64, cap: u64 }
+
+fn Memory.observe(mut m: Memory, extra: u64) fails { Error } {
+    if m.live + extra > m.cap { fail .Limit }
+    m.peak = std.num.max(m.peak, m.live + extra)
+}
+fn Memory.grow(mut m: Memory, bytes: u64) fails { Error } {
+    m.observe(bytes)?
+    m.live += bytes
+}
+
+@derive(Copy)
+struct Plan { id: u32, start: u64, size: u64, parent: bool, rect: Rect, bound: vmap.bih.Bounds }
+
+/// Sorts as tile, then own before parent, then position.
+fn association(x: u32, y: u32, parent: bool, ordinal: u64) -> u64 { (((x << 16) | y).to_u64() << 21) | (if parent { 1u64 } else { 0u64 } << 20) | ordinal }
+fn ordinal_of(a: u64) -> u64 { a & 0xF_FFFF }
+
+pub fn build(map_id: u32, records: [vmap.placement.Placement], limits: Limits) -> AssembledMap fails { Error } {
+    limits.validate()?
+    if records.len() > limits.max_spawns { fail .Limit }
+    let input_size: u64 = 0
+    for p in records {
+        if p.bounds.is_none() { fail .MissingBounds }
+        input_size += 62 + p.name.len()
+        if input_size > limits.max_input_bytes { fail .Limit }
+    }
+    let memory = Memory { live: 0, peak: 0, cap: limits.max_memory_bytes }
+    memory.observe(input_size)?
+    let input = vmap.placement.encode(records, limits.codec(std.num.min(limits.max_input_bytes, limits.max_memory_bytes))) catch { e => fail .Placement(e) }
+    memory.grow(input_size)?
+    memory.grow(records.len() * PLAN_BYTES)?
+    let all = Vec.with_capacity<Plan>(records.len())
+    let order = Vec.with_capacity<u64>(records.len())
+    let start: u64 = 0
+    for p in records {
+        let size = 62 + p.name.len()
+        let rect = rectangle(p)?
+        let .Some(b) = p.bounds else { fail .MissingBounds }
+        let bound = vmap.bih.Bounds.from_bits(b) catch { e => fail .Bih(e) }
+        order.push((p.id.to_u64() << 32) | all.len())
+        all.push(Plan { id: p.id, start, size, parent: p.flags & 2 != 0, rect, bound })
+        start += size
+    }
+    // The input position in the low half makes the first record of an id win.
+    order.sort_unstable()
+    let plans = Vec.with_capacity<Plan>(records.len())
+    for o in order {
+        let p = all[o & 0xFFFF_FFFF]
+        if plans.is_empty() || plans[plans.len() - 1].id != p.id { plans.push(p) }
+    }
+    let count = plans.len()
+    let associations: u64 = 0
+    let proof_size: u64 = 0
+    for p in plans {
+        let cells = p.rect.count()
+        associations += cells
+        if cells > limits.max_tiles || associations > limits.max_associations { fail .Limit }
+        proof_size += p.size
+    }
+    memory.grow(proof_size)?
+    let ordered = std.bytes.Bytes.with_capacity(proof_size)
+    for i in 0..count {
+        let p = plans[i]
+        plans[i].start = ordered.len()
+        ordered.push_bytes(input.view_of()[p.start..p.start + p.size])
+    }
+    memory.live -= input_size
+
+    memory.grow(count * BOUNDS_BYTES)?
+    let bounds = Vec.with_capacity<vmap.bih.Bounds>(count)
+    for p in plans { bounds.push(p.bound) }
+    let tree_limits = limits.tree(memory.live)?
+    let tree = vmap.bih.build(bounds, 3, tree_limits) catch { e => fail .Bih(e) }
+    let ts = tree.stats
+    memory.observe(ts.peak_bytes)?
+    memory.live += ts.resident_bytes
+    memory.live -= count * BOUNDS_BYTES
+    let tree_size = 12 + tree.bytes.len()
+    if tree_size > limits.max_output_bytes { fail .Limit }
+    memory.grow(tree_size)?
+    let map_tree = std.bytes.Bytes.with_capacity(tree_size)
+    map_tree.push_bytes(MAGIC)
+    map_tree.push_bytes(b"NODE")
+    map_tree.push_bytes(tree.bytes)
+    memory.live -= ts.resident_bytes
+
+    memory.grow(associations * ASSOCIATION_BYTES)?
+    let refs = Vec.with_capacity<u64>(associations)
+    for i in 0..count {
+        let p = plans[i]
+        for x in p.rect.low_x..p.rect.high_x + 1 {
+            for y in p.rect.low_y..p.rect.high_y + 1 { refs.push(association(x, y, p.parent, i)) }
+        }
+    }
+    refs.sort_unstable()
+    let tile_count: u64 = 0
+    let payload_tiles: u64 = 0
+    let output_size = tree_size
+    let at: u64 = 0
+    while at < refs.len() {
+        let end = group_end(refs, at)
+        let (index_size, payload_size) = sizes(refs[at..end], plans, limits)?
+        tile_count += 1
+        if payload_size != 0 { payload_tiles += 1 }
+        if tile_count > limits.max_tiles { fail .Limit }
+        output_size += index_size + payload_size
+        if output_size > limits.max_output_bytes { fail .Limit }
+        at = end
+    }
+    memory.grow(tile_count * TILE_BYTES)?
+    let tiles = Vec.with_capacity<Tile>(tile_count)
+    at = 0
+    while at < refs.len() {
+        let end = group_end(refs, at)
+        let rows = refs[at..end]
+        let (index_size, payload_size) = sizes(rows, plans, limits)?
+        memory.grow(index_size)?
+        let index = std.bytes.Bytes.with_capacity(index_size)
+        index.push_bytes(MAGIC)
+        index.push_u32_le(rows.len().to_u32())
+        for r in rows { index.push_u32_le(ordinal_of(r).to_u32()) }
+        let payload: Option<std.bytes.Bytes> = .None
+        if payload_size != 0 {
+            memory.grow(payload_size)?
+            let o = std.bytes.Bytes.with_capacity(payload_size)
+            o.push_bytes(MAGIC)
+            o.push_u32_le(rows.len().to_u32())
+            for r in rows {
+                let p = plans[ordinal_of(r)]
+                o.push_bytes(ordered.view_of()[p.start..p.start + p.size])
+            }
+            payload = .Some(move o)
+        }
+        tiles.push(Tile { x: (rows[0] >> 37).to_u16(), y: ((rows[0] >> 21) & 0xFF).to_u16(), payload: move payload, index: move index })
+        at = end
+    }
+    memory.live -= associations * ASSOCIATION_BYTES
+    // Read everything back with the memory that is left.
+    let rest = limits
+    rest.max_memory_bytes = limits.max_memory_bytes - memory.live
+    let tree_peak = Tree.parse(map_tree, count, rest)?.bih.stats.peak_bytes
+    memory.observe(tree_peak)?
+    for t in tiles {
+        let index = IndexView.parse(t.index, count, rest)?
+        memory.observe(index.count * 4)?
+        if t.payload is .Some(b) { if TileView.parse(b, rest)?.count != index.count { fail .Association } }
+    }
+    memory.live -= records.len() * PLAN_BYTES
+    let stats = Stats {
+        input_records: records.len(), unique_spawns: count, duplicates: records.len() - count, tiles: tile_count, associations, payload_tiles
+        parent_only_tiles: tile_count - payload_tiles, output_bytes: output_size, proof_bytes: ordered.len(), resident_bytes: memory.live
+        peak_bytes: memory.peak, bih_nodes: ts.node_count, bih_depth: ts.max_depth, bih_work: ts.build_work
+    }
+    AssembledMap { map_id, tree: move map_tree, ordered: move ordered, tiles: move tiles, stats }
+}
+
+fn group_end(refs: [u64], from: u64) -> u64 {
+    let at = from
+    while at < refs.len() && refs[at] >> 21 == refs[from] >> 21 { at += 1 }
+    at
+}
+
+/// The sizes of a tile's two files; the payload is 0 when only the parent has records.
+fn sizes(rows: [u64], plans: [Plan], limits: Limits) -> (u64, u64) fails { Error } {
+    let index = 12 + rows.len() * 4
+    let payload: u64 = 0
+    if !plans[ordinal_of(rows[0])].parent {
+        payload = 12
+        for r in rows { payload += plans[ordinal_of(r)].size }
+    }
+    if index > limits.max_tile_bytes || payload > limits.max_tile_bytes { fail .Limit }
+    (index, payload)
+}
+
+// ---------------------------------------------------------------- reading
+
+@derive(Copy)
+pub struct Tree { bytes: [u8], bih: vmap.bih.View }
+
+fn tree_body(b: [u8]) -> [u8] fails { Error } {
+    if b.len() < 12 || b[..8] != MAGIC || b[8..12] != b"NODE" { fail .Framing }
+    b[12..]
+}
+
+/// Checks a tree against its own object count.
+pub fn Tree.parse_intrinsic(b: [u8], limits: Limits) -> Tree fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_output_bytes { fail .Limit }
+    let body = tree_body(b)?
+    let l = limits.tree(0)?
+    l.max_primitives = std.num.min(l.max_primitives, limits.max_spawns)
+    Tree { bytes: b, bih: vmap.bih.View.parse_intrinsic(body, l) catch { e => fail .Bih(e) } }
+}
+
+pub fn Tree.parse(b: [u8], expected: u64, limits: Limits) -> Tree fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_output_bytes || expected > limits.max_spawns { fail .Limit }
+    let body = tree_body(b)?
+    let l = limits.tree(0)?
+    Tree { bytes: b, bih: vmap.bih.View.parse(body, expected, l) catch { e => fail .Bih(e) } }
+}
+
+@derive(Copy)
+pub struct TileView { bytes: [u8], records: vmap.placement.DirBin, count: u64 }
+
+pub fn TileView.parse(b: [u8], limits: Limits) -> TileView fails { Error } {
+    limits.validate()?
+    let count = header(b, limits)?
+    let records = vmap.placement.DirBin.parse(b[12..], limits.codec(limits.max_tile_bytes)) catch { e => fail .Placement(e) }
+    if records.count != count || count == 0 { fail .Framing }
+    let at: u64 = 0
+    let last: u64 = 0
+    let own = false
+    while records.next(mut at) is .Some(p) {
+        if p.bounds.is_none() { fail .MissingBounds }
+        let parent = p.flags & 2 != 0
+        if !parent { own = true }
+        // Own records first, each class by rising id.
+        let key = (if parent { 1u64 } else { 0u64 } << 32) + p.id.to_u64() + 1
+        if last >= key { fail .Order }
+        last = key
+    }
+    if !own { fail .Order }
+    // The same id cannot be both an own and a parent record.
+    let a: u64 = 0
+    let b_at: u64 = 0
+    let mine = next_id(records, mut a, 0)
+    let theirs = next_id(records, mut b_at, 2)
+    while true {
+        let .Some(m) = mine else { break }
+        let .Some(t) = theirs else { break }
+        if m == t { fail .Order }
+        if m < t { mine = next_id(records, mut a, 0) } else { theirs = next_id(records, mut b_at, 2) }
+    }
+    TileView { bytes: b, records, count }
+}
+
+fn next_id(records: vmap.placement.DirBin, mut at: u64, class: u8) -> Option<u32> {
+    while records.next(mut at) is .Some(p) { if p.flags & 2 == class { return .Some(p.id) } }
+    .None
+}
+
+@derive(Copy)
+pub struct IndexView { bytes: [u8], count: u64 }
+
+pub fn IndexView.parse(b: [u8], expected: u64, limits: Limits) -> IndexView fails { Error } {
+    limits.validate()?
+    if expected > limits.max_spawns { fail .Limit }
+    let count = header(b, limits)?
+    if count == 0 || count > expected || b.len() != 12 + count * 4 { fail .Framing }
+    if count * 4 > limits.max_memory_bytes { fail .Limit }
+    let seen = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        let v = vmap.word(b, 12 + i * 4)
+        if v.to_u64() >= expected { fail .Index }
+        seen.push(v)
+    }
+    seen.sort_unstable()
+    for i in 1..count { if seen[i - 1] == seen[i] { fail .Index } }
+    IndexView { bytes: b, count }
+}
+
+/// The most memory the check itself used.
+pub fn IndexView.peak_bytes(v: IndexView) -> u64 { v.count * 4 }
+pub fn IndexView.at(v: IndexView, i: u64) -> u32 { vmap.word(v.bytes, 12 + i * 4) }
+
+fn header(b: [u8], limits: Limits) -> u64 fails { Error } {
+    if b.len() > limits.max_tile_bytes { fail .Limit }
+    if b.len() < 12 || b[..8] != MAGIC { fail .Framing }
+    let count = vmap.word(b, 8).to_u64()
+    if count > limits.max_spawns || count > limits.max_associations { fail .Limit }
+    count
+}
+
+/// Checks a tile's two files against the complete ordered records. With
+/// `inherited`, the payload is an ancestor's: every selected record must carry
+/// the parent flag, which is the only byte bit that may differ.
+pub fn verify_associations(payload: [u8], index: [u8], ordered: [u8], limits: Limits, inherited: bool) fails { Error } {
+    limits.validate()?
+    let proof = vmap.placement.DirBin.parse(ordered, limits.codec(limits.max_input_bytes)) catch { e => fail .Placement(e) }
+    let starts = Vec.with_capacity<u64>(proof.count + 1)
+    let at: u64 = 0
+    let last: u64 = 0
+    starts.push(0)
+    while proof.next(mut at) is .Some(p) {
+        let _ = rectangle(p)?
+        if last >= p.id.to_u64() + 1 { fail .Order }
+        last = p.id.to_u64() + 1
+        starts.push(at)
+    }
+    let tile = TileView.parse(payload, limits)?
+    let list = IndexView.parse(index, proof.count, limits)?
+    if tile.count != list.count { fail .Association }
+    let from: u64 = 0
+    let in_parents = false
+    let next_ordinal: u64 = 0
+    for i in 0..tile.count {
+        let start = 12 + from
+        let .Some(p) = tile.records.next(mut from) else { fail .Framing }
+        if !inherited && p.flags & 2 != 0 && !in_parents {
+            next_ordinal = 0
+            in_parents = true
+        }
+        let ordinal = list.at(i).to_u64()
+        if ordinal < next_ordinal { fail .Order }
+        next_ordinal = ordinal + 1
+        let got = payload[start..12 + from]
+        let expected = ordered[starts[ordinal]..starts[ordinal + 1]]
+        if inherited {
+            if expected[0] & 2 == 0 || got.len() != expected.len() || got[0] & 0xFD != expected[0] & 0xFD || got[1..] != expected[1..] { fail .Association }
+        } else if got != expected { fail .Association }
+    }
+}
+
+/// A checked tree that owns its bytes. Binding it to loaded records is the store's job.
+pub struct OwnedTree { bytes: Vec<u8>, layout: vmap.bih.Layout, capacity: u64, peak_bytes: u64, count: u64 }
+
+/// `capacity` is what the caller's memory account holds for `b`.
+pub fn OwnedTree.parse(move b: Vec<u8>, capacity: u64, limits: Limits) -> OwnedTree fails { Error } {
+    limits.validate()?
+    if capacity > limits.max_memory_bytes { fail .Limit }
+    let inner = limits
+    inner.max_memory_bytes = limits.max_memory_bytes - capacity
+    let layout = vmap.bih.Layout.of(Tree.parse_intrinsic(b, inner)?.bih)
+    OwnedTree { bytes: move b, layout, capacity, peak_bytes: capacity + layout.stats.peak_bytes, count: layout.stats.primitive_count }
+}
+
+pub fn OwnedTree.view(t: OwnedTree) -> vmap.bih.View { t.layout.bind(t.bytes.view_of()[12..]) }

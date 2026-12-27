@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (vmo/owned).
+/// A checked model that owns its bytes and remembers where each part is, so
+/// queries never read the file format again.
+namespace vmap.vmo
+
+@derive(Copy)
+struct TreeLayout { start: u64, end: u64, layout: vmap.bih.Layout }
+
+fn TreeLayout.bind(t: TreeLayout, b: [u8]) -> vmap.bih.View { t.layout.bind(b[t.start..t.end]) }
+
+@derive(Copy)
+struct GroupLayout { bounds: [u32; 6], flags: u32, id: u32, vertices: u64, vertices_end: u64, triangles: u64, triangles_end: u64, mesh: Option<TreeLayout>, liquid: u64, liquid_heights: u64, liquid_tiles: u64 }
+
+pub struct Owned { bytes: Vec<u8>, flags: u32, root: u32, groups: Vec<GroupLayout>, group_bih: Option<TreeLayout>, stats: Stats }
+
+/// `capacity` is what the caller's memory account holds for `b`.
+pub fn Owned.parse(move b: Vec<u8>, capacity: u64, limits: Limits) -> Owned fails { Error } {
+    limits.validate()?
+    if capacity > limits.max_memory_bytes { fail .Limit }
+    let inner = limits
+    inner.max_memory_bytes = limits.max_memory_bytes - capacity
+    let groups: Vec<GroupLayout> = []
+    let tree: Option<TreeLayout> = .None
+    let (flags, root, stats): (u32, u32, Stats) = {
+        let v = View.parse(b, inner)?
+        let held = capacity + v.stats.resident_bytes
+        let added = v.groups.len() * GROUP_BYTES
+        if held + added > limits.max_memory_bytes { fail .Limit }
+        // The parts follow one another, so their lengths give every position.
+        let at: u64 = 32
+        for g in v.groups { groups.push(layout_group(g, mut at)) }
+        if v.group_bih is .Some(t) { tree = .Some(layout_tree(t, mut at)) }
+        let s = v.stats
+        s.resident_bytes = capacity + added
+        s.peak_bytes = std.num.max(held + added, capacity + v.stats.peak_bytes)
+        (v.flags, v.root, s)
+    }
+    Owned { bytes: move b, flags, root, groups: move groups, group_bih: tree, stats }
+}
+
+/// `at` stands on the tree's tag and ends after its objects.
+fn layout_tree(t: vmap.bih.View, mut at: u64) -> TreeLayout {
+    let start = at + 4
+    at = start + t.bytes.len()
+    TreeLayout { start, end: at, layout: vmap.bih.Layout.of(t) }
+}
+
+fn layout_group(g: Group, mut at: u64) -> GroupLayout {
+    let vertices = at + 44
+    let out = GroupLayout { bounds: g.bounds, flags: g.flags, id: g.id, vertices, vertices_end: vertices + g.vertices.len(), triangles: 0, triangles_end: 0, mesh: .None, liquid: 0, liquid_heights: 0, liquid_tiles: 0 }
+    at = out.vertices_end
+    let .Some(t) = g.mesh_bih else { return out }
+    out.triangles = at + 12
+    out.triangles_end = out.triangles + g.triangles.len()
+    at = out.triangles_end
+    out.mesh = .Some(layout_tree(t, mut at))
+    at += 8
+    if g.liquid is .Some(l) {
+        out.liquid = at
+        out.liquid_heights = l.heights.len()
+        out.liquid_tiles = l.tiles.len()
+        at += 24 + l.heights.len() + l.tiles.len()
+    }
+    out
+}
+
+pub fn Owned.group(o: Owned, index: u64) -> Option<Group> {
+    if index >= o.groups.len() { return .None }
+    let g = o.groups[index]
+    let b = o.bytes.view_of()
+    let liquid: Option<Liquid> = .None
+    if g.liquid != 0 {
+        let heights = g.liquid + 24
+        let tiles = heights + g.liquid_heights
+        liquid = .Some(Liquid { dimensions: [vmap.word(b, g.liquid), vmap.word(b, g.liquid + 4)], corner: vmap.three(b, g.liquid + 8), type_id: vmap.word(b, g.liquid + 20), heights: b[heights..tiles], tiles: b[tiles..tiles + g.liquid_tiles] })
+    }
+    .Some(Group { bounds: g.bounds, flags: g.flags, id: g.id, vertices: b[g.vertices..g.vertices_end], triangles: b[g.triangles..g.triangles_end], mesh_bih: if g.mesh is .Some(t) { .Some(t.bind(b)) } else { .None }, liquid })
+}
+
+pub fn Owned.tree(o: Owned) -> Option<vmap.bih.View> { if o.group_bih is .Some(t) { .Some(t.bind(o.bytes)) } else { .None } }

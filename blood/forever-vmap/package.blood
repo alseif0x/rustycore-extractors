@@ -4,4 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
+    ffi: Ffi { symbols: ["sinf", "cosf", "asin", "atan2"], linux: Link { libs: ["m"] } }
 }

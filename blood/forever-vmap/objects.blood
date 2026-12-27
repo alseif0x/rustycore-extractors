@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (objects).
+/// The model placements of one object ADT or of a WDT, in file order.
+/// An ADT forgets its names after using them; a WDT keeps its WMO names.
+namespace vmap.objects
+
+pub const MAX_INPUT_BYTES: u64 = 67_108_864
+pub const MAX_CHUNKS: u64 = 4096
+pub const MAX_RECORDS: u64 = 1_000_000
+pub const MAX_NAMES: u64 = 1_000_000
+pub const MAX_NAME_BYTES: u64 = 1024
+pub const MAX_MEMORY_BYTES: u64 = 268_435_456
+/// What one request and one name cost in the Rust structures.
+const REQUEST_BYTES: u64 = 48
+const NAME_BYTES: u64 = 16
+
+@derive(Copy)
+pub struct Limits {
+    max_input_bytes: u64 = MAX_INPUT_BYTES
+    max_chunks: u64 = MAX_CHUNKS
+    max_records: u64 = MAX_RECORDS
+    max_names: u64 = MAX_NAMES
+    max_name_bytes: u64 = MAX_NAME_BYTES
+    max_memory_bytes: u64 = MAX_MEMORY_BYTES
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, Framing, Name, NameIndex, DuplicateMetadata, Allocation, Source(vmap.placement.Error) }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "objects_invalid_limits"
+        .Limit => "objects_policy_limit"
+        .Framing => "objects_framing"
+        .Name => "objects_name"
+        .NameIndex => "objects_name_index"
+        .DuplicateMetadata => "objects_duplicate_metadata"
+        .Allocation => "objects_allocation"
+        .Source(p) => p.code()
+    }
+}
+
+@derive(Copy)
+pub enum Target { FileDataId(u32), Name([u8]) }
+
+@derive(Copy)
+pub enum Source { M2(vmap.placement.Mddf), Wmo(vmap.placement.Modf) }
+
+@derive(Copy)
+pub struct ModelPlacement { source: Source, target: Target, global_wmo: bool }
+
+@derive(Copy)
+pub struct Stats { chunks: u64 = 0, records: u64 = 0, names: u64 = 0, resident_bytes: u64 = 0, peak_bytes: u64 = 0 }
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+pub struct Objects { requests: Vec<ModelPlacement>, stats: Stats }
+
+pub fn Objects.parse_adt(b: [u8], limits: Limits) -> Objects fails { Error } { parse(b, limits, false)? }
+pub fn Objects.parse_wdt(b: [u8], limits: Limits) -> Objects fails { Error } { parse(b, limits, true)? }
+
+fn parse(b: [u8], limits: Limits, wdt: bool) -> Objects fails { Error } {
+    if limits.max_input_bytes > MAX_INPUT_BYTES || limits.max_chunks > MAX_CHUNKS || limits.max_records > MAX_RECORDS || limits.max_names > MAX_NAMES || limits.max_name_bytes > MAX_NAME_BYTES || limits.max_memory_bytes > MAX_MEMORY_BYTES { fail .InvalidLimits }
+    if b.len() > limits.max_input_bytes { fail .Limit }
+    if b.is_empty() { fail .Framing }
+    let requests: Vec<ModelPlacement> = []
+    // Where each name starts and ends in `b`.
+    let models: Vec<Span> = []
+    let wmos: Vec<Span> = []
+    // Capacities as Rust grows them; `clear` keeps them.
+    let request_room: u64 = 0
+    let model_room: u64 = 0
+    let wmo_room: u64 = 0
+    let stats = Stats {}
+    let metadata: u8 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        if stats.chunks >= limits.max_chunks { fail .Limit }
+        stats.chunks += 1
+        if at + 8 > b.len() { fail .Framing }
+        let tag = [b[at + 3], b[at + 2], b[at + 1], b[at]]
+        let size = vmap.word(b, at + 4).to_u64()
+        if at + 8 + size > b.len() { fail .Framing }
+        let body = b[at + 8..at + 8 + size]
+        at += 8 + size
+        if wdt && (tag == b"MPHD" || tag == b"MAIN" || tag == b"MAID") {
+            let (bit, expected): (u8, u64) = if tag == b"MPHD" { (1, 32) } else if tag == b"MAIN" { (2, 32768) } else { (4, 131072) }
+            if metadata & bit != 0 { fail .DuplicateMetadata }
+            if size != expected { fail .Framing }
+            metadata |= bit
+        } else if tag == b"MMDX" && !wdt {
+            read_names(b, at - size, at, mut models, mut model_room, limits, mut stats)?
+        } else if tag == b"MWMO" {
+            read_names(b, at - size, at, mut wmos, mut wmo_room, limits, mut stats)?
+        } else if tag == b"MDDF" && !wdt {
+            if size % 36 != 0 { fail .Framing }
+            reserve_records(requests.len(), mut request_room, size / 36, limits, mut stats)?
+            for i in 0..size / 36 {
+                let m = vmap.placement.Mddf.parse(body[i * 36..i * 36 + 36], vmap.placement.Limits {}) catch { e => fail .Source(e) }
+                let target = resolve(b, m.source_id, m.uses_file_data_id(), models)?
+                requests.push(ModelPlacement { source: .M2(m), target, global_wmo: false })
+            }
+            if size != 0 { models.clear() }
+        } else if tag == b"MODF" {
+            if size % 64 != 0 { fail .Framing }
+            reserve_records(requests.len(), mut request_room, size / 64, limits, mut stats)?
+            for i in 0..size / 64 {
+                let m = vmap.placement.Modf.parse(body[i * 64..i * 64 + 64], vmap.placement.Limits {}) catch { e => fail .Source(e) }
+                let target = resolve(b, m.source_id, m.uses_file_data_id(), wmos)?
+                requests.push(ModelPlacement { source: .Wmo(m), target, global_wmo: wdt })
+            }
+            if !wdt && size != 0 { wmos.clear() }
+        }
+    }
+    stats.resident_bytes = request_room * REQUEST_BYTES
+    Objects { requests: move requests, stats }
+}
+
+fn resolve(b: [u8], id: u32, by_number: bool, names: [Span]) -> Target fails { Error } {
+    if by_number { return .FileDataId(id) }
+    if id.to_u64() >= names.len() { fail .NameIndex }
+    let s = names[id.to_u64()]
+    .Name(b[s.start..s.end])
+}
+
+fn read_names(b: [u8], from: u64, to: u64, mut names: Vec<Span>, mut room: u64, limits: Limits, mut stats: Stats) fails { Error } {
+    let at = from
+    while at < to {
+        if stats.names >= limits.max_names { fail .Limit }
+        let end = std.bytes.find_byte(b, at, to, 0)
+        if end == to { fail .Name }
+        let name: [u8] = b[at..end]
+        if name.len() > limits.max_name_bytes { fail .Limit }
+        if name.is_empty() { fail .Name }
+        for c in name { if c > 127 { fail .Name } }
+        reserve(names.len(), mut room, 1, NAME_BYTES, limits.max_names, limits, mut stats)?
+        names.push(Span { start: at, end })
+        stats.names += 1
+        at = end + 1
+    }
+}
+
+fn reserve_records(held: u64, mut room: u64, count: u64, limits: Limits, mut stats: Stats) fails { Error } {
+    if stats.records + count > limits.max_records { fail .Limit }
+    reserve(held, mut room, count, REQUEST_BYTES, limits.max_records, limits, mut stats)?
+    stats.records += count
+}
+
+/// Accounts for growing a list of `width`-byte items by doubling.
+fn reserve(held: u64, mut room: u64, more: u64, width: u64, cap: u64, limits: Limits, mut stats: Stats) fails { Error } {
+    let required = held + more
+    if required <= room { return }
+    if required > cap { fail .Limit }
+    let next = std.num.min(std.num.max(std.num.max(required, room * 2), 8), cap)
+    let peak = stats.resident_bytes + next * width
+    if peak > limits.max_memory_bytes { fail .Limit }
+    stats.peak_bytes = std.num.max(stats.peak_bytes, peak)
+    stats.resident_bytes = peak - room * width
+    room = next
+}

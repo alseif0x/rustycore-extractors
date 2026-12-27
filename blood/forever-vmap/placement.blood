@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-vmap` (placement and its bounds, cache, codec, doodads, source).
+/// Where each model stands on a map, and the unframed `dir_bin` record stream.
+/// Names are bounded ASCII and every number is finite, which is stricter than the server.
+namespace vmap.placement
+
+pub const MAX_BYTES: u64 = 67_108_864
+pub const MAX_RECORDS: u64 = 1_000_000
+pub const MAX_NAME_BYTES: u64 = 500
+pub const MAX_CACHE_MEMORY_BYTES: u64 = 134_217_728
+const ONE: u32 = 0x3F80_0000
+/// Half the map width: 533.33333 * 32 as `f32`.
+const MAP_OFFSET: u32 = 0x4685_5555
+const HALF_PI: u32 = 0x3FC9_0FDB
+
+/// Limits a caller can only lower.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_bytes: u64 = MAX_BYTES
+    max_records: u64 = MAX_RECORDS
+    max_name_bytes: u64 = MAX_NAME_BYTES
+}
+
+@derive(Copy, Eq)
+pub enum Error { InvalidLimits, Limit, Framing, Flags, NonFinite, InvertedBounds, Name, Allocation }
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "placement_invalid_limits"
+        .Limit => "placement_policy_limit"
+        .Framing => "placement_framing"
+        .Flags => "placement_flags"
+        .NonFinite => "placement_nonfinite"
+        .InvertedBounds => "placement_inverted_bounds"
+        .Name => "placement_name"
+        .Allocation => "placement_allocation"
+    }
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_bytes > MAX_BYTES || l.max_records > MAX_RECORDS || l.max_name_bytes > MAX_NAME_BYTES { fail .InvalidLimits }
+}
+
+fn Limits.one(l: Limits, bytes: u64) fails { Error } {
+    l.validate()?
+    if bytes > l.max_bytes || l.max_records == 0 { fail .Limit }
+}
+
+/// The map being written and the map its files came from.
+@derive(Copy)
+pub struct Context { map_id: u32, original_map_id: u32, global_wmo: bool }
+
+/// Only the name is borrowed; numbers are kept as the bits that were read.
+@derive(Copy)
+pub struct Placement {
+    flags: u8
+    name_set: u8
+    id: u32
+    position: [u32; 3]
+    rotation: [u32; 3]
+    scale: u32
+    bounds: Option<[u32; 6]>
+    name: [u8]
+}
+
+pub fn Placement.encoded_len(p: Placement) -> u64 { p.name.len() + if p.bounds.is_some() { 62 } else { 38 } }
+
+fn Placement.validate(p: Placement, limits: Limits) fails { Error } {
+    limits.one(p.encoded_len())?
+    if p.flags > 7 || (p.flags & 1 != 0) != p.bounds.is_some() { fail .Flags }
+    if !vmap.finite3(p.position) || !vmap.finite3(p.rotation) || !vmap.finite(p.scale) { fail .NonFinite }
+    if p.bounds is .Some(b) { valid_bounds(b)? }
+    valid_name(p.name, limits)?
+}
+
+fn valid_bounds(b: [u32; 6]) fails { Error } {
+    for v in b { if !vmap.finite(v) { fail .NonFinite } }
+    if !vmap.ordered(b) { fail .InvertedBounds }
+}
+
+fn valid_name(name: [u8], limits: Limits) fails { Error } {
+    if name.len() > limits.max_name_bytes { fail .Limit }
+    if name.is_empty() { fail .Name }
+    for c in name { if c == 0 || c > 127 { fail .Name } }
+}
+
+fn permute(v: [u32; 3]) -> [u32; 3] { [v[2], v[0], v[1]] }
+
+fn parent_flag(c: Context) -> u8 { if c.map_id != c.original_map_id { 2 } else { 0 } }
+
+/// One 36-byte M2 placement of a map tile.
+@derive(Copy)
+pub struct Mddf { source_id: u32, unique_id: u32, position: [u32; 3], rotation: [u32; 3], scale: u16, flags: u16 }
+
+pub fn Mddf.parse(b: [u8], limits: Limits) -> Mddf fails { Error } {
+    limits.one(b.len())?
+    if b.len() != 36 { fail .Framing }
+    let out = Mddf { source_id: vmap.word(b, 0), unique_id: vmap.word(b, 4), position: vmap.three(b, 8), rotation: vmap.three(b, 20), scale: vmap.half(b, 32), flags: vmap.half(b, 34) }
+    if !vmap.finite3(out.position) || !vmap.finite3(out.rotation) { fail .NonFinite }
+    out
+}
+
+pub fn Mddf.uses_file_data_id(m: Mddf) -> bool { m.flags & 0x40 != 0 }
+
+/// One 64-byte WMO placement. The doodad set is kept but not checked here.
+@derive(Copy)
+pub struct Modf { source_id: u32, unique_id: u32, position: [u32; 3], rotation: [u32; 3], bounds: [u32; 6], flags: u16, doodad_set: u16, name_set: u16, scale: u16 }
+
+pub fn Modf.parse(b: [u8], limits: Limits) -> Modf fails { Error } {
+    limits.one(b.len())?
+    if b.len() != 64 { fail .Framing }
+    let out = Modf {
+        source_id: vmap.word(b, 0), unique_id: vmap.word(b, 4), position: vmap.three(b, 8), rotation: vmap.three(b, 20), bounds: vmap.six(b, 32)
+        flags: vmap.half(b, 56), doodad_set: vmap.half(b, 58), name_set: vmap.half(b, 60), scale: vmap.half(b, 62)
+    }
+    if !vmap.finite3(out.position) || !vmap.finite3(out.rotation) { fail .NonFinite }
+    valid_bounds(out.bounds)?
+    out
+}
+
+pub fn Modf.uses_file_data_id(m: Modf) -> bool { m.flags & 8 != 0 }
+
+fn scaled(raw: u16) -> u32 { (raw.to_f32() / 1024.0).to_bits() }
+
+pub fn project_m2(source: Mddf, id: u32, name: [u8], context: Context, limits: Limits) -> Placement fails { Error } {
+    limits.validate()?
+    let out = Placement { flags: parent_flag(context), name_set: 0, id, position: permute(source.position), rotation: source.rotation, scale: scaled(source.scale), bounds: .None, name }
+    out.validate(limits)?
+    out
+}
+
+pub fn project_wmo(source: Modf, id: u32, name: [u8], context: Context, limits: Limits) -> Placement fails { Error } {
+    limits.validate()?
+    let b = source.bounds
+    let position = permute(source.position)
+    let low = permute([b[0], b[1], b[2]])
+    let high = permute([b[3], b[4], b[5]])
+    if context.global_wmo {
+        position = moved(position)
+        low = moved(low)
+        high = moved(high)
+    }
+    let out = Placement {
+        flags: 1 | parent_flag(context) | if source.flags & 1 != 0 { 4u8 } else { 0u8 }
+        name_set: source.name_set.to_u8(), id, position, rotation: source.rotation
+        scale: if source.flags & 4 != 0 { scaled(source.scale) } else { ONE }
+        bounds: .Some([low[0], low[1], low[2], high[0], high[1], high[2]]), name
+    }
+    out.validate(limits)?
+    out
+}
+
+/// Adds the map offset. The third addition turns -0.0 into 0.0 and must stay.
+fn moved(v: [u32; 3]) -> [u32; 3] {
+    let offset = f32.from_bits(MAP_OFFSET)
+    [(f32.from_bits(v[0]) + offset).to_bits(), (f32.from_bits(v[1]) + offset).to_bits(), (f32.from_bits(v[2]) + 0.0).to_bits()]
+}
+
+// ---------------------------------------------------------------- bounds
+
+/// Which bound value gives x, y and z of each corner; the order decides ties.
+const CORNERS: [[u64; 3]; 8] = [[0, 1, 5], [3, 1, 5], [3, 4, 5], [0, 4, 5], [0, 1, 2], [3, 1, 2], [3, 4, 2], [0, 4, 2]]
+
+/// The box around a model's own box after scaling, turning and moving it.
+pub fn transform(model: [u32; 6], position: [u32; 3], rotation: [u32; 3], scale: u32) -> [u32; 6] needs { vmap.Libm } fails { Error } {
+    valid_bounds(model)?
+    if !vmap.finite3(position) || !vmap.finite3(rotation) || !vmap.finite(scale) { fail .NonFinite }
+    let matrix = vmap.rotation(vmap.floats(rotation))
+    let k = f32.from_bits(scale)
+    let low: [f32; 3] = [0.0; 3]
+    let high: [f32; 3] = [0.0; 3]
+    for ordinal in 0..8u64 {
+        let c = CORNERS[ordinal]
+        let p = matrix.apply([f32.from_bits(model[c[0]]) * k, f32.from_bits(model[c[1]]) * k, f32.from_bits(model[c[2]]) * k])
+        if !vmap.finite3(vmap.float_bits(p)) { fail .NonFinite }
+        if ordinal == 0 {
+            low = p
+            high = p
+            continue
+        }
+        for axis in 0..3u64 {
+            if p[axis] <= low[axis] { low[axis] = p[axis] }
+            if p[axis] >= high[axis] { high[axis] = p[axis] }
+        }
+    }
+    let at = vmap.floats(position)
+    let out: [u32; 6] = [0; 6]
+    for i in 0..3u64 {
+        out[i] = (low[i] + at[i]).to_bits()
+        out[i + 3] = (high[i] + at[i]).to_bits()
+    }
+    valid_bounds(out)?
+    out
+}
+
+@derive(Copy, Eq)
+pub enum BoundsError { MissingModel, Placement(Error) }
+
+pub fn BoundsError.code(e: BoundsError) -> str {
+    match e {
+        .MissingModel => "placement_bounds_missing_model"
+        .Placement(p) => p.code()
+    }
+}
+
+/// Adds the missing box. A placement that already has one is returned as it is,
+/// without looking at `model`.
+pub fn complete(move p: Placement, model: Option<[u32; 6]>, limits: Limits) -> Placement needs { vmap.Libm } fails { BoundsError } {
+    p.validate(limits) catch { e => fail .Placement(e) }
+    if p.bounds.is_some() { return p }
+    let .Some(b) = model else { fail .MissingModel }
+    let out = p
+    out.bounds = .Some(transform(b, p.position, p.rotation, p.scale) catch { e => fail .Placement(e) })
+    out.flags = p.flags | 1
+    out.validate(limits) catch { e => fail .Placement(e) }
+    out
+}
+
+// ---------------------------------------------------------------- records
+
+/// A complete checked record stream: no header, count or padding.
+@derive(Copy)
+pub struct DirBin { bytes: [u8], count: u64, limits: Limits }
+
+pub fn DirBin.parse(b: [u8], limits: Limits) -> DirBin fails { Error } {
+    limits.validate()?
+    if b.len() > limits.max_bytes { fail .Limit }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < b.len() {
+        if count >= limits.max_records { fail .Limit }
+        at += read(b[at..], limits)?.encoded_len()
+        count += 1
+    }
+    DirBin { bytes: b, count, limits }
+}
+
+/// The record at `at`, which moves to the next one; None at the end.
+pub fn DirBin.next(d: DirBin, mut at: u64) -> Option<Placement> {
+    if at >= d.bytes.len() { return .None }
+    let p = read(d.bytes[at..], d.limits) catch { _ => return .None }
+    at += p.encoded_len()
+    .Some(p)
+}
+
+fn read(b: [u8], limits: Limits) -> Placement fails { Error } {
+    if b.is_empty() { fail .Framing }
+    let flags = b[0]
+    if flags > 7 { fail .Flags }
+    let bounded = flags & 1 != 0
+    let name_at: u64 = if bounded { 58 } else { 34 }
+    if name_at + 4 > b.len() { fail .Framing }
+    let size = vmap.word(b, name_at).to_u64()
+    if size > limits.max_name_bytes { fail .Limit }
+    if name_at + 4 + size > b.len() { fail .Framing }
+    let out = Placement {
+        flags, name_set: b[1], id: vmap.word(b, 2), position: vmap.three(b, 6), rotation: vmap.three(b, 18), scale: vmap.word(b, 30)
+        bounds: if bounded { .Some(vmap.six(b, 34)) } else { .None }
+        name: b[name_at + 4..name_at + 4 + size]
+    }
+    out.validate(limits)?
+    out
+}
+
+/// Checks every record and the total size before writing anything.
+pub fn encode(records: [Placement], limits: Limits) -> std.bytes.Bytes fails { Error } {
+    limits.validate()?
+    if records.len() > limits.max_records { fail .Limit }
+    let size: u64 = 0
+    for p in records {
+        p.validate(limits)?
+        size += p.encoded_len()
+        if size > limits.max_bytes { fail .Limit }
+    }
+    let o = std.bytes.Bytes.with_capacity(size)
+    for p in records {
+        o.push_byte(p.flags)
+        o.push_byte(p.name_set)
+        o.push_u32_le(p.id)
+        for v in p.position { o.push_u32_le(v) }
+        for v in p.rotation { o.push_u32_le(v) }
+        o.push_u32_le(p.scale)
+        if p.bounds is .Some(b) { for v in b { o.push_u32_le(v) } }
+        o.push_u32_le(p.name.len().to_u32())
+        o.push_bytes(p.name)
+    }
+    o
+}
+
+// ---------------------------------------------------------------- cache
+
+@derive(Copy)
+pub struct CacheLimits { records: Limits = Limits {}, max_memory_bytes: u64 = MAX_CACHE_MEMORY_BYTES }
+
+fn CacheLimits.validate(l: CacheLimits) fails { Error } {
+    l.records.validate()?
+    if l.max_memory_bytes > MAX_CACHE_MEMORY_BYTES { fail .InvalidLimits }
+}
+
+/// The records of one tile without the parent flag, to write again for a child map.
+pub struct Cached { bytes: std.bytes.Bytes, records: u64 }
+
+pub fn Cached.from_bytes(b: [u8], limits: CacheLimits) -> Cached fails { Error } {
+    limits.validate()?
+    let d = DirBin.parse(b, limits.records)?
+    Cached { bytes: copy_with_parent(d, 0, 0, limits)?, records: d.count }
+}
+
+pub fn Cached.replay(c: Cached, map_id: u32, original_map_id: u32, limits: CacheLimits) -> std.bytes.Bytes fails { Error } {
+    limits.validate()?
+    let d = DirBin.parse(c.bytes, limits.records)?
+    copy_with_parent(d, if map_id != original_map_id { 2 } else { 0 }, c.bytes.len(), limits)?
+}
+
+fn copy_with_parent(d: DirBin, flag: u8, resident: u64, limits: CacheLimits) -> std.bytes.Bytes fails { Error } {
+    if resident + d.bytes.len() > limits.max_memory_bytes { fail .Limit }
+    let v: Vec<u8> = d.bytes.to_vec()
+    let at: u64 = 0
+    while true {
+        let start = at
+        let .Some(p) = d.next(mut at) else { break }
+        v[start] = (p.flags & 0xFD) | flag
+    }
+    std.bytes.Bytes.from_vec(move v)
+}
+
+// ---------------------------------------------------------------- doodads
+
+/// Places one doodad of a WMO. The parent's scale, flags and box do not count.
+pub fn project_doodad(parent: Modf, spawn: vmap.wmo.DoodadSpawn, id: u32, name: [u8], context: Context, limits: Limits) -> Placement needs { vmap.Libm } fails { Error } {
+    limits.one(38 + name.len())?
+    valid_name(name, limits)?
+    if !vmap.finite3(spawn.position) { fail .NonFinite }
+    for v in spawn.rotation { if !vmap.finite(v) { fail .NonFinite } }
+    if !vmap.finite(spawn.scale) { fail .NonFinite }
+    let origin = permute(parent.position)
+    if context.global_wmo { origin = moved(origin) }
+    let turn = vmap.rotation(vmap.floats(parent.rotation))
+    let from = vmap.floats(origin)
+    let to = turn.apply(vmap.floats(spawn.position))
+    let position = [(from[0] + to[0]).to_bits(), (from[1] + to[1]).to_bits(), (from[2] + to[2]).to_bits()]
+    let q = spawn.rotation
+    let child = quaternion([f32.from_bits(q[0]), f32.from_bits(q[1]), f32.from_bits(q[2]), f32.from_bits(q[3])])?
+    let angle = euler(child.times(turn))
+    let rotation = [degrees(angle[1]).to_bits(), degrees(angle[2]).to_bits(), degrees(angle[0]).to_bits()]
+    let out = Placement { flags: parent_flag(context), name_set: 0, id, position, rotation, scale: spawn.scale, bounds: .None, name }
+    out.validate(limits)?
+    out
+}
+
+fn degrees(v: f32) -> f32 { (v * 180.0) / f32.from_bits(vmap.PI_BITS) }
+
+fn quaternion(q: [f32; 4]) -> vmap.Matrix fails { Error } {
+    let norm = (((q[0] * q[0]) + (q[1] * q[1])) + (q[2] * q[2])) + (q[3] * q[3])
+    if norm == 0.0 { fail .NonFinite }
+    // An infinite norm is accepted: it leaves zeros, and so no turn, as in the server.
+    let inverse = 1.0 / norm.sqrt()
+    let x = q[0] * inverse
+    let y = q[1] * inverse
+    let z = q[2] * inverse
+    let w = q[3] * inverse
+    let xx = (2.0 * x) * x
+    let xy = (2.0 * x) * y
+    let xz = (2.0 * x) * z
+    let xw = (2.0 * x) * w
+    let yy = (2.0 * y) * y
+    let yz = (2.0 * y) * z
+    let yw = (2.0 * y) * w
+    let zz = (2.0 * z) * z
+    let zw = (2.0 * z) * w
+    vmap.Matrix { m: [[(1.0 - yy) - zz, xy - zw, xz + yw], [xy + zw, (1.0 - xx) - zz, yz - xw], [xz - yw, yz + xw, (1.0 - xx) - yy]] }
+}
+
+fn turn(y: f32, x: f32) -> f32 needs { vmap.Libm } { vmap.Libm.atan2(y.to_f64(), x.to_f64()).to_f32() }
+
+fn euler(a: vmap.Matrix) -> [f32; 3] needs { vmap.Libm } {
+    let m = a.m
+    let v = m[0][2]
+    if v < 1.0 {
+        if v > -1.0 { return [turn(-m[1][2], m[2][2]), vmap.Libm.asin(v.to_f64()).to_f32(), turn(-m[0][1], m[0][0])] }
+        return [-turn(m[1][0], m[1][1]), -f32.from_bits(HALF_PI), 0.0]
+    }
+    [turn(m[1][0], m[1][1]), f32.from_bits(HALF_PI), 0.0]
+}
