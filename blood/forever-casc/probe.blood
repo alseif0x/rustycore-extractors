@@ -62,8 +62,8 @@ fn LocalStore.probe_files(s: LocalStore, ids: [u32], l: ProbeLimits) -> ProbeRep
     ProbeReport { json, candidate_bytes_considered: totals.bytes, facts: totals.facts }
 }
 
-/// The tags of the build, for a JSON string. A tab is their only control character.
-pub fn LocalStore.tags_json(s: LocalStore) -> str { s.build.tags.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t") }
+/// The tags of the build, for a JSON string. Of control characters they can have a tab or a carriage return.
+pub fn LocalStore.tags_json(s: LocalStore) -> str { s.build.tags.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t").replace("\r", "\\r") }
 
 fn LocalStore.probe_file(s: LocalStore, id: u32, l: ProbeLimits, mut o: std.bytes.Bytes, mut budget: Budget, mut totals: ProbeTotals) needs { std.os.Libc } fails { ProbeError } {
     let rows = s.root.matching(id)

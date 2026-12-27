@@ -30,18 +30,22 @@ fn parse(args: [str]) -> Option<Invocation> fails { Usage } {
 }
 
 /// Reads only the header and the section entries.
-fn read(path: str) -> db2.Metadata needs { std.sys.Fs } fails { db2.Error } {
+fn read(path: str) -> db2.Metadata needs { std.os.Libc } fails { db2.Error } {
     let bytes = read_prefix(path) catch { _ => fail .Io }
     db2.Metadata.parse(bytes)?
 }
 
-fn read_prefix(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move fd)
+/// One read after another, so that a pipe will do.
+fn read_prefix(path: str) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, 0x80000, 0)?
+    defer std.os.close(move fd) catch { _ => {} }
     let out = std.bytes.Bytes.new()
     let wanted = db2.HEADER_SIZE
     while out.len() < wanted {
-        if std.sys.Fs.read_at(fd, out.len(), wanted - out.len(), mut out)? == 0 { break }
+        let part = Vec.filled<u8>(wanted - out.len(), 0)
+        let n = fd.read(mut part)?
+        if n == 0 { break }
+        out.push_bytes(part[0..n])
         if out.len() >= db2.HEADER_SIZE {
             let sections = std.num.min(db2.word(out, 200), db2.MAX_SECTIONS)
             wanted = db2.HEADER_SIZE + sections.to_u64() * db2.SECTION_SIZE
@@ -82,8 +86,8 @@ fn failure(code: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoErro
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = arguments.all()
     let json = args.contains("--json")
     match try parse(args) {
         .Err(_) => { failure("invalid_invocation", json)?; 2 }

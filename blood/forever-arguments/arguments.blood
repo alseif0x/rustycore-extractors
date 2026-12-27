@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written 2026-12-27 for the Blood port of the Rust crates.
+namespace arguments
+
+/// The arguments of the program. One that is not UTF-8 would name another file
+/// once it is text, so then there is a single argument that no command accepts.
+pub fn all() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for a in std.os.args_bytes() {
+        let text = a.to_str() catch { _ => return ["\u{FFFD}"] }
+        out.push(move text)
+    }
+    out
+}

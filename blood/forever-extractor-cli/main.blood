@@ -3,7 +3,10 @@
 namespace extractor_cli
 
 pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let a = provide { vmap.Libm, platform.space.Sys } { extractor.cli.answer(std.os.args(), std.sys.Env.var("FOREVER_PRODUCT_DIAGNOSTIC")) }
+    let report: Option<str> = .None
+    // A value that is not text cannot be used, and must not pass for none.
+    if std.sys.Env.var_bytes("FOREVER_PRODUCT_DIAGNOSTIC") is .Some(b) { report = .Some(b.to_str() ?? "\u{FFFD}") }
+    let a = provide { vmap.Libm, platform.space.Sys } { extractor.cli.answer(arguments.all(), report) }
     if a.exit == 0 { std.sys.Stdio.write_out(a.text)? } else { std.sys.Stdio.write_err_bytes(a.text)? }
     a.exit
 }

@@ -2,6 +2,7 @@
 """Whole synthetic clients with models to place: collisions.py SEED COUNT NEW_DIR OUTPUT"""
 from worlds import *
 argv = sys.argv; sys.argv = ['', argv[1], '0', os.devnull]; V = load('vmapcases', 'vmap-parity/cases.py'); sys.argv = argv
+HUGE = 0  # How often, in a hundred, a model claims to be larger than any may be.
 CALM = False  # Set to leave most files as they should be.
 GODI = 1266277; ch = V.ch; NAMES = [b'A.M2', b'World\\b c.mdx', b'World/Tree/OAK.MDL', b'dir\\house.wmo', b'x\\Tower_1.WMO', b'd\\B C.M2']
 def words(l): return b''.join(P('<I', v & M32) for v in l)
@@ -130,7 +131,7 @@ def write_world(path, scope, build, files, names, seal, lost, locked):
         if i in lost: continue
         b, k = sealed_container(*sealed) if sealed and any(sealed[1]) else container(d, 'E' if i in locked else R.choice('NNZ'))
         if R.random() < .0004: b = damage(b)
-        routes[ck] = (ck, len(d), [k])
+        routes[ck] = (ck, 70_000_000 if HUGE and i < 99999 and R.random() * 100 < HUGE else len(d), [k])
         if all(x[0] != k for x in records): records.append((k, b, 0))
     blocks = [(2, 0, [(i, k, None) for i, k, _ in rows if i not in names])] + ([(2, 0, [r for r in rows if r[0] in names])] if names else [])
     write_client(path, list(routes.values()), records, root_file([b for b in blocks if b[2]], 3), 'wowf' if scope == 24 else 'wow_classic_beta', f'1.60.1.{build}')

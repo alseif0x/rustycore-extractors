@@ -65,6 +65,7 @@ def client(path, plan, others=()):
         if odds(bad): del files[i]; seal.pop(i, 0)
         elif odds(bad): files[i] = damage(files[i]); seal.pop(i, 0)
         elif odds(bad): locked.add(i); seal.pop(i, 0)
+    C.HUGE = 0 if others else R.choice([0] * 12 + [15])
     C.write_world(path, 24 if v >= 58 else 0, build, files, names, seal, lost, locked)
     m = R.choice(order) if odds(98) else 424; tile = R.choice([w for w in where if w[0] == m] or [(m, 3, 4)])
     if others: return [setting(setting(setting(re.sub(r'(?m)^((?:terrain|navigation|collision-domain)\t)map:\d+', rf'\g<1>map:{m}', p), 'index', 'contiguous'), 'root', 'header-50893-v2'), 'locale', line['locale']) for p in (plan, *others)]
@@ -78,6 +79,8 @@ def client(path, plan, others=()):
     if not odds(3): plan = setting(plan, 'locale', 'enUS')
     if not odds(4):
         for k, n in dict(raw=1 << 30, wdt=1 << 28, cache=1 << 28, placement=1 << 28, vmo=1 << 29, map=1 << 28, output=1 << 31).items(): plan = setting(plan, f'collision-{k}-bytes', n)
+    # Only the runs of geometry have this limit in the port; see the README.
+    if v >= 22 and odds(6): plan = setting(plan, 'collision-vmo-bytes', R.choice([32, 300, 3000]))
     return plan
 
 def tree(d): return {str(p.relative_to(d)): (p.lstat().st_mode, p.read_bytes() if p.is_file() else None) for p in d.rglob('*')} if d.exists() else None
@@ -116,6 +119,7 @@ def paired(n):
         shutil.rmtree(d / 'scratch')
         if good: break
         for name in ('client', 'ground', 'models'): shutil.rmtree(d / name, ignore_errors=True)
+    else: raise SystemExit('No world of 400 gave both packages. Is there room, also for inodes, where these runs are made?')
     pairs = [d / 'ground', d / 'ground.plan', d / 'models', d / 'models.plan']
     if odds(6): i = R.randrange(4); pairs[i] = R.choice([d, d / 'none', pairs[i - 2], pairs[i ^ 1], f'{pairs[i]}/', f'{d}/./{pairs[i].name}', d / 'client'])
     if odds(6):
@@ -169,6 +173,8 @@ def look(d):
     """All that a run can have left, but not what the scratch folder keeps."""
     seen = tree(d / 'out'), (d / 'report').read_bytes() if (d / 'report').exists() else None, sorted(p.name for p in d.iterdir() if p.name != 'start'), sorted(p.name for p in (d / 'client').iterdir())
     if (d / 'report').exists(): (d / 'report').unlink()
+    # The port does not count its memory like the Rust crate, and says null.
+    if seen[1] and b'"resource_limit"' in seen[1]: seen = seen[0], re.sub(rb'("(?:resident_bytes|external_bytes|external_source_bytes)":)(?:\d+|null)', rb'\1#', seen[1]), *seen[2:]
     return seen
 def small_room(d):
     """The Rust program reads a map again with room for its fullest tile only, and so refuses sound maps whose tree
@@ -194,7 +200,8 @@ def both(job):
         if job['v'] == 23 and r[0] == 0 and program == SIGNED:
             line = ['verify-links', '--plan', d / 'plan', '--output', d / 'out', *job['links']]; differ('checked', job, line, *((run(p, line, None), look(d)) for p in (SIGNED, BLOOD)))
         if program == SIGNED and r[0] == 0 and out.exists(): shutil.copytree(out, d / 'start')
-        known = program == BLOOD and code_of(seen[0][0]) == 'assembly_bih' and (out.exists() and small_room(out) or code_of(r) in ('collision_package_missing_ancestor', 'assembly_association'))
+        # The other codes are of later steps, which the first program did not reach.
+        known = program == BLOOD and code_of(seen[0][0]) == 'assembly_bih' and (out.exists() and small_room(out) or code_of(r) in ('collision_package_missing_ancestor', 'assembly_association', 'package_inventory'))
         if out.is_dir(): shutil.rmtree(out)
     if known: found = ['refused by the known defect']
     else: differ('made', job, ['extract', *job['line']], *seen); found = [code_of(seen[0][0])]

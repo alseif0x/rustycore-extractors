@@ -6,5 +6,5 @@ Package {
     entry: "extractor_cli.main"
     caps: [.Fs, .Env, .Clock, .Stdio]
     ffi: Ffi { symbols: [] }
-    deps: [Dep { name: "forever-extractor", caps: [.Fs, .Clock], allow_ffi: true }]
+    deps: [Dep { name: "forever-extractor", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-arguments", caps: [.Env] }]
 }

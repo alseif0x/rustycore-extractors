@@ -69,6 +69,10 @@ pub enum Event {
 @derive(Copy, Eq)
 priv enum Stage { Start, Globals, NextMap, Cells, Finish, Finished }
 
+/// A map or tile whose models are known and still have to be handed over.
+/// `wdt` says whose WDT the bytes are, for the objects of a whole map.
+priv struct Waiting { context: Context, bytes: Vec<u8>, handles: Vec<u64>, wdt: Option<u64> = .None }
+
 priv struct Batch { context: Context, bytes: std.bytes.Bytes, records: u64 }
 
 pub struct Run {
@@ -90,6 +94,7 @@ pub struct Run {
     priv caches: Vec<Map<u64, vmap.placement.Cached>> = []
     priv emitted: u64 = 0
     priv batch: Option<Batch> = .None
+    priv waiting: Option<Waiting> = .None
     priv stage: Stage = .Globals
     priv at: u64 = 0
     priv tiles: Vec<Tile> = []
@@ -107,11 +112,17 @@ pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits)
     limits.tables.check(policy.resources)?
     let e = Extractor.new(store, limits.models, policy.resources)?
     let ledger = Ledger.new()
-    let startup = e.startup(mut store, policy, limits.tables, mut ledger)?
+    let startup = e.startup(mut store, policy, limits.tables, mut ledger) catch { x => {
+        e.note(mut store)
+        fail x
+    } }
     limits.places.check(policy.resources)?
     limits.plan.check()?
     if policy.compatible { store.set_phase(.Placements) }
-    let world = e.world(mut store, policy, limits.tables, limits.plan)?
+    let world = e.world(mut store, policy, limits.tables, limits.plan) catch { x => {
+        e.note(mut store)
+        fail x
+    } }
     same(store)?
     let count = world.maps.preload.len()
     if count > limits.max_maps || count * CELLS > limits.max_tile_positions { fail .Limit(.Run) }
@@ -121,7 +132,9 @@ pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits)
     let r = Run { policy, limits, extractor: move e, startup: move startup, world: move world, omissions: move o, before, ledger: move ledger, places: move places }
     r.report.maps = count
     r.report.tile_positions = count * CELLS
-    if policy.compatible { r.read_wdts_found(mut store)? } else { r.read_wdts(mut store)? }
+    let found = if policy.compatible { try r.read_wdts_found(mut store) } else { try r.read_wdts(mut store) }
+    if found is .Err(_) { r.extractor.note(mut store) }
+    found?
     r
 }
 
@@ -185,6 +198,13 @@ fn Run.fits(r: Run, more: u64) fails { Error } {
 
 /// Runs up to the next event. After a failure the run cannot go on.
 pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { std.os.Libc, vmap.Libm } fails { Error } {
+    r.step(mut store) catch { e => {
+        r.extractor.note(mut store)
+        fail e
+    } }
+}
+
+fn Run.step(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { std.os.Libc, vmap.Libm } fails { Error } {
     while true {
         if r.emitted < r.extractor.models.len() { return .Model(r.count_model()?) }
         if r.batch.is_some() {
@@ -199,6 +219,10 @@ pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { s
                 if r.policy.compatible { r.cover(context, records)? }
                 return .Placements(context, move bytes, records)
             }
+        }
+        if r.waiting.is_some() {
+            r.settle()?
+            continue
         }
         match r.stage {
             .Globals => r.next_global(mut store)?
@@ -251,9 +275,37 @@ fn Run.next_global(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.
     let w = Wdt.parse(bytes, r.limits.plan)?
     w.check_tiles(r.world.maps.directories[m], r.world.maps.name_limit, r.limits.plan)?
     let id = r.world.maps.rows[m].id
-    let b = r.project(mut store, w.globals.requests, Context { map_id: id, original_map_id: id })?
-    r.batch = .Some(move b)
-    std.mem.swap(mut taken, mut r.wdts[i])
+    let handles = r.models_of(mut store, w.globals.requests)?
+    r.waiting = .Some(Waiting { context: Context { map_id: id, original_map_id: id }, bytes: move bytes, handles: move handles, wdt: .Some(i) })
+}
+
+/// Makes the records of the map or tile that waits.
+fn Run.settle(mut r: Run) needs { vmap.Libm } fails { Error } {
+    let taken: Option<Waiting> = .None
+    std.mem.swap(mut taken, mut r.waiting)
+    let .Some(waiting) = taken else { return }
+    let Waiting { context, bytes, handles, wdt } = move waiting
+    if wdt is .Some(i) {
+        let w = Wdt.parse(bytes, r.limits.plan)?
+        let Placed { bytes: made, records } = r.places.project(r.extractor.models, w.globals.requests, handles, context.map_id)?
+        r.batch = .Some(Batch { context, bytes: move made, records })
+        r.wdts[i] = .Some(move bytes)
+        return
+    }
+    let objects = vmap.objects.Objects.parse_adt(bytes, vmap.objects.Limits {}) catch { e => fail .Objects(e) }
+    let Placed { bytes: made, records } = r.places.project(r.extractor.models, objects.requests, handles, context.map_id)?
+    r.report.own_tiles += 1
+    let m = r.world.maps.processing[r.at]
+    let own = r.tiles[r.tile].x.to_u64() * 64 + r.tiles[r.tile].y.to_u64()
+    if r.world.maps.rows[m].is_parent {
+        let kept = vmap.placement.Cached.from_bytes(made, vmap.placement.CacheLimits {}) catch { e => fail .Placement(e) }
+        let here = r.loaded(m)?
+        r.caches[here].insert(own, move kept)
+        r.report.cached_tiles += 1
+    }
+    r.batch = .Some(Batch { context, bytes: move made, records })
+    r.tile += 1
+    r.cell = own + 1
 }
 
 /// Notes what a map or tile got.
@@ -269,16 +321,13 @@ fn Run.cover(mut r: Run, c: Context, records: u64) fails { Error } {
     if c.replayed { r.coverage[i].tiles[at].replay = if records == 0 { .Empty } else { .Output } } else { r.coverage[i].tiles[at].own = if records == 0 { .Empty } else { .Output } }
 }
 
-/// Reads the models of these requests and makes their records.
-fn Run.project(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.objects.ModelPlacement], context: Context) -> Batch needs { std.os.Libc, vmap.Libm } fails { Error } {
+/// Reads the models of these requests.
+fn Run.models_of(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.objects.ModelPlacement]) -> Vec<u64> needs { std.os.Libc } fails { Error } {
     r.enter(mut store, .Models)
     let before = r.extractor.facts
     let handles: Vec<u64> = []
     let compatible = r.policy.compatible
-    if compatible {
-        r.places.totals.requests += requests.len()
-        if r.places.totals.requests > r.places.limits.max_source_requests { fail .Limit(.Placements) }
-    }
+    if compatible { r.places.request(requests.len())? }
     for q in requests {
         let input: Input = match q.target { .FileDataId(id) => .FileDataId(id), .Name(n) => .Name(n) }
         let class: Class = if q.source is .M2(_) { .M2 } else { .Wmo }
@@ -302,11 +351,8 @@ fn Run.project(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.obj
     if compatible {
         if r.extractor.models.len() > r.places.limits.max_models { fail .Limit(.Placements) }
         r.fits(0)?
-        let Placed { bytes, records } = r.places.project_compatible(r.extractor.models, requests, handles, context.map_id)?
-        return Batch { context, bytes: move bytes, records }
-    }
-    let Placed { bytes, records } = r.places.project(r.extractor.models, requests, handles, context.map_id)?
-    Batch { context, bytes: move bytes, records }
+    } else if r.places.whole { r.places.request(requests.len())? }
+    handles
 }
 
 fn Run.next_map(mut r: Run) fails { Error } {
@@ -371,17 +417,9 @@ fn Run.next_cell(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
     }
     r.report.object_adts += 1
     let objects = vmap.objects.Objects.parse_adt(f.bytes, vmap.objects.Limits {}) catch { e => fail .Objects(e) }
-    let b = r.project(mut store, objects.requests, Context { map_id: id, original_map_id: id, tile: .Some((x, y)) })?
-    r.report.own_tiles += 1
-    if r.world.maps.rows[m].is_parent {
-        let kept = vmap.placement.Cached.from_bytes(b.bytes, vmap.placement.CacheLimits {}) catch { e => fail .Placement(e) }
-        let here = r.loaded(m)?
-        r.caches[here].insert(own, move kept)
-        r.report.cached_tiles += 1
-    }
-    r.batch = .Some(move b)
-    r.tile += 1
-    r.cell = own + 1
+    let handles = r.models_of(mut store, objects.requests)?
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    r.waiting = .Some(Waiting { context: Context { map_id: id, original_map_id: id, tile: .Some((x, y)) }, bytes: move bytes, handles: move handles })
 }
 
 fn Run.read_tile(mut r: Run, mut store: casc.store.LocalStore) -> Got needs { std.os.Libc } fails { Error } {

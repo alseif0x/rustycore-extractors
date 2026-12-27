@@ -161,6 +161,7 @@ struct Edge { end: u16, polygons: [u16; 2], slots: [u64; 2], next: u16 }
 const EDGE: u64 = 24
 
 /// Finds the polygon on the other side of each edge.
+// Original edge construction is based on Eric Lengyel's edges.php algorithm.
 fn Data.adjacency(mut d: Data, mut m: Meter) fails { Error } {
     let first = m.filled<u16>(d.vertices.v.len(), NULL, U16_SIZE)?
     let edges = buf<Edge>(EDGE)

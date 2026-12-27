@@ -200,7 +200,7 @@ pub fn Resources.models(r: Resources) -> ModelLimits {
         l.max_models = 65_536
         l.max_requests = MANY
         l.max_dependency_requests = MANY
-        l.max_source_bytes = 256 * MIB * MIB
+        l.max_source_bytes = 262_144 * MIB
         l.max_raw_bytes = 65_536 * MIB
     }
     let n = r.rank()

@@ -1,0 +1,7 @@
+/// The arguments of a program, as text.
+Package {
+    name: "forever-arguments"
+    version: "0.1.0"
+    src: "."
+    caps: [.Env]
+}

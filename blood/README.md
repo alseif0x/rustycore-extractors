@@ -12,6 +12,7 @@ a new comparison run.
 |---|---|---|
 | `forever-terrain` | `forever-terrain` | ported; synthetic comparison identical |
 | `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
+| (all programs) | `forever-arguments` | reads the arguments as text |
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
@@ -51,11 +52,23 @@ the files between. All maps of a package are checked before the first is written
 
 The checks of collision geometry leave out the Rust crate's own count of its memory.
 
+A failure report (`FOREVER_PRODUCT_DIAGNOSTIC`) at a resource limit has `null` for
+`resident_bytes`, `external_bytes` and `external_source_bytes`, for the same reason.
+
+Paths must be UTF-8. An argument that is not gives a usage error, and such a value of
+`FOREVER_PRODUCT_DIAGNOSTIC` counts as a bad path. If the answer itself cannot be
+printed, the Rust programs panic with exit code 101 and these end with 1.
+
+`forever-casc-probe` and `--backend native` need the native CascLib library, which the
+default Rust build leaves out as well; they are not ported. Neither are the example
+programs under `crates/*/examples`.
+
 Navigation is made from finished packages. The Rust crate keeps them locked while
 it works; the port checks them before and once more afterwards, so a package that
 changes for a moment and changes back would go unseen. This holds for navigation of
 one map (plan 23) as well. The switches
-`RCE_V52_DEBUG` to `RCE_V57_DEBUG`, which print Rust values, have no counterpart.
+`RCE_V52_DEBUG` to `RCE_V57_DEBUG` and `RCE_V56_DEBUG_MESH`, which print Rust values,
+have no counterpart.
 
 The comparison uses synthetic cases only. It does not establish extraction of
 a real client.

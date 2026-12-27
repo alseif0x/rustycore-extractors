@@ -34,7 +34,7 @@ fn Kind.index(k: Kind) -> u64 {
 @derive(Copy)
 pub struct Request { phase: Phase, kind: Kind, file_data_id: Option<u32>, ordinal: u32 }
 
-/// What a run had used when it reached a limit.
+/// What a run had used when it reached a limit. What was not counted is None.
 @derive(Copy)
 pub struct Resource {
     request_calls: u64
@@ -43,9 +43,9 @@ pub struct Resource {
     source_bytes: u64
     raw_bytes: u64
     models: u64
-    resident_bytes: u64
-    external_bytes: u64
-    external_source_bytes: u64
+    resident_bytes: Option<u64> = .None
+    external_bytes: Option<u64> = .None
+    external_source_bytes: Option<u64> = .None
     store_resident_bytes: u64
     memory_limit: u64
 }
@@ -138,7 +138,7 @@ fn cause_json(e: casc.store.Error, blte: Option<casc.blte.Error>) -> str {
 }
 
 fn resource_json(r: Resource) -> str {
-    "\"request_calls\":${r.request_calls},\"reads\":${r.reads},\"dependency_requests\":${r.dependency_requests},\"source_bytes\":${r.source_bytes},\"raw_bytes\":${r.raw_bytes},\"models\":${r.models},\"resident_bytes\":${r.resident_bytes},\"external_bytes\":${r.external_bytes},\"external_source_bytes\":${r.external_source_bytes},\"store_resident_bytes\":${r.store_resident_bytes},\"memory_limit\":${r.memory_limit}"
+    "\"request_calls\":${r.request_calls},\"reads\":${r.reads},\"dependency_requests\":${r.dependency_requests},\"source_bytes\":${r.source_bytes},\"raw_bytes\":${r.raw_bytes},\"models\":${r.models},\"resident_bytes\":${casc.json.number_or_null(r.resident_bytes)},\"external_bytes\":${casc.json.number_or_null(r.external_bytes)},\"external_source_bytes\":${casc.json.number_or_null(r.external_source_bytes)},\"store_resident_bytes\":${r.store_resident_bytes},\"memory_limit\":${r.memory_limit}"
 }
 
 fn Diagnostic.absences_json(d: Diagnostic) -> str {

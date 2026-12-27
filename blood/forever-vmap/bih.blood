@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ported 2026-12-27 from the Rust crate `forever-vmap` (bih, bih/build, bih/validate).
+// The reference attributes its BIH algorithm to Sunflow, copyright 2003-2007
+// Christopher Kulla, MIT/X11; TrinityCore's implementation is GPL-2.0-or-later.
 /// Bounding interval trees: construction and a complete check of the stored form.
 /// The order of the float operations, the swaps and the axis ties follow the
 /// server's own builder, so equal inputs give equal bytes.

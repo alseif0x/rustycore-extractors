@@ -89,6 +89,10 @@ def const(name, doc, lines):
     return f"/// {doc}\npub const {name}: str = r#\"\n" + "\n".join(lines) + "\n\"#\n"
 
 
+def pins(name):
+    """The lines in which the Rust file names its sources."""
+    return [l[3:].strip() for l in (src / f"{name}_generated.rs").read_text().split("\n")[:8] if l.startswith("// Source")]
+
 pinned = rows(src / "catalog_generated.rs")
 builds = {b: rows(src / f"wowdbdefs_{b}_generated.rs") for b in (70205, 70338, 70374, 70425, 70450, 70862)}
 common = builds[70205]
@@ -102,6 +106,8 @@ text = "\n".join([
     "// Schema facts: TrinityCore contributors (GPL-2.0-or-later) for PINNED and REVIEWED;",
     "// WoWDBDefs contributors (CC-BY-SA-4.0) for WOWDBDEFS and CHANGED_70862. See",
     "// contracts/WOWDBDEFS-LICENSE.md. No client data is included.",
+    "// Changed 2026-12-27: joined and rewritten as text for the Blood port.",
+    *(f"// From {name}: {line}" for name in ["catalog", *(f"wowdbdefs_{b}" for b in builds)] for line in pins(name)),
     "namespace db2.rows\n",
     const("REVIEWED", "Hand-reviewed schemas, which take precedence in the pinned catalog.", reviewed()),
     const("PINNED", "The pinned TrinityCore catalog.", pinned),

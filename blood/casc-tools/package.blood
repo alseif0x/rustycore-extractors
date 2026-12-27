@@ -5,5 +5,5 @@ Package {
     entry: "casc_tools.db2_extract.main"
     caps: [.Fs, .Env, .Clock, .Stdio]
     ffi: Ffi { symbols: [] }
-    deps: [Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-db2", caps: [] }]
+    deps: [Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-db2", caps: [] }, Dep { name: "forever-arguments", caps: [.Env] }]
 }

@@ -186,7 +186,7 @@ fn probe(o: Options) -> Report needs { std.os.Libc } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let o = options(std.os.args()) catch { _ => {
+    let o = options(arguments.all()) catch { _ => {
         std.sys.Stdio.write_out("{\"report_version\":1,\"status\":\"error\",\"code\":\"invalid_invocation\",\"paths_redacted\":true}\n")?
         return 2
     } }

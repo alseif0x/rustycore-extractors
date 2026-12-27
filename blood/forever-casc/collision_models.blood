@@ -85,7 +85,7 @@ fn holds(list: [u32], id: u32) -> bool {
 @derive(Copy, Eq)
 pub struct Facts { requests: u64 = 0, reads: u64 = 0, dependency_requests: u64 = 0, source_bytes: u64 = 0, raw_bytes: u64 = 0 }
 
-pub struct Extractor { limits: ModelLimits, liquids: Liquids, models: Vec<Model> = [], facts: Facts = Facts {}, priv by_name: Map<str, u64> }
+pub struct Extractor { limits: ModelLimits, liquids: Liquids, models: Vec<Model> = [], facts: Facts = Facts {}, disk: bool = false, priv guessed: bool = false, priv by_name: Map<str, u64> }
 
 priv enum Got { File(casc.store.VerifiedFile), Absent, Encrypted }
 
@@ -102,7 +102,7 @@ pub fn Extractor.new(store: casc.store.LocalStore, limits: ModelLimits, r: Resou
     limits.check(r)?
     if store.stats.resident_bytes > limits.max_memory_bytes { fail .Limit(.Model) }
     same(store)?
-    Extractor { limits, liquids: Liquids { materials: std.BTreeMap.new(), types: std.BTreeMap.new() }, by_name: Map.new() }
+    Extractor { limits, disk: r == Resources.DiskWorld, liquids: Liquids { materials: std.BTreeMap.new(), types: std.BTreeMap.new() }, by_name: Map.new() }
 }
 
 fn same(store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } { store.verify_unchanged() catch { e => fail .Store(e) } }
@@ -115,7 +115,14 @@ fn Extractor.request(mut e: Extractor) fails { Error } {
 /// The model that a placement asks for, read now unless it is already known.
 pub fn Extractor.placed(mut e: Extractor, mut store: casc.store.LocalStore, class: Class, input: Input, mut o: Omissions) -> u64 needs { std.os.Libc } fails { Error } {
     e.request()?
-    e.obtain(mut store, class, input, if class == Class.M2 { .RootM2 } else { .WmoRoot }, mut o)?
+    let kind: casc.diagnostic.Kind = if e.disk { usual_kind(input) } else if class == Class.M2 { .RootM2 } else { .WmoRoot }
+    e.obtain(mut store, class, input, kind, mut o)?
+}
+
+/// What a failure report calls a file that is read without saying what for.
+fn usual_kind(input: Input) -> casc.diagnostic.Kind {
+    let .FileDataId(id) = input else { return .Other }
+    if id == GAME_OBJECTS_ID || id == MAPS_ID || id == MATERIALS_ID || id == TYPES_ID { .Db2Table } else { .Other }
 }
 
 /// The model, texture or nothing that a game object shows.
@@ -130,8 +137,15 @@ fn Extractor.game_object(mut e: Extractor, mut store: casc.store.LocalStore, id:
         if class != e.models[h].class { fail .Alias }
         return .Model(h)
     }
-    let kind: casc.diagnostic.Kind = if t == Tolerance.Listed { .Other } else { .GameObjectModel }
-    match move e.read(mut store, .FileDataId(id), e.limits.max_file_bytes, kind, t)? {
+    let kind: casc.diagnostic.Kind = if t == Tolerance.Listed { usual_kind(.FileDataId(id)) } else { .GameObjectModel }
+    // On disk the Rust crate makes room for the model before it reads the file,
+    // which shows in the limit and in what a failed run says.
+    if e.disk && e.models.len() >= e.limits.max_models { fail .Limit(.Model) }
+    e.guessed = e.disk
+    let got = e.read(mut store, .FileDataId(id), e.limits.max_file_bytes, kind, t)?
+    if got is .File(f) { classify(magic(f.bytes))? }
+    e.guessed = false
+    match move got {
         .Absent => .Missing
         .Encrypted => .Encrypted
         .File(f) => {
@@ -187,6 +201,13 @@ fn Extractor.file(mut e: Extractor, mut store: casc.store.LocalStore, input: Inp
         .File(f) => move f
         _ => fail .Store(.MissingFile)
     }
+}
+
+/// Tells the diagnostic what the run had used when it failed. The Rust crate
+/// also counts its own memory, which this port does not.
+fn Extractor.note(e: Extractor, mut store: casc.store.LocalStore) {
+    let f = e.facts
+    store.record_resource(casc.diagnostic.Resource { request_calls: f.requests, reads: f.reads, dependency_requests: f.dependency_requests, source_bytes: f.source_bytes, raw_bytes: f.raw_bytes, models: e.models.len() + if e.guessed { 1 } else { 0 }, store_resident_bytes: store.stats.resident_bytes, memory_limit: e.limits.max_memory_bytes })
 }
 
 /// Counts one read and says how many bytes it may return.

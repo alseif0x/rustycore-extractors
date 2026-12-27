@@ -3,6 +3,21 @@
 // Schema facts: TrinityCore contributors (GPL-2.0-or-later) for PINNED and REVIEWED;
 // WoWDBDefs contributors (CC-BY-SA-4.0) for WOWDBDEFS and CHANGED_70862. See
 // contracts/WOWDBDEFS-LICENSE.md. No client data is included.
+// Changed 2026-12-27: joined and rewritten as text for the Blood port.
+// From catalog: Source pin 02245dcd245e7433e524577656177723d3e4992e; blob d06b97bad72ca2aecad3987ce9c348ac6055e0db.
+// From catalog: Source SHA-256 897bde5aa04bab3b40ce4fe2e34d2127385b11d908d5266dce0fae7b52e23def.
+// From wowdbdefs_70205: Source pin 674636522d51c010f250ad1b5fe549ef6bc8eb0a; manifest blob 8a5d8122f312ae6a9564e8286fdc491831fecc22.
+// From wowdbdefs_70205: Source manifest SHA-256 4314266fe055e30207e1c39498a7a31058a1aa2ab6cd674726491b313d135265.
+// From wowdbdefs_70338: Source pin d6f50d4f351193e84226aa62a36faa0f58528afa; manifest blob 8a5d8122f312ae6a9564e8286fdc491831fecc22.
+// From wowdbdefs_70338: Source manifest SHA-256 4314266fe055e30207e1c39498a7a31058a1aa2ab6cd674726491b313d135265.
+// From wowdbdefs_70374: Source pin 464a25b3a7c02b0c74726be7a53a0b0ccf1a2d10; manifest blob 8a5d8122f312ae6a9564e8286fdc491831fecc22.
+// From wowdbdefs_70374: Source manifest SHA-256 4314266fe055e30207e1c39498a7a31058a1aa2ab6cd674726491b313d135265.
+// From wowdbdefs_70425: Source pin 996e53f029c0213b223aecb94d754f6b4b9efb49; manifest blob f95528066d44e1b70ea6cd124a35a5a63685d384.
+// From wowdbdefs_70425: Source manifest SHA-256 f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a.
+// From wowdbdefs_70450: Source pin bfebcbc5181f47b954e7886862f92c5577dbbe4a; manifest blob f95528066d44e1b70ea6cd124a35a5a63685d384.
+// From wowdbdefs_70450: Source manifest SHA-256 f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a.
+// From wowdbdefs_70862: Source pin fb58b5b8ea8ce82945194cc9c4e760fd12ddd85c; manifest blob f95528066d44e1b70ea6cd124a35a5a63685d384.
+// From wowdbdefs_70862: Source manifest SHA-256 f7b752a991d6a0321d07ecb7f06e62cd94694c1594d2fe5ce0cb7b243c71559a.
 namespace db2.rows
 
 /// Hand-reviewed schemas, which take precedence in the pinned catalog.

@@ -5,5 +5,6 @@ Package {
     src: "."
     entry: "db2_inspect.main"
     caps: [.Fs, .Env, .Stdio]
-    deps: [Dep { name: "forever-db2", caps: [] }]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "forever-db2", caps: [] }, Dep { name: "forever-arguments", caps: [.Env] }]
 }

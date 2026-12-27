@@ -6,6 +6,8 @@ namespace extractor.make
 fn terrain_limits(f: Option<extractor.terrain.Form>) -> casc.terrain.Limits {
     let .Some(form) = f else { return casc.terrain.Limits {} }
     let l = casc.terrain.Limits.of(extractor.terrain.mode(form))
+    // The Rust crate sets aside what the package and its own buffers may take.
+    l.max_memory_bytes -= 268_435_456 + 8_388_608
     l.max_output_bytes = extractor.terrain.OUTPUT_BYTES - extractor.terrain.COVERAGE_BYTES
     l
 }

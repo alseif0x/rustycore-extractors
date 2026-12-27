@@ -20,6 +20,9 @@ fn say(a: Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     a.exit
 }
 
+/// A folder can be opened, but not read.
+const IS_FOLDER: i32 = 21
+
 fn is_help(args: [str]) -> bool { args.len() == 1 && args[0] == "--help" }
 fn batch_exit(code: str) -> u8 { if code == "unsupported_client" { 3 } else { 4 } }
 
@@ -46,7 +49,7 @@ fn extract_tables(o: Tables) -> Answer needs { std.os.Libc, std.sys.Clock } fail
     o.acquisition.ensure_available()?
     let plan = casc.tables.Plan.character_tables()
     if o.manifest is .Some(path) {
-        let input = casc.output.read_prefix(path, 65_536) catch { _ => fail casc.acquisition.error("manifest_input_io", 4) }
+        let input = casc.output.read_prefix(path, 65_536) catch { e => fail if e.code == IS_FOLDER { casc.acquisition.error("invalid_manifest", 2) } else { casc.acquisition.error("manifest_input_io", 4) } }
         if !casc.valid_text(input) { fail casc.acquisition.error("invalid_manifest", 2) }
         plan = casc.tables.Plan.parse(input, o.catalog) catch { e => fail casc.acquisition.error(e.code, 2) }
     }
@@ -62,14 +65,14 @@ fn table_failure(e: casc.acquisition.CliError, p: Option<casc.acquisition.Profil
 }
 
 pub fn run_db2_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: DB2_HELP, exit: 0 })? }
     let o: Tables = match move (try table_options(args)) { .Ok(o) => o, .Err(e) => return say(table_failure(e, .None))? }
     match move (try extract_tables(o)) { .Ok(a) => say(a)?, .Err(e) => say(table_failure(e, o.acquisition.profile()))? }
 }
 
 pub fn run_db2_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: DB2_VERIFY_HELP, exit: 0 })? }
     let r = if output_of(args) is .Some(path) { casc.tables.verify(path) } else { casc.tables.Verification { code: .InvalidInvocation } }
     say(Answer { text: r.json(), exit: r.code.exit() })?
@@ -92,14 +95,14 @@ fn extract_gametables(o: casc.gametables.Options) -> Answer needs { std.os.Libc 
 }
 
 pub fn run_gt_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: GT_HELP, exit: 0 })? }
     let o: casc.gametables.Options = match move (try casc.gametables.options(args)) { .Ok(o) => o, .Err(e) => return say(Answer { text: casc.gametables.failure(.None, e.code), exit: e.exit })? }
     match move (try extract_gametables(o)) { .Ok(a) => say(a)?, .Err(e) => say(Answer { text: casc.gametables.failure(.Some(o), e.code), exit: e.exit })? }
 }
 
 pub fn run_gt_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: GT_VERIFY_HELP, exit: 0 })? }
     let r = if output_of(args) is .Some(path) { casc.gametables.verify(path) } else { casc.gametables.Verification { code: .Invocation } }
     say(Answer { text: r.json(), exit: r.code.exit() })?
@@ -112,14 +115,14 @@ fn extract_cameras(o: casc.cameras.Options) -> Answer needs { std.os.Libc } fail
 }
 
 pub fn run_camera_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: CAMERA_HELP, exit: 0 })? }
     let o: casc.cameras.Options = match move (try casc.cameras.options(args)) { .Ok(o) => o, .Err(e) => return say(Answer { text: casc.cameras.failure(.None, e.code), exit: e.exit })? }
     match move (try extract_cameras(o)) { .Ok(a) => say(a)?, .Err(e) => say(Answer { text: casc.cameras.failure(.Some(o), e.code), exit: e.exit })? }
 }
 
 pub fn run_camera_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: CAMERA_VERIFY_HELP, exit: 0 })? }
     let r = if output_of(args) is .Some(path) { casc.cameras.verify(path) } else { casc.cameras.Verification { code: .Invocation } }
     say(Answer { text: r.json(), exit: r.code.exit() })?
@@ -130,7 +133,7 @@ const PACKAGE_HELP: str = "Usage: forever-package verify --output <absolute-dire
 fn verify_package(output: str, expected: Option<str>) -> casc.package.Summary needs { std.os.Libc } fails { casc.package.Error } {
     let context: Option<casc.package.Context> = .None
     if expected is .Some(path) {
-        let b = casc.output.read_prefix(path, 1024) catch { _ => fail .Io }
+        let b = casc.output.read_prefix(path, 1024) catch { e => fail if e.code == IS_FOLDER { casc.package.Error.Schema } else { casc.package.Error.Io } }
         if !casc.valid_text(b) { fail .Schema }
         context = .Some(casc.package.Context.parse(b)?)
     }
@@ -141,7 +144,7 @@ fn verify_package(output: str, expected: Option<str>) -> casc.package.Summary ne
 fn package_failure(code: str, exit: u8) -> Answer { Answer { text: "{\"report_version\":1,\"scope\":\"artifact_integrity\",\"status\":\"failed\",\"code\":\"$code\"}", exit } }
 
 pub fn run_package() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args = arguments.all()
     if is_help(args) { return say(Answer { text: PACKAGE_HELP, exit: 0 })? }
     let shaped = (args.len() == 3 || (args.len() == 5 && args[3] == "--expect-context" && !args[4].is_empty())) && args[0] == "verify" && args[1] == "--output" && !args[2].is_empty()
     if !shaped { return say(package_failure("invalid_invocation", 2))? }

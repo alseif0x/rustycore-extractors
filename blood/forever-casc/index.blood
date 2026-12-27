@@ -43,6 +43,13 @@ pub fn Error.code(e: Error) -> str {
     }
 }
 
+// Ported from TrinityCore 02245dcd245e7433e524577656177723d3e4992e,
+// dep/CascLib/src/jenkins/lookup3.c, by way of the Rust crate. Original notice:
+// lookup3.c, by Bob Jenkins, May 2006, Public Domain.
+// These are functions for producing 32-bit hashes for hash table lookup.
+// You can use this free for any purpose. It's in the public domain.
+// It has no warranty.
+
 /// Bob Jenkins' lookup3 `hashlittle2`: both results.
 pub fn hash2(b: [u8], first: u32, second: u32) -> (u32, u32) {
     let x: u32 = 0xDEAD_BEEFu32.wrapping_add(b.len().to_u32()).wrapping_add(first)

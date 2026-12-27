@@ -72,15 +72,17 @@ fn open_client(p: extractor.plan.Plan, client: str) -> casc.store.LocalStore nee
 
 fn write_new(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
     let f = std.os.open(path, 0x1 | 0x40 | 0x80 | platform.files.O_CLOEXEC, 0o600)?
-    let done = try write_all(f, std.bytes.of_str(text))
-    std.os.close(move f) catch { _ => {} }
-    if done is .Err(_) { std.os.unlink_quiet(path) }
-    done?
+    defer std.os.close(move f) catch { _ => {} }
+    write_all(f, std.bytes.of_str(text)) catch { e => {
+        std.os.unlink_quiet(path)
+        fail e
+    } }
+    // As in the Rust crate, a file that was written whole stays.
+    std.os.sync(f)?
 }
 fn write_all(f: std.os.Fd, b: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
     let at: u64 = 0
     while at < b.len() { at += f.pwrite(b[at..], at)? }
-    std.os.sync(f)?
 }
 
 /// Readers see the whole report or none.
