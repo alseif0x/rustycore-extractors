@@ -5,7 +5,7 @@
 # holds the packages; it must lie outside any Git checkout, or no package can be made.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-here=$(cd "$(dirname "$0")" && pwd); mkdir "$1" "$2"; work=$(cd "$1" && pwd); cases=$(cd "$2" && pwd); count=${3:-4000}; clients=$((count / 4)); scripts=$((count / 13))
+here=$(cd "$(dirname "$0")" && pwd); mkdir "$1" "$2"; work=$(cd "$1" && pwd); cases=$(cd "$2" && pwd); count=${3:-4000}; clients=$((count / 4)); scripts=$((count / 13)); worlds=$((count / 10))
 (cd "$here/reference" && cargo build --quiet --release --offline --locked --target-dir "$work/target")
 (cd "$here/.." && blood build casc_parity.main -o "$work/blood")
 seed() {
@@ -19,6 +19,11 @@ seed() {
   "$work/target/release/casc-parity" "$work/c$1.in" "$work/c$1.rust" "$work/r$1"
   "$work/blood" "$work/c$1.in" "$work/c$1.blood" "$work/b$1"
   cmp "$work/c$1.rust" "$work/c$1.blood"
+  # Whole clients with maps to convert. Nothing is changed, so both read one copy.
+  python3 "$here/worlds.py" "$1" "$worlds" "$cases/w$1" "$work/w$1.in"
+  "$work/target/release/casc-parity" "$work/w$1.in" "$work/w$1.rust" "$cases/w$1"
+  "$work/blood" "$work/w$1.in" "$work/w$1.blood" "$cases/w$1"
+  cmp "$work/w$1.rust" "$work/w$1.blood"
   # Output packages: made, stopped, spoiled, resumed and verified.
   mkdir "$cases/r$1" "$cases/b$1"
   python3 "$here/packages.py" "$1" "$scripts" "$work/p$1.in"
@@ -29,4 +34,4 @@ seed() {
 }
 pids=(); for s in 1 2 3 4 5 6 7 8; do seed "$s" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
-echo "identical: $((count * 8)) cases, $((clients * 8)) clients and $((scripts * 8)) packages"
+echo "identical: $((count * 8)) cases, $((clients * 8)) clients, $((worlds * 8)) worlds and $((scripts * 8)) packages"

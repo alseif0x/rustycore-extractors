@@ -102,3 +102,25 @@ test "game table numbers follow the server's loader" {
     for t in ["Level\tValue\n1\tx", "Level\tValue\n1\t1e39", "Level\tValue\n1\t1e-60"] { assert (try casc.gametables.parse(std.bytes.of_str(t), 1)) is .Err(.Numeric) }
     assert (try casc.gametables.parse(b"Level\n", 1)) is .Err(.Header)
 }
+
+test "the liquid tables of every admitted catalog keep their pinned shape" {
+    for (c, whole) in [(db2.catalog.Catalog.Build70374, false), (.Build70450, true), (.Build70862, true)] {
+        for (name, id, hash, layout, fields) in [("Map", 1_349_477u32, 0xBD84_CD62u32, 0xD43A_FAC3u32, 26u64), ("LiquidMaterial", 1_132_538, 0x8C37_9329, 0x98E5_D7AA, 2), ("LiquidObject", 1_308_058, 0xFC2A_0DFF, 0xCB0D_39E8, 5), ("LiquidType", 1_371_380, 0x6613_BED3, 0xD1EC_EEC9, 21)] {
+            let .Some(t) = db2.catalog.declared(c, name) else { fail db2.RecordError.Schema }
+            assert t.file_data_id == id && t.layout_hash == layout && t.physical == fields && t.fields.len() == fields && t.index == -1 && t.parent == -1
+            if whole { assert t.table_hash == .Some(hash) }
+        }
+    }
+}
+
+test "a tile list keeps the last tile first" {
+    let list = casc.terrain.new_list(.Build70450, 70450)?
+    casc.terrain.list_add(mut list, 63, 63)?
+    casc.terrain.list_add(mut list, 0, 0)?
+    assert list.len() == casc.terrain.LIST_BYTES && list[12] == '1' && list[4107] == '1' && list[13] == '0'
+    assert casc.terrain.list_has(list, .Build70450, 70450, 0, 0)?
+    assert !casc.terrain.list_has(list, .Build70450, 70450, 1, 0)?
+    assert (try casc.terrain.list_add(mut list, 64, 0)) is .Err(_)
+    assert (try casc.terrain.verify_list(list, .Build70374, 70374)) is .Err(_)
+    assert casc.terrain.map_relative_path(1, 5, 12)? == "maps/0001_12_05.map"
+}

@@ -13,6 +13,8 @@ name = "casc-parity"
 version = "0.0.0"
 dependencies = [
  "forever-casc",
+ "forever-db2",
+ "forever-terrain",
 ]
 
 [[package]]

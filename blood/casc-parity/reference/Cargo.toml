@@ -4,4 +4,6 @@ version = "0.0.0"
 edition = "2024"
 [dependencies]
 forever-casc = { path = "../../../crates/forever-casc" }
+forever-db2 = { path = "../../../crates/forever-db2" }
+forever-terrain = { path = "../../../crates/forever-terrain" }
 [workspace]

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (terrain/plan, terrain/tilelist).
+/// Which map tiles to convert, in which order, and where each one comes from.
+namespace casc.terrain
+
+const SOURCE_ROWS: u64 = 200_000
+/// Sizes the Rust planner counts against its memory limits.
+const ROW_BYTES: u64 = 16
+const MAP_BYTES: u64 = 32
+const REQUEST_BYTES: u64 = 8
+const TILE_BYTES: u64 = 40
+
+@derive(Copy, Eq)
+pub struct TileRequest { map_id: u32, x: u8, y: u8 }
+
+pub enum Selection { AllMaps, MapIds(Vec<u32>), Tiles(Vec<TileRequest>) }
+
+/// Callers can lower these limits, not raise them.
+@derive(Copy, Eq)
+pub struct PlanLimits {
+    max_source_rows: u64 = 200_000
+    max_maps: u64 = 200_000
+    max_explicit_tiles: u64 = 1_000_000
+    max_total_coordinates: u64 = 819_200_000
+    max_planner_bytes: u64 = 67_108_864
+    max_expansion_bytes: u64 = 16_777_216
+    max_logical_name_bytes: u64 = 1024
+}
+
+fn PlanLimits.check(l: PlanLimits) fails { PlanError } {
+    let m = PlanLimits {}
+    if l.max_source_rows > m.max_source_rows || l.max_maps > m.max_maps || l.max_explicit_tiles > m.max_explicit_tiles || l.max_total_coordinates > m.max_total_coordinates || l.max_planner_bytes > m.max_planner_bytes || l.max_expansion_bytes > m.max_expansion_bytes || l.max_logical_name_bytes > m.max_logical_name_bytes { fail .InvalidLimits }
+}
+
+@derive(Copy, Eq)
+pub enum PlanError { InvalidLimits, Limit, EmptySelection, DuplicateRequest, InvalidCoordinates, InvalidMaterializedRows, MissingMap, AmbiguousMap, MissingFileIds, InvalidLogicalName }
+
+pub fn PlanError.code(e: PlanError) -> str {
+    match e {
+        .InvalidLimits => "terrain_plan_invalid_limits"
+        .Limit => "terrain_plan_policy_limit"
+        .EmptySelection => "terrain_plan_empty_selection"
+        .DuplicateRequest => "terrain_plan_duplicate_request"
+        .InvalidCoordinates => "terrain_plan_invalid_coordinates"
+        .InvalidMaterializedRows => "terrain_plan_invalid_materialized_rows"
+        .MissingMap => "terrain_plan_missing_map"
+        .AmbiguousMap => "terrain_plan_ambiguous_map"
+        .MissingFileIds => "terrain_plan_missing_file_ids"
+        .InvalidLogicalName => "terrain_plan_invalid_logical_name"
+    }
+}
+
+/// One chosen map: its row, and its part of the explicit tiles.
+@derive(Copy)
+pub struct PlannedMap { ordinal: u64, map_id: u32, file_data_id: u32, first: u64 = 0, count: u64 = 4096 }
+
+pub struct Plan { maps: Vec<PlannedMap>, tiles: Vec<TileRequest>, whole_maps: bool, coordinates: u64, limits: PlanLimits }
+
+
+fn charge(mut used: u64, bytes: u64, limit: u64) fails { PlanError } {
+    if used + bytes > limit { fail .Limit }
+    used += bytes
+}
+
+/// Maps keep the order of their rows, whatever the order of the request.
+pub fn plan(rows: Vec<db2.sources.DirectRecord<db2.sources.MapFields>>, selection: Selection, limits: PlanLimits) -> Plan fails { PlanError } {
+    limits.check()?
+    if rows.len() > limits.max_source_rows { fail .Limit }
+    let by_id: Map<u32, u64> = Map.new()
+    let repeated: Set<u32> = Set.new()
+    for r in rows { if r.fields.wdt_file_data_id == 0 { fail .InvalidMaterializedRows } }
+    let used: u64 = 0
+    charge(mut used, rows.len() * ROW_BYTES, limits.max_planner_bytes)?
+    for i in 0..rows.len() {
+        if by_id.lookup(rows[i].id).is_some() { repeated.insert(rows[i].id) }
+        by_id.insert(rows[i].id, i)
+    }
+    let maps: Vec<PlannedMap> = []
+    let tiles: Vec<TileRequest> = []
+    let whole_maps = true
+    match selection {
+        .AllMaps => {
+            if rows.len() > limits.max_maps { fail .Limit }
+            if !repeated.is_empty() { fail .AmbiguousMap }
+            charge(mut used, rows.len() * MAP_BYTES, limits.max_planner_bytes)?
+            for i in 0..rows.len() { maps.push(planned(rows, i)) }
+        }
+        .MapIds(ids) => {
+            if ids.is_empty() { fail .EmptySelection }
+            if ids.len() > limits.max_maps { fail .Limit }
+            charge(mut used, ids.len() * 4, limits.max_planner_bytes)?
+            let sorted = ids.clone()
+            sorted.sort()
+            for i in 1..sorted.len() { if sorted[i - 1] == sorted[i] { fail .DuplicateRequest } }
+            charge(mut used, ids.len() * MAP_BYTES, limits.max_planner_bytes)?
+            for id in sorted { maps.push(find(rows, by_id, repeated, id)?) }
+        }
+        .Tiles(requests) => {
+            whole_maps = false
+            if requests.is_empty() { fail .EmptySelection }
+            if requests.len() > limits.max_explicit_tiles { fail .Limit }
+            for t in requests { if t.x >= 64 || t.y >= 64 { fail .InvalidCoordinates } }
+            charge(mut used, requests.len() * REQUEST_BYTES, limits.max_planner_bytes)?
+            tiles = requests.clone()
+            tiles.sort_by_key { t => (t.map_id.to_u64() << 16) | (t.y.to_u64() << 8) | t.x.to_u64() }
+            let count: u64 = 1
+            for i in 1..tiles.len() {
+                if tiles[i - 1] == tiles[i] { fail .DuplicateRequest }
+                if tiles[i - 1].map_id != tiles[i].map_id { count += 1 }
+            }
+            if count > limits.max_maps { fail .Limit }
+            charge(mut used, count * MAP_BYTES, limits.max_planner_bytes)?
+            let first: u64 = 0
+            while first < tiles.len() {
+                let end = first
+                while end < tiles.len() && tiles[end].map_id == tiles[first].map_id { end += 1 }
+                let m = find(rows, by_id, repeated, tiles[first].map_id)?
+                m.first = first
+                m.count = end - first
+                maps.push(m)
+                first = end
+            }
+        }
+    }
+    maps.sort_by_key { m => m.ordinal }
+    let coordinates = if whole_maps { maps.len() * 4096 } else { tiles.len() }
+    if coordinates > limits.max_total_coordinates { fail .Limit }
+    Plan { maps: move maps, tiles: move tiles, whole_maps, coordinates, limits }
+}
+
+fn find(rows: Vec<db2.sources.DirectRecord<db2.sources.MapFields>>, by_id: Map<u32, u64>, repeated: Set<u32>, id: u32) -> PlannedMap fails { PlanError } {
+    let .Some(i) = by_id.lookup(id) else { fail .MissingMap }
+    if repeated.contains(id) { fail .AmbiguousMap }
+    planned(rows, i)
+}
+
+fn planned(rows: Vec<db2.sources.DirectRecord<db2.sources.MapFields>>, i: u64) -> PlannedMap { PlannedMap { ordinal: i, map_id: rows[i].id, file_data_id: (rows[i].fields.wdt_file_data_id.to_i64() & 0xFFFF_FFFF).to_u32() } }
+
+pub enum TileSource { FileDataId(u32), LogicalName(str) }
+
+/// A tile the WDT declares, with the ADT that holds it.
+pub struct PresentTile { x: u8, y: u8, source: TileSource }
+
+pub struct Expansion { tiles: Vec<PresentTile>, absent: u64 }
+
+pub fn references_file_ids(w: terrain.wdt.Wdt) -> bool { if w.mphd is .Some(h) { (h.flags & terrain.wdt.FILE_ID_REFERENCES) != 0 } else { false } }
+
+/// The present tiles among those chosen of map `m`, in row order.
+pub fn Plan.expand(p: Plan, m: PlannedMap, directory: str, w: terrain.wdt.Wdt) -> Expansion fails { PlanError } {
+    let by_id = references_file_ids(w)
+    let used: u64 = 0
+    charge(mut used, m.count * TILE_BYTES, u64.MAX)?
+    let out: Vec<PresentTile> = []
+    for i in 0..m.count {
+        let x = if p.whole_maps { (i % 64).to_u8() } else { p.tiles[m.first + i].x }
+        let y = if p.whole_maps { (i / 64).to_u8() } else { p.tiles[m.first + i].y }
+        let .Some(t) = w.tile(x.to_u64(), y.to_u64()) else { fail .InvalidCoordinates }
+        if !t.present() { continue }
+        if by_id {
+            let .Some(ids) = t.file_ids else { fail .MissingFileIds }
+            out.push(PresentTile { x, y, source: .FileDataId(ids.root_adt) })
+        } else {
+            let name = logical_name(directory, x, y, p.limits.max_logical_name_bytes)?
+            used += name.len()
+            out.push(PresentTile { x, y, source: .LogicalName(name) })
+        }
+    }
+    if used > p.limits.max_expansion_bytes { fail .Limit }
+    let absent = m.count - out.len()
+    Expansion { tiles: move out, absent }
+}
+
+fn logical_name(directory: str, x: u8, y: u8, limit: u64) -> str fails { PlanError } {
+    for i in 0..directory.len() { if directory.byte(i) == 0 { fail .InvalidLogicalName } }
+    let tail = "_${x}_$y.ADT"
+    if directory.len() * 2 + 12 + tail.len() > limit { fail .Limit }
+    let d = upper_ascii(std.bytes.of_str(directory))
+    "WORLD\\MAPS\\$d\\$d$tail"
+}
+
+pub fn map_relative_path(map_id: u32, x: u8, y: u8) -> str fails { PlanError } {
+    if x >= 64 || y >= 64 { fail .InvalidCoordinates }
+    "maps/${padded(map_id, 4)}_${padded(y.to_u32(), 2)}_${padded(x.to_u32(), 2)}.map"
+}
+
+// ---------------------------------------------------------------- the list of tiles of one map
+
+pub const LIST_BYTES: u64 = 4108
+
+@derive(Copy, Eq)
+pub enum ListError { Build, Coordinates, Encoding }
+
+/// A list with no tile yet: a header and a `0` for each tile, last tile first.
+pub fn new_list(gate: terrain.maps.Gate, build: u32) -> Vec<u8> fails { ListError } {
+    if !gate.admits(build) { fail .Build }
+    let o = std.bytes.Bytes.with_capacity(LIST_BYTES)
+    o.push_bytes(b"MAPS")
+    o.push_u32_le(terrain.maps.VERSION)
+    o.push_u32_le(build)
+    for _ in 12..LIST_BYTES { o.push_byte('0') }
+    o.into_vec()
+}
+
+fn list_index(x: u8, y: u8) -> u64 fails { ListError } {
+    if x >= 64 || y >= 64 { fail .Coordinates }
+    LIST_BYTES - 1 - (y.to_u64() * 64 + x.to_u64())
+}
+
+pub fn list_add(mut list: Vec<u8>, x: u8, y: u8) fails { ListError } { list[list_index(x, y)?] = '1' }
+
+pub fn verify_list(bytes: [u8], gate: terrain.maps.Gate, build: u32) fails { ListError } {
+    let expected = new_list(gate, build)?
+    if bytes.len() != LIST_BYTES || bytes[..12] != expected[..12] { fail .Encoding }
+    for b in bytes[12..] { if b != '0' && b != '1' { fail .Encoding } }
+}
+
+pub fn list_has(bytes: [u8], gate: terrain.maps.Gate, build: u32, x: u8, y: u8) -> bool fails { ListError } {
+    verify_list(bytes, gate, build)?
+    bytes[list_index(x, y)?] == '1'
+}
+
+/// `n` in at least `width` digits.
+fn padded(n: u32, width: u64) -> str {
+    let t = "$n"
+    while t.len() < width { t = "0$t" }
+    t
+}
+fn upper_ascii(b: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { o.push_byte(if c == '/' { 92 } else if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    std.bytes.to_str(o.view_of()) ?? ""
+}

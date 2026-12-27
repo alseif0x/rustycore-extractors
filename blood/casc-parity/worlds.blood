@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Converts the maps of a synthetic client and writes every event of the run.
+namespace casc_parity
+
+fn step(mut o: std.bytes.Bytes, s: casc.terrain.Step) {
+    let v: [u64; 4] = match s {
+        .Admission => [0, 0, 0, 0], .Map => [1, 0, 0, 0], .Material => [2, 0, 0, 0], .Object => [3, 0, 0, 0], .Type => [4, 0, 0, 0]
+        .Wdt(m) => [5, m.to_u64(), 0, 0], .Adt(t) => [6, t.map_id.to_u64(), t.x.to_u64(), t.y.to_u64()], .TileList(m) => [7, m.to_u64(), 0, 0], .Finish => [8, 0, 0, 0]
+    }
+    all(mut o, v)
+}
+fn source(mut o: std.bytes.Bytes, f: casc.terrain.SourceFacts) {
+    step(mut o, f.step)
+    o.push_u64_le(f.file_data_id.to_u64())
+    o.push_bytes(f.content_key)
+    o.push_u64_le(f.bytes)
+}
+fn table(mut o: std.bytes.Bytes, t: casc.terrain.TableFacts) {
+    source(mut o, t.source)
+    all(mut o, [t.direct_rows, t.copy_records, t.materialized_rows])
+}
+fn totals(mut o: std.bytes.Bytes, s: casc.terrain.Stats) { all(mut o, [s.read_attempts, s.source_bytes, s.output_bytes, s.converted_tiles, s.tile_lists]) }
+fn map_facts(mut o: std.bytes.Bytes, r: casc.terrain.Run) {
+    let .Some(f) = r.map else { return }
+    all(mut o, [f.declared_bytes, f.available_bytes, flag(f.full_ckey_verified), flag(f.encoded_key_authenticated), f.work.strict_candidate_attempts, f.work.partial_candidate_attempts, f.work.partial_encoded_bytes_read, f.direct_rows, f.copy_records])
+    for s in f.sections { all(mut o, [s.ordinal.to_u64(), s.declared_records.to_u64(), s.declared_copies.to_u64(), flag(s.state == db2.available.SectionState.Admitted)]) }
+    o.push_u64_le(f.materialized_rows)
+}
+
+fn world(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc } fails { Stop } {
+    let name = std.bytes.to_str(c.b[0]) ?? ""
+    let target: casc.terrain.Target = match c.n[0] { 0 => .Legacy, 1 => .Build70374, 2 => .Build70450, _ => .SchemaBound }
+    let mode: casc.terrain.Mode = match c.n[1] { 0 => .Selected, 1 => .Full, _ => .Compatible }
+    let gate: casc.admission.Gate = match c.n[0] { 0 => if c.n[3] == 70450 { .Exact(70450) } else { .Legacy }, 1 => .Exact(70374), 2 => .Exact(70450), _ => .SchemaBound }
+    let options = casc.store.Options { locale: .EnUs, index_layouts: [casc.index.Layout.Contiguous; 16], root_layout: layout_of(3), limits: casc.store.Limits.standard() }
+    let s = casc.store.LocalStore.open("$base/$name", options, .None, gate) catch { e => fail Stop { code: e.code() } }
+    if c.n[4] != 0 { match try s.enable_names(casc.names.Limits {}) { .Ok(_) => say(mut o, "ok"), .Err(e) => say(mut o, e.code()) } }
+    let l = casc.terrain.Limits.of(mode)
+    l.max_db2_bytes = c.n[5]
+    l.max_wdt_bytes = c.n[6]
+    l.max_direct_rows = c.n[7]
+    l.max_copy_records = c.n[8]
+    l.max_lookup_rows = c.n[9]
+    l.max_reads = c.n[10]
+    l.max_source_bytes = c.n[11]
+    l.max_output_bytes = c.n[12]
+    l.plan.max_maps = c.n[13]
+    let ids: Vec<u32> = []
+    for v in c.n.view_of()[15..] { ids.push(v.to_u32()) }
+    let tiles: Vec<casc.terrain.TileRequest> = []
+    for i in 0..ids.len() / 3 { tiles.push(casc.terrain.TileRequest { map_id: ids[i * 3], x: ids[i * 3 + 1].to_u8(), y: ids[i * 3 + 2].to_u8() }) }
+    let chosen: casc.terrain.Selection = if c.n[14] == 0 { .AllMaps } else if c.n[14] == 1 { .MapIds(move ids) } else { .Tiles(move tiles) }
+    if mode == casc.terrain.Mode.Selected && c.n[14] != 2 { fail Stop { code: "selected" } }
+    // The Rust crate offers later builds only the last mode.
+    if target == casc.terrain.Target.SchemaBound && mode != casc.terrain.Mode.Compatible { fail Stop { code: "private" } }
+    let r = casc.terrain.Run.new(target, mode, move chosen, c.n[2] != 0, l)
+    while true {
+        match move (try r.next(mut s)) {
+            .Err(e) => {
+                o.push_u64_le(15)
+                step(mut o, r.step)
+                totals(mut o, r.stats)
+                fail Stop { code: e.code() }
+            }
+            .Ok(.MapSource) => { o.push_u64_le(9); map_facts(mut o, r) }
+            .Ok(.Source(f)) => { o.push_u64_le(10); source(mut o, f) }
+            .Ok(.Tile(t, d)) => { all(mut o, [11, t.map_id.to_u64(), t.tile_x.to_u64(), t.tile_y.to_u64(), t.build.to_u64()]); blob(mut o, d.bytes) }
+            .Ok(.TileList(m, b)) => { all(mut o, [12, m.to_u64()]); blob(mut o, b) }
+            .Ok(.Outcome(m)) => {
+                all(mut o, [13, m.map_id.to_u64(), m.plan_index, m.ordinal, match m.wdt { .Loaded => 0, .Unavailable => 1, .Encrypted => 2 }])
+                opt(mut o, m.known_present_tiles)
+                all(mut o, [m.converted_tiles, m.missing_root_adts])
+            }
+            .Ok(.Done(d)) => {
+                all(mut o, [14, d.maps, d.selected_coordinates, d.present_tiles, d.absent_tiles, d.unknown_coordinates, d.unavailable_wdts])
+                totals(mut o, r.stats)
+                map_facts(mut o, r)
+                for i in 0..4u64 { if i > 0 || target == casc.terrain.Target.Legacy { table(mut o, r.tables[i]) } }
+                if target != casc.terrain.Target.Legacy {
+                    let v = r.outcomes
+                    all(mut o, [v.loaded_wdts, v.unavailable_wdts, v.known_present_tiles, v.converted_tiles, v.missing_root_adts])
+                    blob(mut o, std.bytes.of_str(target.profile(mode)))
+                }
+                return
+            }
+        }
+    }
+}

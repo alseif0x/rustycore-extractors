@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (terrain/run and the available_* runs).
+/// Converts the chosen tiles, one at a time. The caller asks for the next event
+/// and writes what it carries, so nothing here touches the output.
+namespace casc.terrain
+
+pub const MAP_ID: u32 = 1_349_477
+pub const MATERIAL_ID: u32 = 1_132_538
+pub const OBJECT_ID: u32 = 1_308_058
+pub const TYPE_ID: u32 = 1_371_380
+const MIB: u64 = 1_048_576
+const CONVERSION_SCRATCH: u64 = 4_194_304
+const WDT_SCRATCH: u64 = 262_144
+/// Rust's sizes of one map row and one entry of each liquid table.
+const MAP_ROW: u64 = 56
+const MATERIAL_ROW: u64 = 12
+const TYPE_ROW: u64 = 8
+
+/// The build a run is for. `Legacy` reads every table whole and admits 70170,
+/// 70205 and 70450; the others can read a map list with encrypted parts.
+@derive(Copy, Eq)
+pub enum Target { Legacy, Build70374, Build70450, SchemaBound }
+
+/// How much of each map is wanted, and what happens to what is missing.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// At most two tiles of one map, which must exist.
+    Selected
+    /// Every tile of the chosen maps.
+    Full
+    /// The same, but maps and tiles that the client lacks are recorded.
+    Compatible
+}
+
+pub fn Target.profile(t: Target, m: Mode) -> str {
+    let kind = match m { .Selected => "selected-terrain", .Full => "full-maps", .Compatible => "compatible-full-maps" }
+    match t { .Legacy => "", .Build70374 => "linux70374-$kind-available-map-v1", .Build70450 => "linux70450-$kind-available-map-v1", .SchemaBound => "linux-schema70862-$kind-available-map-v1" }
+}
+
+fn Target.catalog(t: Target, build: u32) -> db2.catalog.Catalog {
+    match t { .Legacy => if build == 70450 { .Build70450 } else { .Pinned }, .Build70374 => .Pinned, .Build70450 => .Build70450, .SchemaBound => .Build70862 }
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    max_db2_bytes: u64 = 16_777_216
+    max_wdt_bytes: u64 = 1_048_576
+    max_direct_rows: u64 = 100_000
+    max_copy_records: u64 = 100_000
+    max_lookup_rows: u64 = 300_000
+    max_table_bytes: u64 = 268_435_456
+    max_decode_allowance: u64 = 606_076_928
+    max_reads: u64 = 1_000_000
+    max_source_bytes: u64 = 68_719_476_736
+    max_output_bytes: u64 = 68_719_476_736
+    max_memory_bytes: u64 = 1_073_741_824
+    plan: PlanLimits = PlanLimits { max_maps: 4096, max_total_coordinates: 16_777_216 }
+    conversion: terrain.conversion.Limits = terrain.conversion.Limits {}
+}
+
+/// The ceilings of one mode, which are also its defaults.
+pub fn Limits.of(m: Mode) -> Limits {
+    if m != Mode.Selected { return Limits {} }
+    Limits { max_reads: 7, max_source_bytes: 97 * MIB, max_output_bytes: 2 * terrain.maps.MAX_MAP_BYTES, plan: PlanLimits { max_maps: 1, max_explicit_tiles: 2, max_total_coordinates: 2 } }
+}
+
+fn Limits.check(l: Limits, m: Mode) fails { Error } {
+    let d = Limits.of(m)
+    let over = l.max_db2_bytes > d.max_db2_bytes || l.max_wdt_bytes > d.max_wdt_bytes || l.max_direct_rows > d.max_direct_rows || l.max_copy_records > d.max_copy_records || l.max_lookup_rows > d.max_lookup_rows || l.max_table_bytes > d.max_table_bytes || l.max_decode_allowance > d.max_decode_allowance || l.max_reads > d.max_reads || l.max_source_bytes > d.max_source_bytes || l.max_output_bytes > d.max_output_bytes || l.max_memory_bytes > d.max_memory_bytes
+    if over || l.plan.max_maps > d.plan.max_maps || l.plan.max_total_coordinates > d.plan.max_total_coordinates { fail .InvalidLimits }
+    if m == Mode.Selected && l.plan.max_explicit_tiles > d.plan.max_explicit_tiles { fail .InvalidLimits }
+    let c = d.conversion
+    if l.conversion.max_input_bytes > c.max_input_bytes || l.conversion.max_chunks > c.max_chunks || l.conversion.max_output_bytes > c.max_output_bytes { fail .InvalidLimits }
+    l.plan.check() catch { e => fail .Plan(e) }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLimits
+    UnsupportedBuild
+    Limit
+    Store(casc.store.Error)
+    Db2(db2.RecordError)
+    Plan(PlanError)
+    Terrain(terrain.Error)
+    Conversion(terrain.conversion.Error)
+    Available(casc.store.AvailableError)
+    Build(Target)
+    Catalog(Target)
+    AbsentTile(Target)
+    FileIdRouting(Target)
+    FullMapSelection(Target)
+    Coverage
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidLimits => "terrain_run_invalid_limits"
+        .UnsupportedBuild => "terrain_run_unsupported_build"
+        .Limit => "terrain_run_policy_limit"
+        .Store(x) => x.code()
+        .Db2(x) => x.code()
+        .Plan(x) => x.code()
+        .Terrain(x) => x.code()
+        .Conversion(x) => x.code()
+        .Available(x) => x.code()
+        .Build(t) => t.word("build")
+        .Catalog(t) => t.word("catalog")
+        .AbsentTile(t) => t.word("requested_tile_absent")
+        .FileIdRouting(t) => t.word("file_id_routing_required")
+        .FullMapSelection(t) => t.word("full_map_selection_required")
+        .Coverage => "terrain_available_map_coverage_inconsistent"
+    }
+}
+fn Target.word(t: Target, what: str) -> str {
+    match t { .Build70374 => "terrain_70374_$what", .Build70450 => "terrain_70450_$what", .SchemaBound => "terrain_schema_bound_$what", .Legacy => "terrain_run_$what" }
+}
+
+/// Where a run is, or where it stopped.
+@derive(Copy, Eq)
+pub enum Step { Admission, Map, Material, Object, Type, Wdt(u32), Adt(TileRequest), TileList(u32), Finish }
+
+@derive(Copy, Eq)
+pub struct Stats { read_attempts: u64 = 0, source_bytes: u64 = 0, output_bytes: u64 = 0, converted_tiles: u64 = 0, tile_lists: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct SourceFacts { step: Step = .Admission, file_data_id: u32 = 0, content_key: [u8; 16] = [0; 16], bytes: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct TableFacts { source: SourceFacts = SourceFacts {}, direct_rows: u64 = 0, copy_records: u64 = 0, materialized_rows: u64 = 0 }
+
+/// What was read of a map list that can have encrypted parts.
+pub struct MapFacts {
+    declared_bytes: u64
+    available_bytes: u64
+    full_ckey_verified: bool
+    encoded_key_authenticated: bool
+    work: casc.store.Work
+    direct_rows: u64
+    copy_records: u64
+    materialized_rows: u64
+    sections: Vec<db2.available.SectionCoverage>
+}
+
+@derive(Copy, Eq)
+pub enum WdtDisposition { Loaded, Unavailable, Encrypted }
+
+@derive(Copy, Eq)
+pub struct MapOutcome { map_id: u32, plan_index: u64, ordinal: u64, wdt: WdtDisposition, known_present_tiles: Option<u64>, converted_tiles: u64, missing_root_adts: u64 }
+
+@derive(Copy, Eq)
+pub struct Summary { loaded_wdts: u64 = 0, unavailable_wdts: u64 = 0, known_present_tiles: u64 = 0, converted_tiles: u64 = 0, missing_root_adts: u64 = 0 }
+
+/// Totals of a finished run. A map without a WDT leaves its tiles unknown.
+@derive(Copy, Eq)
+pub struct Completion { maps: u64, selected_coordinates: u64, present_tiles: u64, absent_tiles: u64, unknown_coordinates: u64, unavailable_wdts: u64 }
+
+pub struct Lookup { materials: std.BTreeMap<u32, db2.sources.LiquidMaterialFields>, types: std.BTreeMap<u32, db2.sources.LiquidTypeFields> }
+
+impl terrain.liquid.Lookup for Lookup {
+    fn liquid_type(l: Self, id: u32) -> Option<terrain.liquid.LiquidType> {
+        let .Some(v) = l.types.get_cloned(id) else { return .None }
+        .Some(terrain.liquid.LiquidType { sound_bank: v.sound_bank, material_id: v.material_id })
+    }
+    fn material(l: Self, id: u32) -> Option<terrain.liquid.LiquidMaterial> {
+        let .Some(v) = l.materials.get_cloned(id) else { return .None }
+        .Some(terrain.liquid.LiquidMaterial { flags: v.flags_bits, vertex_format: v.lvf })
+    }
+}
+
+pub enum Event {
+    /// The map list was read (`Run.map`).
+    MapSource
+    /// A whole file was read. The next event may still reject what it holds.
+    Source(SourceFacts)
+    /// One converted tile. `Run.file` holds its ADT until the next call.
+    Tile(terrain.conversion.Context, terrain.conversion.Tile)
+    TileList(u32, Vec<u8>)
+    Outcome(MapOutcome)
+    Done(Completion)
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Start, MapList, ReadTable, UseTable, Plan, NextMap, UseWdt, NextTile, UseTile, AfterTile, List, AfterList, AfterOutcome, Finish }
+
+pub struct Run {
+    target: Target
+    mode: Mode
+    pack: bool
+    limits: Limits
+    selection: Selection
+    build: u32 = 0
+    stats: Stats = Stats {}
+    step: Step = .Admission
+    map: Option<MapFacts> = .None
+    tables: [TableFacts; 4] = [TableFacts {}; 4]
+    lookup: Lookup
+    outcomes: Summary = Summary {}
+    file: Option<casc.store.VerifiedFile> = .None
+    priv stage: Stage = .Start
+    priv retained: u64 = 0
+    priv table: u64 = 0
+    priv rows: Vec<db2.sources.DirectRecord<db2.sources.MapFields>> = []
+    priv plan: Option<Plan> = .None
+    priv at: u64 = 0
+    priv tiles: Vec<PresentTile> = []
+    priv tile: u64 = 0
+    priv missing: u64 = 0
+    priv converted: u64 = 0
+    priv wdt: WdtDisposition = .Loaded
+    priv list: Vec<u8> = []
+    priv done: Completion = Completion { maps: 0, selected_coordinates: 0, present_tiles: 0, absent_tiles: 0, unknown_coordinates: 0, unavailable_wdts: 0 }
+}
+
+pub fn Run.new(target: Target, mode: Mode, move selection: Selection, pack: bool, limits: Limits) -> Run {
+    Run { target, mode, pack, limits, selection: move selection, lookup: Lookup { materials: std.BTreeMap.new(), types: std.BTreeMap.new() } }
+}
+
+/// Runs up to the next event. After a failure, `step` and `stats` tell where it
+/// stopped; a client that changed meanwhile is reported before any other cause.
+pub fn Run.next(mut r: Run, mut store: casc.store.LocalStore) -> Event needs { std.os.Libc } fails { Error } {
+    while true {
+        match move (try r.advance(mut store)) {
+            .Ok(.Some(e)) => return move e
+            .Ok(.None) => {}
+            .Err(e) => {
+                if r.target != Target.Legacy { unchanged(store)? }
+                fail e
+            }
+        }
+    }
+    fail .Limit
+}
+
+fn unchanged(store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } { store.verify_unchanged() catch { e => fail .Store(e) } }
+
+fn Run.gate(r: Run) -> terrain.maps.Gate {
+    match r.target { .Legacy => if r.build == 70450 { .Build70450 } else { .Legacy }, .Build70374 => .Build70374, .Build70450 => .Build70450, .SchemaBound => .SchemaBound }
+}
+
+fn Run.advance(mut r: Run, mut store: casc.store.LocalStore) -> Option<Event> needs { std.os.Libc } fails { Error } {
+    match r.stage {
+        .Start => r.start(store)?
+        .MapList => {
+            r.map_list(mut store)?
+            r.table = 1
+            r.stage = .ReadTable
+            return .Some(.MapSource)
+        }
+        .ReadTable => {
+            r.step = [Step.Map, Step.Material, Step.Object, Step.Type][r.table]
+            let id = [MAP_ID, MATERIAL_ID, OBJECT_ID, TYPE_ID][r.table]
+            r.stage = .UseTable
+            return .Some(.Source(r.read(mut store, .FileDataId(id), r.limits.max_db2_bytes, r.retained)?))
+        }
+        .UseTable => {
+            r.use_table(store)?
+            r.file = .None
+            r.table += 1
+            r.stage = if r.table == 4 { .Plan } else { .ReadTable }
+        }
+        .Plan => {
+            unchanged(store)?
+            if r.target == Target.Legacy { r.step = .Admission }
+            r.retained += r.limits.plan.max_planner_bytes + r.limits.plan.max_expansion_bytes
+            r.memory(store, r.retained)?
+            let p = plan(r.rows, r.selection, r.limits.plan) catch { e => fail .Plan(e) }
+            r.done.maps = p.maps.len()
+            r.done.selected_coordinates = p.coordinates
+            r.plan = .Some(move p)
+            r.stage = .NextMap
+        }
+        .NextMap => return r.next_map(mut store)?
+        .UseWdt => r.use_wdt(store)?
+        .NextTile => return r.next_tile(mut store)?
+        .UseTile => {
+            let t = r.request()
+            let context = terrain.conversion.Context { map_id: t.map_id, tile_x: t.x, tile_y: t.y, build: r.build, pack: r.pack }
+            let .Some(f) = r.file else { fail .Limit }
+            let out = terrain.conversion.convert(f.bytes, r.lookup, context, r.limits.conversion, r.gate()) catch { e => fail .Conversion(e) }
+            r.output(out.bytes.len())?
+            r.stage = .AfterTile
+            return .Some(.Tile(context, move out))
+        }
+        .AfterTile => {
+            r.file = .None
+            r.stats.converted_tiles += 1
+            r.converted += 1
+            unchanged(store)?
+            list_add(mut r.list, r.tiles[r.tile].x, r.tiles[r.tile].y) catch { _ => fail .FileIdRouting(r.target) }
+            r.tile += 1
+            r.stage = .NextTile
+        }
+        .List => {
+            if r.whole_maps() {
+                let id = r.current().map_id
+                r.step = .TileList(id)
+                r.output(LIST_BYTES)?
+                r.stage = .AfterList
+                return .Some(.TileList(id, r.list.clone()))
+            }
+            r.at += 1
+            r.stage = .NextMap
+        }
+        .AfterList => {
+            r.stats.tile_lists += 1
+            unchanged(store)?
+            r.stage = .AfterOutcome
+            if r.mode == Mode.Compatible {
+                let m = r.current()
+                let known: Option<u64> = if r.wdt == WdtDisposition.Loaded { .Some(r.tiles.len()) } else { .None }
+                return .Some(.Outcome(MapOutcome { map_id: m.map_id, plan_index: r.at, ordinal: m.ordinal, wdt: r.wdt, known_present_tiles: known, converted_tiles: r.converted, missing_root_adts: r.missing }))
+            }
+        }
+        .AfterOutcome => {
+            unchanged(store)?
+            if r.mode == Mode.Compatible {
+                if r.wdt == WdtDisposition.Loaded {
+                    r.outcomes.loaded_wdts += 1
+                    r.outcomes.known_present_tiles += r.tiles.len()
+                    r.outcomes.converted_tiles += r.converted
+                    r.outcomes.missing_root_adts += r.missing
+                } else { r.outcomes.unavailable_wdts += 1 }
+            }
+            r.at += 1
+            r.stage = .NextMap
+        }
+        .Finish => {
+            r.step = .Finish
+            unchanged(store)?
+            return .Some(.Done(r.done))
+        }
+    }
+    .None
+}
+
+fn Run.whole_maps(r: Run) -> bool { if r.plan is .Some(p) { p.whole_maps } else { false } }
+fn Run.current(r: Run) -> PlannedMap { if r.plan is .Some(p) { p.maps[r.at] } else { PlannedMap { ordinal: 0, map_id: 0, file_data_id: 0 } } }
+fn Run.request(r: Run) -> TileRequest { TileRequest { map_id: r.current().map_id, x: r.tiles[r.tile].x, y: r.tiles[r.tile].y } }
+
+fn Run.start(mut r: Run, store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
+    r.limits.check(r.mode)?
+    if r.target != Target.Legacy && r.mode != Mode.Selected && r.selection is .Tiles(_) { fail .FullMapSelection(r.target) }
+    unchanged(store)?
+    r.build = store.build.build
+    let admitted = match r.target { .Legacy => r.build == 70170 || r.build == 70205 || r.build == 70450, .Build70374 => r.build == 70374, .Build70450 => r.build == 70450, .SchemaBound => terrain.maps.is_schema_bound_build(r.build) }
+    if !admitted {
+        if r.target == Target.Legacy { fail .UnsupportedBuild }
+        fail .Build(r.target)
+    }
+    if r.mode == Mode.Selected {
+        let .Tiles(t) = r.selection else { fail .FullMapSelection(r.target) }
+        if t.is_empty() { fail .Plan(.EmptySelection) }
+        if t.len() > r.limits.plan.max_explicit_tiles { fail .Plan(.Limit) }
+        for a in t { if a.x >= 64 || a.y >= 64 { fail .Plan(.InvalidCoordinates) } }
+        for a in t { if a.map_id != t[0].map_id { fail .Plan(.Limit) } }
+        if t.len() == 2 && t[0] == t[1] { fail .Plan(.DuplicateRequest) }
+    }
+    r.stage = if r.target == Target.Legacy { .ReadTable } else { .MapList }
+}
+
+fn Run.map_list(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
+    r.step = .Map
+    let cap = r.begin_read(store, r.limits.max_db2_bytes, r.retained)?
+    let gate: casc.admission.Gate = match r.target { .Build70374 => .Exact(70374), .Build70450 => .Exact(70450), _ => .SchemaBound }
+    let catalog: db2.catalog.Catalog = match r.target { .Build70374 => .Build70374, .Build70450 => .Build70450, _ => .Build70862 }
+    let f = store.read_available(gate, MAP_ID, casc.store.Bounds { max_decoded: cap, external: r.retained, combined: r.limits.max_memory_bytes }) catch { e => fail .Available(e) }
+    let declared = f.data.backing.len()
+    if f.data.available > declared || (f.data.full_ckey_verified && f.data.available != declared) { fail .Coverage }
+    r.stats.source_bytes += declared
+    r.memory(store, r.retained + f.data.resident_bytes() + r.allowance(declared, true)?)?
+    let read = db2.available.read<db2.sources.MapFields, casc.store.AvailableSource>(f, catalog) catch { e => fail .Db2(e) }
+    let db2.available.AvailableRecords { records, sections } = move read
+    let rows: u64 = 0
+    let copies: u64 = 0
+    for s in sections {
+        rows += s.declared_records.to_u64()
+        copies += s.declared_copies.to_u64()
+    }
+    if rows > r.limits.max_direct_rows || copies > r.limits.max_copy_records { fail .Limit }
+    let facts = MapFacts { declared_bytes: declared, available_bytes: f.data.available, full_ckey_verified: f.data.full_ckey_verified, encoded_key_authenticated: f.encoded_key_authenticated, work: f.work, direct_rows: records.direct.len(), copy_records: records.copies.len(), materialized_rows: 0, sections: move sections }
+    r.keep_maps(store, move records)?
+    facts.materialized_rows = r.rows.len()
+    r.map = .Some(move facts)
+}
+
+fn Run.keep_maps(mut r: Run, store: casc.store.LocalStore, move records: db2.sources.SourceRecords<db2.sources.MapFields>) needs { std.os.Libc } fails { Error } {
+    r.rows = db2.sources.terrain_maps(move records) catch { e => fail .Db2(e) }
+    unchanged(store)?
+    let bytes = r.rows.len() * MAP_ROW
+    for row in r.rows { bytes += row.fields.name.len() + row.fields.directory.len() }
+    r.retain(store, bytes)?
+}
+
+fn Run.use_table(mut r: Run, store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
+    let .Some(f) = r.file else { fail .Limit }
+    let data: [u8] = f.bytes
+    let text = r.table == 0 || r.table == 3
+    if r.target != Target.Legacy {
+        // The file must be the table that the build's own catalog names.
+        let name = ["Map", "LiquidMaterial", "LiquidObject", "LiquidType"][r.table]
+        let own: db2.catalog.Catalog = match r.target { .Build70374 => .Build70374, .Build70450 => .Build70450, _ => .Build70862 }
+        let .Some(t) = db2.catalog.declared(own, name) else { fail .Catalog(r.target) }
+        if t.file_data_id != f.file_data_id || data.len() < db2.HEADER_SIZE { fail .Catalog(r.target) }
+        let h = db2.Header.parse(data[..db2.HEADER_SIZE]) catch { _ => fail .Catalog(r.target) }
+        if t.table_hash is .Some(hash) { if h.table_hash != hash { fail .Catalog(r.target) } }
+    }
+    r.memory(store, r.retained + data.len() + r.allowance(data.len(), text)?)?
+    let catalog = r.target.catalog(r.build)
+    let facts = TableFacts { source: r.facts() }
+    match r.table {
+        0 => {
+            let rows = db2.sources.read<db2.sources.MapFields>(data, catalog) catch { e => fail .Db2(e) }
+            r.count(mut facts, rows)?
+            r.keep_maps(store, move rows)?
+            facts.materialized_rows = r.rows.len()
+        }
+        1 => {
+            let rows = db2.sources.read<db2.sources.LiquidMaterialFields>(data, catalog) catch { e => fail .Db2(e) }
+            r.count(mut facts, rows)?
+            r.lookup.materials = db2.sources.liquid_materials(rows) catch { e => fail .Db2(e) }
+            facts.materialized_rows = r.lookup.materials.len()
+            if facts.materialized_rows > r.limits.max_lookup_rows { fail .Limit }
+            r.retain(store, facts.materialized_rows * MATERIAL_ROW)?
+        }
+        2 => {
+            // Only checked: the conversion does not use this table.
+            let rows = db2.sources.read<db2.sources.LiquidObjectFields>(data, catalog) catch { e => fail .Db2(e) }
+            r.count(mut facts, rows)?
+            let all = db2.sources.liquid_objects(rows) catch { e => fail .Db2(e) }
+            facts.materialized_rows = all.len()
+            if facts.materialized_rows > r.limits.max_lookup_rows { fail .Limit }
+        }
+        _ => {
+            let rows = db2.sources.read<db2.sources.LiquidTypeFields>(data, catalog) catch { e => fail .Db2(e) }
+            r.count(mut facts, rows)?
+            r.lookup.types = db2.sources.liquid_types(rows) catch { e => fail .Db2(e) }
+            facts.materialized_rows = r.lookup.types.len()
+            if facts.materialized_rows > r.limits.max_lookup_rows { fail .Limit }
+            r.retain(store, facts.materialized_rows * TYPE_ROW)?
+        }
+    }
+    r.tables[r.table] = facts
+}
+
+fn Run.count<T>(r: Run, mut facts: TableFacts, rows: db2.sources.SourceRecords<T>) fails { Error } {
+    if rows.direct.len() > r.limits.max_direct_rows || rows.copies.len() > r.limits.max_copy_records { fail .Limit }
+    facts.direct_rows = rows.direct.len()
+    facts.copy_records = rows.copies.len()
+}
+
+fn Run.next_map(mut r: Run, mut store: casc.store.LocalStore) -> Option<Event> needs { std.os.Libc } fails { Error } {
+    if r.at == r.done.maps {
+        r.stage = .Finish
+        return .None
+    }
+    let m = r.current()
+    r.step = .Wdt(m.map_id)
+    r.tiles = []
+    r.tile = 0
+    r.missing = 0
+    r.converted = 0
+    r.wdt = .Loaded
+    r.list = new_list(r.gate(), r.build) catch { _ => fail .Build(r.target) }
+    match try r.read(mut store, .FileDataId(m.file_data_id), r.limits.max_wdt_bytes, r.retained + WDT_SCRATCH) {
+        .Ok(f) => {
+            r.stage = .UseWdt
+            return .Some(.Source(f))
+        }
+        .Err(e) => {
+            if r.mode != Mode.Compatible { fail e }
+            let .Store(cause) = e else { fail e }
+            if cause is .MissingFile { r.wdt = .Unavailable }
+            else if cause is .NoLocalEncoding(f) {
+                if r.target != Target.SchemaBound || !f.only_encrypted() { fail e }
+                r.wdt = .Encrypted
+            } else { fail e }
+        }
+    }
+    unchanged(store)?
+    r.done.unknown_coordinates += 4096
+    r.done.unavailable_wdts += 1
+    r.stage = .List
+    .None
+}
+
+fn Run.use_wdt(mut r: Run, store: casc.store.LocalStore) fails { Error } {
+    let m = r.current()
+    let .Some(f) = r.file else { fail .Limit }
+    let w = terrain.wdt.Wdt.parse(f.bytes, terrain.Limits { max_file_bytes: r.limits.max_wdt_bytes }) catch { e => fail .Terrain(e) }
+    let strict = r.target != Target.Legacy
+    if strict && !references_file_ids(w) { fail .FileIdRouting(r.target) }
+    let .Some(p) = r.plan else { fail .Limit }
+    let e = p.expand(m, r.rows[m.ordinal].fields.directory, w) catch { x => fail .Plan(x) }
+    let Expansion { tiles, absent } = move e
+    if r.mode == Mode.Selected && absent != 0 { fail .AbsentTile(r.target) }
+    if strict {
+        for t in tiles {
+            let .FileDataId(id) = t.source else { fail .FileIdRouting(r.target) }
+            if id == 0 || id == u32.MAX { fail .FileIdRouting(r.target) }
+        }
+        if r.mode != Mode.Selected {
+            // Refuse a map that cannot fit before converting any of it.
+            let least = LIST_BYTES + r.stats.output_bytes + if r.mode == Mode.Full { tiles.len() * 44 } else { 0 }
+            if r.stats.read_attempts + tiles.len() > r.limits.max_reads || least > r.limits.max_output_bytes { fail .Limit }
+            r.memory(store, r.retained + r.limits.max_wdt_bytes + WDT_SCRATCH)?
+        }
+    }
+    r.done.present_tiles += tiles.len()
+    r.done.absent_tiles += absent
+    r.tiles = move tiles
+    r.file = .None
+    r.stage = .NextTile
+}
+
+fn Run.next_tile(mut r: Run, mut store: casc.store.LocalStore) -> Option<Event> needs { std.os.Libc } fails { Error } {
+    if r.tile == r.tiles.len() {
+        r.stage = .List
+        return .None
+    }
+    r.step = .Adt(r.request())
+    let source: TileSource = match r.tiles[r.tile].source { .FileDataId(id) => .FileDataId(id), .LogicalName(n) => .LogicalName(n.clone()) }
+    match try r.read(mut store, source, r.limits.conversion.max_input_bytes, r.retained + CONVERSION_SCRATCH) {
+        .Ok(f) => {
+            r.stage = .UseTile
+            return .Some(.Source(f))
+        }
+        .Err(e) => {
+            if r.mode != Mode.Compatible || e != Error.Store(.MissingFile) { fail e }
+            unchanged(store)?
+            r.missing += 1
+            r.tile += 1
+        }
+    }
+    .None
+}
+
+fn Run.begin_read(mut r: Run, store: casc.store.LocalStore, cap: u64, external: u64) -> u64 fails { Error } {
+    r.memory(store, external)?
+    if r.stats.read_attempts >= r.limits.max_reads || r.stats.source_bytes > r.limits.max_source_bytes { fail .Limit }
+    r.stats.read_attempts += 1
+    std.num.min(cap, r.limits.max_source_bytes - r.stats.source_bytes)
+}
+
+fn Run.read(mut r: Run, mut store: casc.store.LocalStore, source: TileSource, cap: u64, external: u64) -> SourceFacts needs { std.os.Libc } fails { Error } {
+    r.file = .None
+    let b = casc.store.Bounds { max_decoded: r.begin_read(store, cap, external)?, external, combined: r.limits.max_memory_bytes }
+    let f = match source {
+        .FileDataId(id) => store.read_file(id, b) catch { e => fail .Store(e) }
+        .LogicalName(n) => store.read_name(std.bytes.of_str(n), b) catch { e => fail .Store(e) }
+    }
+    r.memory(store, external + f.bytes.len())?
+    r.stats.source_bytes += f.bytes.len()
+    r.file = .Some(move f)
+    r.facts()
+}
+
+fn Run.facts(r: Run) -> SourceFacts {
+    let .Some(f) = r.file else { return SourceFacts {} }
+    SourceFacts { step: r.step, file_data_id: f.file_data_id, content_key: f.content_key, bytes: f.bytes.len() }
+}
+
+/// What decoding a table of `bytes` can need.
+fn Run.allowance(r: Run, bytes: u64, text: bool) -> u64 fails { Error } {
+    let n = 2 * MIB + (if text { 64 * MIB } else { 0 }) + bytes * 32
+    if n > r.limits.max_decode_allowance { fail .Limit }
+    n
+}
+fn Run.memory(r: Run, store: casc.store.LocalStore, external: u64) fails { Error } { if store.stats.resident_bytes + external > r.limits.max_memory_bytes { fail .Limit } }
+fn Run.retain(mut r: Run, store: casc.store.LocalStore, bytes: u64) fails { Error } {
+    if r.retained + bytes > r.limits.max_table_bytes { fail .Limit }
+    r.memory(store, r.retained + bytes)?
+    r.retained += bytes
+}
+fn Run.output(mut r: Run, bytes: u64) fails { Error } {
+    if r.stats.output_bytes + bytes > r.limits.max_output_bytes { fail .Limit }
+    r.stats.output_bytes += bytes
+}

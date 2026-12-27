@@ -59,26 +59,27 @@ def wdt():
     if R.random()<.8: b+=frame(b'MAID',R.randbytes(4096*32 if R.random()>.03 else 32))
     if R.random()<.05: b+=frame(R.choice([b'MAIN',b'MAID',b'MPHD',b'MODF']),b'')
     return b[:R.randrange(len(b))] if R.random()<.05 else b
-with open(path,'wb') as f:
-    for _ in range(count):
-        if R.random()<.1:
-            b=wdt(); f.write(P('<III BBBB IIII',len(b),9,0,0,0,0,0,0,16777216,4096,0)+b); continue
-        mode=R.randrange(6); wet=R.random()<.4; base=flt(mode)
-        b=frame(b'MVER',P('<I',18 if R.random()>.01 else 17))
-        if R.random()<.5: b+=frame(b'MFBO',R.randbytes(36 if R.random()>.02 else 35))
-        if R.random()<.5: b+=frame(b'MH2O',mh2o())
-        full=R.random()<.7
-        for i in range(256 if full else R.randrange(40)):
-            ix,iy=(i%16,i//16) if full else (R.randrange(16),R.randrange(16))
-            if R.random()<.00005: ix=16
-            b+=cell(ix,iy,mode,wet,base if R.random()<.9 else flt(mode))
-        r=R.random()
-        if r<.04: b=b[:R.randrange(len(b))]
-        elif r<.07:
-            k=bytearray(b); k[R.randrange(len(k))]^=1<<R.randrange(8); b=bytes(k)
-        elif r<.08: b+=frame(R.choice([b'MFBO',b'MVER',b'MH2O',b'ZZZZ']),b'')
-        gate=R.randrange(4); build=[R.choice([70170,70205]),70374,70450,R.choice([71619,80000])][gate]
-        if R.random()<.02: build=R.choice([70170,70862,1])
-        lim=[16777216,4096,202112]
-        if R.random()<.04: k=R.randrange(3); lim[k]=R.randrange(lim[k]+2)
-        f.write(P('<III BBBB IIII',len(b),gate,R.choice([0,0,1,530]),R.choice([R.randrange(64),42,43,64 if R.random()<.05 else 3]),R.choice([R.randrange(64),39,22]),R.randrange(2),0,build,*lim)+b)
+if __name__=='__main__':
+ with open(path,'wb') as f:
+     for _ in range(count):
+         if R.random()<.1:
+             b=wdt(); f.write(P('<III BBBB IIII',len(b),9,0,0,0,0,0,0,16777216,4096,0)+b); continue
+         mode=R.randrange(6); wet=R.random()<.4; base=flt(mode)
+         b=frame(b'MVER',P('<I',18 if R.random()>.01 else 17))
+         if R.random()<.5: b+=frame(b'MFBO',R.randbytes(36 if R.random()>.02 else 35))
+         if R.random()<.5: b+=frame(b'MH2O',mh2o())
+         full=R.random()<.7
+         for i in range(256 if full else R.randrange(40)):
+             ix,iy=(i%16,i//16) if full else (R.randrange(16),R.randrange(16))
+             if R.random()<.00005: ix=16
+             b+=cell(ix,iy,mode,wet,base if R.random()<.9 else flt(mode))
+         r=R.random()
+         if r<.04: b=b[:R.randrange(len(b))]
+         elif r<.07:
+             k=bytearray(b); k[R.randrange(len(k))]^=1<<R.randrange(8); b=bytes(k)
+         elif r<.08: b+=frame(R.choice([b'MFBO',b'MVER',b'MH2O',b'ZZZZ']),b'')
+         gate=R.randrange(4); build=[R.choice([70170,70205]),70374,70450,R.choice([71619,80000])][gate]
+         if R.random()<.02: build=R.choice([70170,70862,1])
+         lim=[16777216,4096,202112]
+         if R.random()<.04: k=R.randrange(3); lim[k]=R.randrange(lim[k]+2)
+         f.write(P('<III BBBB IIII',len(b),gate,R.choice([0,0,1,530]),R.choice([R.randrange(64),42,43,64 if R.random()<.05 else 3]),R.choice([R.randrange(64),39,22]),R.randrange(2),0,build,*lim)+b)
