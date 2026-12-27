@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Added 2026-10-31: verified selected-map reads from complete v57 packages.
 
-use super::{COVERAGE_MAX, COVERAGE_PATH, Coverage57, Error, MapFact, Output, ReadLimits};
+use super::{
+    COVERAGE_MAX, COVERAGE_PATH, COVERAGE_PATH_V63, Coverage57, Error, MapFact, Output, ReadLimits,
+};
 use crate::{mmap, tilebuilder::Coordinate};
 use forever_casc::{
     Locale, integrity,
@@ -340,11 +342,11 @@ fn verify_inner(
                 || artifacts.len() > super::TILES_MAX + super::MAPS_MAX + 1
                 || artifacts.iter().any(|artifact| {
                     artifact.component != Component::Navigation
-                        || !(artifact.path == COVERAGE_PATH || artifact.path.starts_with("mmaps/"))
+                        || !artifact.path.starts_with("mmaps/")
                 })
                 || artifacts
                     .iter()
-                    .filter(|artifact| artifact.path == COVERAGE_PATH)
+                    .filter(|artifact| is_coverage(&artifact.path))
                     .count()
                     != 1
             {
@@ -379,7 +381,7 @@ fn verify_inner(
                     let state = read_state.as_ref().expect("read state was checked");
                     state.check_additional(artifact.bytes)?;
                 }
-                let max = if artifact.path == COVERAGE_PATH {
+                let max = if is_coverage(&artifact.path) {
                     COVERAGE_MAX
                 } else if let Some(state) = read_state.as_ref() {
                     if artifact.bytes > state.limits.max_file_bytes as u64 {
@@ -394,7 +396,7 @@ fn verify_inner(
                 if digest != artifact.sha256 {
                     return Err("product_input_changed".into());
                 }
-                if artifact.path == COVERAGE_PATH {
+                if is_coverage(&artifact.path) {
                     let parsed = Coverage57::parse(&bytes)?;
                     coverage_file = Some((artifact.bytes, artifact.sha256));
                     coverage = Some(parsed);
@@ -445,7 +447,6 @@ fn verify_inner(
         .position(|map| map.id == selected && map.state == "planned")
         .ok_or("product_navigation_coverage")?;
     if summary.context != coverage.context
-        || summary.context.build != 70450
         || summary.context.locale != expected.locale
         || summary.context.components != Component::Navigation.bit()
         || summary.context.plan_sha256 != expected.plan_sha256
@@ -550,6 +551,11 @@ fn parse_map_id(text: &str) -> Result<u32, Error> {
         .map_err(|_| Error::from("product_navigation_output_inventory"))
 }
 
+/// Either revision; the inventory check then requires the build's own path.
+fn is_coverage(path: &str) -> bool {
+    path == COVERAGE_PATH || path == COVERAGE_PATH_V63
+}
+
 fn verify_output_inventory(
     actual: &[Artifact],
     coverage: &Coverage57,
@@ -572,7 +578,9 @@ fn verify_output_inventory(
         .map_err(|_| Error::from("product_allocation"))?;
     expected.push(Artifact {
         component: Component::Navigation,
-        path: COVERAGE_PATH.to_owned(),
+        path: super::revision(coverage.context.build)?
+            .coverage_path
+            .to_owned(),
         bytes: coverage_file.0,
         sha256: coverage_file.1,
     });

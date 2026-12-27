@@ -34,6 +34,10 @@ use std::mem::size_of;
 /// available-section reader. Coverage remains attached to its result owner.
 pub const SELECTED_AVAILABLE_70450_LINUX_PROFILE: &str =
     "navigation-selected-available-70450-linux-v1";
+/// The same selected owner for a build after 70862 with the pinned 70862 schema.
+#[cfg(target_os = "linux")]
+pub const SELECTED_AVAILABLE_SCHEMA_BOUND_LINUX_PROFILE: &str =
+    "navigation-selected-available-schema70862-linux-v1";
 
 pub mod fs;
 #[cfg(windows)]
@@ -325,7 +329,10 @@ impl Plan {
         limits: Limits,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        if !matches!(build, 70170 | 70205) && !(cfg!(target_os = "linux") && build == 70450) {
+        if !matches!(build, 70170 | 70205)
+            && !(cfg!(target_os = "linux")
+                && (build == 70450 || forever_terrain::maps::is_schema_bound_build(build)))
+        {
             return Err(Error::Build);
         }
         if rows.len() > limits.rows || inputs.len() > limits.descriptors {
@@ -821,6 +828,7 @@ fn finish_selected_closure(
     external_work: u64,
     external_peak_heap: usize,
     aggregate_heap_limit: usize,
+    build: u32,
 ) -> Result<AvailableSelectedPlan, Error> {
     if inputs.len() > limits.descriptors
         || sections.len() > limits.descriptors
@@ -949,7 +957,7 @@ fn finish_selected_closure(
     let mut plan = Plan::build_from_rows(
         &closure_rows,
         &closure_inputs,
-        70450,
+        build,
         Options {
             map: Some(selected_map_id),
             ..Options::default()
@@ -979,7 +987,11 @@ fn finish_selected_closure(
     Ok(AvailableSelectedPlan {
         plan,
         sections: retained_sections,
-        profile: SELECTED_AVAILABLE_70450_LINUX_PROFILE,
+        profile: if build == 70450 {
+            SELECTED_AVAILABLE_70450_LINUX_PROFILE
+        } else {
+            SELECTED_AVAILABLE_SCHEMA_BOUND_LINUX_PROFILE
+        },
         source_direct_rows,
         source_copy_pairs,
     })
@@ -998,6 +1010,7 @@ pub(crate) fn from_selected_closure(
     external_work: u64,
     external_peak_heap: usize,
     aggregate_heap_limit: usize,
+    build: u32,
 ) -> Result<AvailableSelectedPlan, Error> {
     finish_selected_closure(
         closure,
@@ -1008,6 +1021,7 @@ pub(crate) fn from_selected_closure(
         external_work,
         external_peak_heap,
         aggregate_heap_limit,
+        build,
     )
 }
 
@@ -1035,6 +1049,7 @@ fn from_available_rows(
         0,
         0,
         aggregate_heap_limit,
+        70450,
     )
 }
 

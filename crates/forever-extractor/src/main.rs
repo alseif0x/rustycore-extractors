@@ -241,6 +241,7 @@ fn run(contract: &mut &'static str) -> Result<String, Error> {
         || plan.is_v55()
         || plan.is_v56()
         || plan.is_v57()
+        || plan.is_v63()
     {
         return available_navigation_command(command, &plan, &options);
     }
@@ -1213,7 +1214,14 @@ fn available_navigation_command(
     plan: &Plan,
     options: &BTreeMap<&str, PathBuf>,
 ) -> Result<String, Error> {
-    let capability = ",\"navigation_selection\":\"all-available-maps\",\"navigation_inputs\":\"sealed-v51-combined\",\"client_reads\":false,\"full_world_complete\":false,\"runtime_accepted\":false,\"offmesh_connections\":0";
+    let source = if plan.is_v63() {
+        "sealed-v62"
+    } else {
+        "sealed-v51-combined"
+    };
+    let capability = format!(
+        ",\"navigation_selection\":\"all-available-maps\",\"navigation_inputs\":\"{source}\",\"client_reads\":false,\"full_world_complete\":false,\"runtime_accepted\":false,\"offmesh_connections\":0"
+    );
     if command == "inspect" && options.len() == 1 {
         return Ok(format!(
             "{{\"contract\":\"{}\",\"status\":\"planned\",\"components\":32{capability},\"full_extractor_complete\":false}}",

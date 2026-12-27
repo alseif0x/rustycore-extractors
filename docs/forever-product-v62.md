@@ -67,6 +67,6 @@ producer's `verify` refused the empty placement list of a map without placements
 ## Boundary
 
 Linux only. Maps in encrypted `Map` sections are unknown and are not extracted.
-`LiquidObject` is not used for collision. Navigation has no revision for 70862 or
-later. There is no decryption, native comparison, RustyCore runtime or release
+`LiquidObject` is not used for collision. [v63](forever-product-v63.md) builds
+navigation from this package. There is no decryption, native comparison, RustyCore runtime or release
 acceptance.

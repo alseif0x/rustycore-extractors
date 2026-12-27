@@ -1,0 +1,242 @@
+{
+  "schema": "forever-schema-bound-navigation-source-delta-v1",
+  "baseline_revision": "70afc2c414adba02c2d47b57572bad0fefee2593",
+  "scope": "Linux admission, map verification and selected navigation for builds after 70862 under the pinned 70862 schema (v63); build 70450 and non-Linux behavior unchanged",
+  "files": [
+    {
+      "path": "crates/forever-navigation/src/inventory.rs",
+      "baseline_sha256": "a361b41f94e2b79d33b6255d7708ca709f58a0de2c292fdb2cba6bff9012aa90",
+      "candidate_sha256": "2c4b8233ea9d91156bf3cc2b264c9006fb0d3d1c1b66972e0f4d8d4cc62a9905",
+      "hunks": [
+        {
+          "before_lines": [
+            "/// Linux-only profile for selected navigation from the explicit 70450\n",
+            "/// available-section reader. Coverage remains attached to its result owner.\n",
+            "pub const SELECTED_AVAILABLE_70450_LINUX_PROFILE: &str =\n",
+            "    \"navigation-selected-available-70450-linux-v1\";\n",
+            "\n",
+            "pub mod fs;\n",
+            "#[cfg(windows)]\n",
+            "pub mod windows;\n"
+          ],
+          "after_lines": [
+            "/// Linux-only profile for selected navigation from the explicit 70450\n",
+            "/// available-section reader. Coverage remains attached to its result owner.\n",
+            "pub const SELECTED_AVAILABLE_70450_LINUX_PROFILE: &str =\n",
+            "    \"navigation-selected-available-70450-linux-v1\";\n",
+            "/// The same selected owner for a build after 70862 with the pinned 70862 schema.\n",
+            "#[cfg(target_os = \"linux\")]\n",
+            "pub const SELECTED_AVAILABLE_SCHEMA_BOUND_LINUX_PROFILE: &str =\n",
+            "    \"navigation-selected-available-schema70862-linux-v1\";\n",
+            "\n",
+            "pub mod fs;\n",
+            "#[cfg(windows)]\n",
+            "pub mod windows;\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "        options: Options,\n",
+            "        limits: Limits,\n",
+            "    ) -> Result<Self, Error> {\n",
+            "        limits.validate()?;\n",
+            "        if !matches!(build, 70170 | 70205) && !(cfg!(target_os = \"linux\") && build == 70450) {\n",
+            "            return Err(Error::Build);\n",
+            "        }\n",
+            "        if rows.len() > limits.rows || inputs.len() > limits.descriptors {\n",
+            "            return Err(Error::Limit);\n"
+          ],
+          "after_lines": [
+            "        options: Options,\n",
+            "        limits: Limits,\n",
+            "    ) -> Result<Self, Error> {\n",
+            "        limits.validate()?;\n",
+            "        if !matches!(build, 70170 | 70205)\n",
+            "            && !(cfg!(target_os = \"linux\")\n",
+            "                && (build == 70450 || forever_terrain::maps::is_schema_bound_build(build)))\n",
+            "        {\n",
+            "            return Err(Error::Build);\n",
+            "        }\n",
+            "        if rows.len() > limits.rows || inputs.len() > limits.descriptors {\n",
+            "            return Err(Error::Limit);\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "    limits: Limits,\n",
+            "    external_work: u64,\n",
+            "    external_peak_heap: usize,\n",
+            "    aggregate_heap_limit: usize,\n",
+            ") -> Result<AvailableSelectedPlan, Error> {\n",
+            "    if inputs.len() > limits.descriptors\n",
+            "        || sections.len() > limits.descriptors\n",
+            "        || closure.heap_high_water > aggregate_heap_limit\n"
+          ],
+          "after_lines": [
+            "    limits: Limits,\n",
+            "    external_work: u64,\n",
+            "    external_peak_heap: usize,\n",
+            "    aggregate_heap_limit: usize,\n",
+            "    build: u32,\n",
+            ") -> Result<AvailableSelectedPlan, Error> {\n",
+            "    if inputs.len() > limits.descriptors\n",
+            "        || sections.len() > limits.descriptors\n",
+            "        || closure.heap_high_water > aggregate_heap_limit\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "    plan_limits.heap_bytes = aggregate_heap_limit - plan_heap;\n",
+            "    let mut plan = Plan::build_from_rows(\n",
+            "        &closure_rows,\n",
+            "        &closure_inputs,\n",
+            "        70450,\n",
+            "        Options {\n",
+            "            map: Some(selected_map_id),\n",
+            "            ..Options::default()\n",
+            "        },\n"
+          ],
+          "after_lines": [
+            "    plan_limits.heap_bytes = aggregate_heap_limit - plan_heap;\n",
+            "    let mut plan = Plan::build_from_rows(\n",
+            "        &closure_rows,\n",
+            "        &closure_inputs,\n",
+            "        build,\n",
+            "        Options {\n",
+            "            map: Some(selected_map_id),\n",
+            "            ..Options::default()\n",
+            "        },\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "    plan.statistics.work = final_work;\n",
+            "    Ok(AvailableSelectedPlan {\n",
+            "        plan,\n",
+            "        sections: retained_sections,\n",
+            "        profile: SELECTED_AVAILABLE_70450_LINUX_PROFILE,\n",
+            "        source_direct_rows,\n",
+            "        source_copy_pairs,\n",
+            "    })\n",
+            "}\n"
+          ],
+          "after_lines": [
+            "    plan.statistics.work = final_work;\n",
+            "    Ok(AvailableSelectedPlan {\n",
+            "        plan,\n",
+            "        sections: retained_sections,\n",
+            "        profile: if build == 70450 {\n",
+            "            SELECTED_AVAILABLE_70450_LINUX_PROFILE\n",
+            "        } else {\n",
+            "            SELECTED_AVAILABLE_SCHEMA_BOUND_LINUX_PROFILE\n",
+            "        },\n",
+            "        source_direct_rows,\n",
+            "        source_copy_pairs,\n",
+            "    })\n",
+            "}\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "    limits: Limits,\n",
+            "    external_work: u64,\n",
+            "    external_peak_heap: usize,\n",
+            "    aggregate_heap_limit: usize,\n",
+            ") -> Result<AvailableSelectedPlan, Error> {\n",
+            "    finish_selected_closure(\n",
+            "        closure,\n",
+            "        sections,\n"
+          ],
+          "after_lines": [
+            "    limits: Limits,\n",
+            "    external_work: u64,\n",
+            "    external_peak_heap: usize,\n",
+            "    aggregate_heap_limit: usize,\n",
+            "    build: u32,\n",
+            ") -> Result<AvailableSelectedPlan, Error> {\n",
+            "    finish_selected_closure(\n",
+            "        closure,\n",
+            "        sections,\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "        limits,\n",
+            "        external_work,\n",
+            "        external_peak_heap,\n",
+            "        aggregate_heap_limit,\n",
+            "    )\n",
+            "}\n",
+            "\n",
+            "#[cfg(target_os = \"linux\")]\n"
+          ],
+          "after_lines": [
+            "        limits,\n",
+            "        external_work,\n",
+            "        external_peak_heap,\n",
+            "        aggregate_heap_limit,\n",
+            "        build,\n",
+            "    )\n",
+            "}\n",
+            "\n",
+            "#[cfg(target_os = \"linux\")]\n"
+          ]
+        },
+        {
+          "before_lines": [
+            "        limits,\n",
+            "        0,\n",
+            "        0,\n",
+            "        aggregate_heap_limit,\n",
+            "    )\n",
+            "}\n",
+            "\n",
+            "fn admitted(\n"
+          ],
+          "after_lines": [
+            "        limits,\n",
+            "        0,\n",
+            "        0,\n",
+            "        aggregate_heap_limit,\n",
+            "        70450,\n",
+            "    )\n",
+            "}\n",
+            "\n",
+            "fn admitted(\n"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/forever-navigation/src/terrain/load.rs",
+      "baseline_sha256": "1ea7f6e6c4fad539a113a4e710560e8aa499d1a3513991833ce163d897e91699",
+      "candidate_sha256": "9edfe1f712202a44d66b4d528df86162914956eb361302f08b097da05e8eb875",
+      "hunks": [
+        {
+          "before_lines": [
+            ") -> Result<maps::MapView<'_>, maps::Error> {\n",
+            "    #[cfg(target_os = \"linux\")]\n",
+            "    if build == 70450 {\n",
+            "        maps::verify_70450(bytes, build, max_bytes)\n",
+            "    } else {\n",
+            "        maps::verify(bytes, build, max_bytes)\n",
+            "    }\n",
+            "    #[cfg(not(target_os = \"linux\"))]\n"
+          ],
+          "after_lines": [
+            ") -> Result<maps::MapView<'_>, maps::Error> {\n",
+            "    #[cfg(target_os = \"linux\")]\n",
+            "    if build == 70450 {\n",
+            "        maps::verify_70450(bytes, build, max_bytes)\n",
+            "    } else if maps::is_schema_bound_build(build) {\n",
+            "        maps::verify_schema_bound(bytes, build, max_bytes)\n",
+            "    } else {\n",
+            "        maps::verify(bytes, build, max_bytes)\n",
+            "    }\n",
+            "    #[cfg(not(target_os = \"linux\"))]\n"
+          ]
+        }
+      ]
+    }
+  ]
+}

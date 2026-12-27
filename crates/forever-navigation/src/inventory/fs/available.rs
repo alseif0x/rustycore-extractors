@@ -36,6 +36,33 @@ impl AvailableSelectedPackage {
         selected_map_id: u32,
         limits: Limits,
     ) -> Result<Self, Error> {
+        Self::open_for_build(maps, vmaps, source, selected_map_id, limits, 70450)
+    }
+
+    /// The same owner for a build after 70862. `source` must come from the
+    /// 70862 reader, and every tilelist must carry exactly `build`.
+    pub fn open_schema_bound(
+        maps: &Path,
+        vmaps: &Path,
+        source: &AvailableRecords<NavigationMapFields>,
+        selected_map_id: u32,
+        limits: Limits,
+        build: u32,
+    ) -> Result<Self, Error> {
+        if !forever_terrain::maps::is_schema_bound_build(build) {
+            return Err(Error::Inventory(inventory::Error::Build));
+        }
+        Self::open_for_build(maps, vmaps, source, selected_map_id, limits, build)
+    }
+
+    fn open_for_build(
+        maps: &Path,
+        vmaps: &Path,
+        source: &AvailableRecords<NavigationMapFields>,
+        selected_map_id: u32,
+        limits: Limits,
+        build: u32,
+    ) -> Result<Self, Error> {
         limits.validate()?;
         let aggregate_heap_limit = limits.heap_bytes.min(limits.plan.heap_bytes);
         let mut closure_limits = limits.plan;
@@ -55,6 +82,7 @@ impl AvailableSelectedPackage {
             selected_map_id,
             limits,
             aggregate_heap_limit,
+            build,
         )
     }
 
@@ -83,9 +111,12 @@ impl AvailableSelectedPackage {
             selected_map_id,
             limits,
             aggregate_heap_limit,
+            70450,
         )
     }
 
+    // Each budget stays separate, as in `from_selected_closure`.
+    #[allow(clippy::too_many_arguments)]
     fn open_prepared(
         maps: &Path,
         vmaps: &Path,
@@ -94,6 +125,7 @@ impl AvailableSelectedPackage {
         selected_map_id: u32,
         limits: Limits,
         aggregate_heap_limit: usize,
+        build: u32,
     ) -> Result<Self, Error> {
         if sections.len() > limits.descriptors {
             return Err(Error::Limit);
@@ -118,6 +150,7 @@ impl AvailableSelectedPackage {
             &mut files,
             &mut descriptors,
             &mut lists,
+            build,
         )?;
         scan_vmaps(&mut guard, &closure, &mut budget, &mut descriptors)?;
         guard.canonical_order();
@@ -155,6 +188,7 @@ impl AvailableSelectedPackage {
             external_work,
             budget.stats.peak_capacity,
             aggregate_heap_limit,
+            build,
         )
         .map_err(Error::Inventory)?;
         budget.release(&inputs);
@@ -278,6 +312,7 @@ fn scan_maps(
     files: &mut Vec<TileList>,
     descriptors: &mut Vec<Descriptor>,
     lists: &mut Vec<TileListIdentity>,
+    build: u32,
 ) -> Result<(), Error> {
     for entry in fs::read_dir(guard.anchored(0)).map_err(|_| Error::Io)? {
         let entry = entry.map_err(|_| Error::Io)?;
@@ -297,7 +332,7 @@ fn scan_maps(
             return Err(Error::Limit);
         }
         let bytes = guard.read_list(0, name, &metadata, budget)?;
-        inventory::validate_tilelist(&bytes, 70450).map_err(Error::Inventory)?;
+        inventory::validate_tilelist(&bytes, build).map_err(Error::Inventory)?;
         let mut hash = hash::Sha256::new();
         hash.update(&bytes);
         let sha256 = hash.finish();

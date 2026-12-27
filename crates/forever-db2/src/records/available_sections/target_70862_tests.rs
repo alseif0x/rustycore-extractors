@@ -70,6 +70,9 @@ fn available70862_identity_and_dispatch_are_independent_of_70450() {
     assert_eq!(vmap.direct_records()[0].fields.wdt_file_data_id, 1);
     assert!(terrain.all_sections_admitted());
     assert!(vmap.all_sections_admitted());
+    let navigation = available::read_navigation_maps_70862(&map).unwrap();
+    assert_eq!(navigation.direct_records().len(), 1);
+    assert!(navigation.all_sections_admitted());
 
     let godi = one70862("GameObjectDisplayInfo");
     assert_eq!(

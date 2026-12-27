@@ -264,6 +264,8 @@ fn verify_map(
     #[cfg(target_os = "linux")]
     if build == 70450 {
         maps::verify_70450(bytes, build, max_bytes)
+    } else if maps::is_schema_bound_build(build) {
+        maps::verify_schema_bound(bytes, build, max_bytes)
     } else {
         maps::verify(bytes, build, max_bytes)
     }

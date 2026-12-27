@@ -219,5 +219,23 @@
     "fixture_sha256": "1dc111ef1d645fa5bbd66bd7c04b4aff93ca5e4865db6f981ecb11215b163e9a",
     "scope": "Linux-only rooted available-selected closure preparation, shared bounded planning accounting and read-only plan access; no Windows behavior or acceptance change",
     "exact_inverse_required": true
+  },
+  "reviewed_schema_bound_navigation_source_delta": {
+    "date": "2026-12-27",
+    "baseline_revision": "70afc2c414adba02c2d47b57572bad0fefee2593",
+    "files": {
+      "crates/forever-navigation/src/inventory.rs": {
+        "baseline_sha256": "a361b41f94e2b79d33b6255d7708ca709f58a0de2c292fdb2cba6bff9012aa90",
+        "candidate_sha256": "2c4b8233ea9d91156bf3cc2b264c9006fb0d3d1c1b66972e0f4d8d4cc62a9905"
+      },
+      "crates/forever-navigation/src/terrain/load.rs": {
+        "baseline_sha256": "1ea7f6e6c4fad539a113a4e710560e8aa499d1a3513991833ce163d897e91699",
+        "candidate_sha256": "9edfe1f712202a44d66b4d528df86162914956eb361302f08b097da05e8eb875"
+      }
+    },
+    "fixture": "tests/contracts/fixtures/forever-schema-bound-navigation-source-delta-v1.json",
+    "fixture_sha256": "2b1a8f53d7642ee426618dfe4a4d152c6d81afab5f99377ad4fcd6b07badf74d",
+    "exact_inverse_required": true,
+    "scope": "Linux admission, map verification and selected navigation for builds after 70862 under the pinned 70862 schema (v63); build 70450 and non-Linux behavior unchanged"
   }
 }

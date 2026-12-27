@@ -3,7 +3,6 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-pub(crate) const COVERAGE: &str = "mmaps/available-navigation-v57.tsv";
 const COVERAGE_MAX: usize = 128 * 1024 * 1024;
 const MAPS_MAX: usize = 4096;
 const TILES_MAX: usize = 4096 * 4096;
@@ -15,10 +14,18 @@ struct Source {
     records: AvailableRecords<terrain_sources::NavigationMapFields>,
     liquids: models::liquid::Table,
     coverage_sha: [u8; 32],
+    /// Geometry coverage of the source; its path follows the source revision.
+    coverage_path: &'static str,
 }
 
 fn source(root: &Path, plan: &PlanGuard, product: &Plan) -> Result<Source, Error> {
-    if !plan.plan.is_v51() || plan.plan.locale != product.locale {
+    let schema_bound = product.is_v63();
+    let paired = if schema_bound {
+        plan.plan.is_v62()
+    } else {
+        plan.plan.is_v51()
+    };
+    if !paired || plan.plan.build != product.build || plan.plan.locale != product.locale {
         return Err("product_navigation_input_plan".into());
     }
     let summary = crate::verify::verify_links(&plan.plan, root, None)?;
@@ -27,7 +34,11 @@ fn source(root: &Path, plan: &PlanGuard, product: &Plan) -> Result<Source, Error
     }
     let mut artifacts = Vec::new();
     let mut tables = BTreeMap::new();
-    let geometry_path = collision_geometry_v22::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH;
+    let geometry_path = if schema_bound {
+        collision_geometry_v22::SCHEMA_BOUND_COVERAGE_PATH
+    } else {
+        collision_geometry_v22::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH
+    };
     let map_path = format!("dbc/{}/Map.db2", product.locale.name());
     let liquid_path = format!("dbc/{}/LiquidType.db2", product.locale.name());
     let limits = source_limits(&plan.plan)?;
@@ -68,17 +79,30 @@ fn source(root: &Path, plan: &PlanGuard, product: &Plan) -> Result<Source, Error
     let geometry_bytes = tables
         .remove(geometry_path)
         .ok_or("product_navigation_input_geometry")?;
-    let geometry = collision_geometry_v22::Coverage::parse_v51(&geometry_bytes)?;
+    let geometry = if schema_bound {
+        collision_geometry_v22::Coverage::parse_v62(&geometry_bytes)?
+    } else {
+        collision_geometry_v22::Coverage::parse_v51(&geometry_bytes)?
+    };
     let map = tables
         .remove(&map_path)
         .ok_or("product_navigation_input_map")?;
-    let records = availability::read_navigation_maps_70450(&driver::CompleteDb2Source(&map))
-        .map_err(|e| Error::from(e.code()))?;
+    let map = driver::CompleteDb2Source(&map);
+    let records = if schema_bound {
+        availability::read_navigation_maps_70862(&map)
+    } else {
+        availability::read_navigation_maps_70450(&map)
+    }
+    .map_err(|e| Error::from(e.code()))?;
     let liquid = tables
         .remove(&liquid_path)
         .ok_or("product_navigation_input_liquid_type")?;
-    let liquid =
-        terrain_sources::read_liquid_types_70450(&liquid).map_err(|e| Error::from(e.code()))?;
+    let liquid = if schema_bound {
+        terrain_sources::read_liquid_types_70862(&liquid)
+    } else {
+        terrain_sources::read_liquid_types_70450(&liquid)
+    }
+    .map_err(|e| Error::from(e.code()))?;
     let liquids = models::liquid::Table::from_source(&liquid, Default::default())
         .map_err(|e| Error::from(e.code()))?;
     if geometry.maps.len() > MAPS_MAX {
@@ -91,6 +115,7 @@ fn source(root: &Path, plan: &PlanGuard, product: &Plan) -> Result<Source, Error
         records,
         liquids,
         coverage_sha: integrity::digest(&geometry_bytes),
+        coverage_path: geometry_path,
     })
 }
 
@@ -105,10 +130,14 @@ fn source_limits(plan: &Plan) -> Result<package::Limits, Error> {
 pub(crate) use forever_navigation::package_v57::sha;
 pub(crate) use forever_navigation::package_v57::{Coverage57, MapFact, Output};
 
-fn identity(source: Summary) -> [u8; 32] {
-    integrity::digest(
-        format!("rustycore-navigation-v57-sealed-v51\n{}\n", source.json()).as_bytes(),
-    )
+fn coverage_file(build: u32) -> Result<&'static str, Error> {
+    forever_navigation::package_v57::revision(build)
+        .map(|revision| revision.coverage_path)
+        .map_err(|error| Error::from(error.code()))
+}
+
+fn identity(source: Summary) -> Result<[u8; 32], Error> {
+    forever_navigation::package_v57::identity(&source).map_err(|error| Error::from(error.code()))
 }
 
 fn owner(
@@ -116,13 +145,18 @@ fn owner(
     source: &Source,
     id: u32,
 ) -> Result<navigation_input::available::AvailableSelectedPackage, Error> {
-    navigation_input::available::AvailableSelectedPackage::open_70450(
-        &root.join("maps"),
-        &root.join("vmaps"),
-        &source.records,
-        id,
-        navigation_limits(),
-    )
+    let (maps, vmaps) = (root.join("maps"), root.join("vmaps"));
+    let (records, limits) = (&source.records, navigation_limits());
+    let build = source.summary.context.build;
+    if build == 70450 {
+        navigation_input::available::AvailableSelectedPackage::open_70450(
+            &maps, &vmaps, records, id, limits,
+        )
+    } else {
+        navigation_input::available::AvailableSelectedPackage::open_schema_bound(
+            &maps, &vmaps, records, id, limits, build,
+        )
+    }
     .map_err(|e| Error::from(e.code()))
 }
 
@@ -134,7 +168,11 @@ fn inventory(root: &Path, source: &Source) -> Result<Vec<MapFact>, Error> {
             result.push(MapFact {
                 id: map.id,
                 root: map.id,
-                state: "root-absent",
+                state: if map.wdt_encrypted {
+                    "wdt-encrypted"
+                } else {
+                    "root-absent"
+                },
                 tiles: Vec::new(),
             });
             continue;
@@ -187,7 +225,7 @@ pub(crate) fn extract(
     resume: bool,
 ) -> Result<Summary, Error> {
     driver::admit(product)?;
-    if !product.is_v57() {
+    if !product.is_v57() && !product.is_v63() {
         return Err("product_navigation_profile".into());
     }
     let (root, mut plan, output) = paths(input, input_plan, output)?;
@@ -198,7 +236,7 @@ pub(crate) fn extract(
             root: &root,
             expected_summary: source.summary,
             expected_artifacts: &source.artifacts,
-            coverage_path: collision_geometry_v22::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH,
+            coverage_path: source.coverage_path,
             coverage_sha256: source.coverage_sha,
             max_coverage: MAX_COVERAGE_VMAP,
             limits: source_limits(&plan.plan)?,
@@ -210,10 +248,10 @@ pub(crate) fn extract(
                 navigation_input::run::AvailableLimits::all_available_v57(maps.len(), tile_count)
                     .map_err(|e| Error::from(e.code()))?;
             let context = Context {
-                build: 70450,
+                build: product.build,
                 locale: product.locale,
                 components: 32,
-                source_sha256: identity(source.summary),
+                source_sha256: identity(source.summary)?,
                 plan_sha256: integrity::digest(product.render().as_bytes()),
                 producer_sha256: producer,
             };
@@ -307,7 +345,7 @@ pub(crate) fn extract(
             let bytes = coverage
                 .render()
                 .map_err(|error| Error::from(error.code()))?;
-            run.put(Component::Navigation, COVERAGE, &bytes)?;
+            run.put(Component::Navigation, coverage_file(product.build)?, &bytes)?;
             pending = Some(run);
             Ok(())
         },
@@ -324,9 +362,10 @@ fn verify_output(
     expected: Option<Context>,
 ) -> Result<(Summary, Coverage57), Error> {
     driver::admit(product)?;
-    if !product.is_v57() {
+    if !product.is_v57() && !product.is_v63() {
         return Err("product_navigation_profile".into());
     }
+    let coverage_path = coverage_file(product.build)?;
     let mut artifacts = Vec::new();
     let mut coverage = None;
     let mut failure: Option<Error> = None;
@@ -346,7 +385,7 @@ fn verify_output(
                 if artifact.component != Component::Navigation {
                     return Err("product_navigation_output".into());
                 }
-                if artifact.path == COVERAGE {
+                if artifact.path == coverage_path {
                     coverage = Some(
                         Coverage57::parse(&read_bounded(file, artifact.bytes, COVERAGE_MAX)?)
                             .map_err(|error| Error::from(error.code()))?,
@@ -363,6 +402,7 @@ fn verify_output(
     .map_err(|e| failure.unwrap_or_else(|| e.into()))?;
     let coverage = coverage.ok_or("product_navigation_coverage")?;
     if coverage.context != summary.context
+        || summary.context.build != product.build
         || summary.context.locale != product.locale
         || summary.context.plan_sha256 != integrity::digest(product.render().as_bytes())
     {
@@ -395,7 +435,7 @@ fn verify_output(
         offline_output_limits(),
         |artifact, file| {
             let result = (|| {
-                if artifact.path == COVERAGE {
+                if artifact.path == coverage_path {
                     return Ok(());
                 }
                 let (bytes, sha, map) = wanted
@@ -453,7 +493,7 @@ pub(crate) fn verify_links(
             root: &root,
             expected_summary: source.summary,
             expected_artifacts: &source.artifacts,
-            coverage_path: collision_geometry_v22::DB2_TERRAIN_LIQUID_VMAP_COVERAGE_PATH,
+            coverage_path: source.coverage_path,
             coverage_sha256: source.coverage_sha,
             max_coverage: MAX_COVERAGE_VMAP,
             limits: source_limits(&plan.plan)?,

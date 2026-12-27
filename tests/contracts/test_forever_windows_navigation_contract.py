@@ -3,6 +3,7 @@
 # Modified 2026-10-12: retain import pins and admit one reviewed test-only delta.
 # Modified 2026-10-19: retain exact inverse for Linux-only Windows-lint cfg gates.
 # Modified 2026-10-19: retain exact inverse for rooted Linux available inventory factoring.
+# Modified 2026-12-27: retain exact inverse for Linux navigation of builds after 70862.
 """Source consistency only; no runtime, client reads or actual NTFS proof."""
 import ast
 import hashlib
@@ -31,6 +32,34 @@ class WindowsNavigationContract(unittest.TestCase):
         cls.inventory = (ROOT / 'crates/forever-navigation/src/inventory/windows.rs').read_text()
         cls.guard = (ROOT / 'crates/forever-navigation/src/inventory/windows/guard.rs').read_text()
         cls.run_source = (ROOT / 'crates/forever-navigation/src/inventory/windows/run.rs').read_text()
+
+    def before_schema_bound_builds(self):
+        """Undo the reviewed v63 delta; return the earlier bytes of each file."""
+        delta = self.c['reviewed_schema_bound_navigation_source_delta']
+        self.assertTrue(delta['exact_inverse_required'])
+        fixture_bytes = (ROOT / delta['fixture']).read_bytes()
+        self.assertEqual(hashlib.sha256(fixture_bytes).hexdigest(), delta['fixture_sha256'])
+        fixture = json.loads(fixture_bytes)
+        self.assertEqual(fixture['schema'], 'forever-schema-bound-navigation-source-delta-v1')
+        self.assertEqual(fixture['baseline_revision'], delta['baseline_revision'])
+        self.assertEqual(fixture['scope'], delta['scope'])
+        self.assertEqual({f['path'] for f in fixture['files']}, set(delta['files']))
+        restored = {}
+        for entry in fixture['files']:
+            path, pin = entry['path'], delta['files'][entry['path']]
+            current = (ROOT / path).read_bytes()
+            self.assertEqual(entry['candidate_sha256'], pin['candidate_sha256'])
+            self.assertEqual(entry['baseline_sha256'], pin['baseline_sha256'])
+            self.assertEqual(hashlib.sha256(current).hexdigest(), pin['candidate_sha256'])
+            text = current.decode('utf-8')
+            self.assertTrue(entry['hunks'])
+            for hunk in reversed(entry['hunks']):
+                after = ''.join(hunk['after_lines'])
+                self.assertEqual(text.count(after), 1, 'each v63 hunk must invert exactly once')
+                text = text.replace(after, ''.join(hunk['before_lines']), 1)
+            restored[path] = text.encode('utf-8')
+            self.assertEqual(hashlib.sha256(restored[path]).hexdigest(), pin['baseline_sha256'])
+        return restored
 
     def test_source_scope_keeps_product_and_runtime_gates_closed(self):
         self.assertEqual((self.c['contract'], self.c['version']), ('forever-windows-navigation-readers-source-v1', 1))
@@ -73,12 +102,13 @@ class WindowsNavigationContract(unittest.TestCase):
             self.assertEqual(entry['historical_import_sha256'], pins[entry['path']])
             self.assertFalse(entry['production_changed'])
             reviewed[entry['path']] = entry['current_sha256']
+        before_schema_bound = self.before_schema_bound_builds()
         order = self.c['reviewed_module_order_correction']
         path = 'crates/forever-navigation/src/terrain/load.rs'
         self.assertEqual(order['path'], path)
         self.assertEqual(order['historical_import_sha256'], pins[path])
         self.assertFalse(order['behavior_changed'])
-        current = (ROOT / path).read_bytes()
+        current = before_schema_bound[path]
         gate = self.c['reviewed_build70450_map_verifier_correction']
         self.assertEqual(gate['path'], path)
         self.assertEqual(gate['previous_sha256'], order['current_sha256'])
@@ -130,7 +160,7 @@ class WindowsNavigationContract(unittest.TestCase):
             admission['scope'],
             'Linux Plan admission adds only build 70450; builds 70170 and 70205 retain their prior gate and non-Linux build-70450 admission remains rejected',
         )
-        inventory_current = (ROOT / inventory_path).read_bytes()
+        inventory_current = before_schema_bound[inventory_path]
         fs_delta = self.c['reviewed_linux_selected_filesystem_inventory_delta']
         self.assertEqual(fs_delta['path'], inventory_path)
         self.assertEqual(fs_delta['baseline_revision'], '6eb2f657e6ae90dc4db8de420353ffc042ebafad')
@@ -241,6 +271,9 @@ class WindowsNavigationContract(unittest.TestCase):
         )
         self.assertEqual(hashlib.sha256(inventory).hexdigest(), admission['current_sha256'])
         reviewed[inventory_path] = fs_delta['candidate_sha256']
+        for name, pin in self.c['reviewed_schema_bound_navigation_source_delta']['files'].items():
+            self.assertEqual(reviewed[name], pin['baseline_sha256'])
+            reviewed[name] = pin['candidate_sha256']
         consumer = json.loads((ROOT / 'contracts/forever-rustycore-navigation-consumer-contract-v1.json').read_text())
         shared_deltas = {entry['path']: entry for entry in consumer['preserved_windows_source_deltas']}
         self.assertEqual(set(shared_deltas), {'Cargo.lock', 'crates/forever-navigation/Cargo.toml'})

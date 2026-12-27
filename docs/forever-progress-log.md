@@ -6750,3 +6750,12 @@ v62 adds VMaps to v61 under the same schema rule. Run `v62-all-71619-20261226T20
 on build 71619: 16,644 files / 766,215,589 bytes in 706 s, with 69 map trees,
 2,188 tiles and 5,810 models (2 maps with an encrypted WDT, 2 without one). verify and
 verify-links pass. Navigation is the next component. See `docs/forever-product-v62.md`.
+
+### Product v63: navigation for later builds — 2026-12-26
+
+v63 builds MMaps from a sealed v62 package, without reading the client. Run
+`v63-navigation-71619-20261226T212124Z` on build 71619: 3,137 files /
+1,589,932,221 bytes in 10,623 s, with 69 map meshes and 3,067 of 3,722 candidate tiles
+written (655 empty; 2 maps with an encrypted WDT, 2 without one). verify, verify-links
+and the library reader, which checks vertical bounds, pass. RustyCore runtime acceptance
+is the next step. See `docs/forever-product-v63.md`.

@@ -51,7 +51,7 @@ Forever summary: the operator made this repository public, renamed `main` to
 target is modern WoW `1.60.1` Beta x64. Admit each build only through its own
 implemented, versioned gates; never transfer older-build acceptance to a new
 target. Exception chosen by the operator on 2026-12-26: v59 (DB2), v60 (DB2,
-GameTables, cameras), v61 (v60 plus terrain) and v62 (v61 plus collision) admit any later `wowf` 1.60.x build whose selected tables
+GameTables, cameras), v61 (v60 plus terrain), v62 (v61 plus collision) and v63 (navigation from a v62 package) admit any later `wowf` 1.60.x build whose selected tables
 all match the pinned 70862 schema. Record real acceptance per build as before. Full Rust extraction,
 complete real geometry/world resources, RustyCore runtime acceptance and the reproducible Linux distribution remain open goals.
 
