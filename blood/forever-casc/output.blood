@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (batch::output, gametables::output, cameras::output).
+/// New output folders outside the client and outside any Git checkout, and
+/// files that appear in them complete or not at all.
+namespace casc.output
+
+const O_PATH: i32 = 0x20_0000
+const O_CREATE_NEW: i32 = 0xC1
+const WRITE_FAILED: str = "output_write_failed"
+const UNSAFE: str = "unsafe_output_path"
+
+/// The stable code of what went wrong.
+pub struct Failed { pub code: str }
+
+fn failed(code: str) -> Failed { Failed { code: code.clone() } }
+
+/// A path's meaningful parts, and whether it starts at the root.
+struct Parts { root: bool, names: Vec<str> }
+
+/// A leading "." counts as a part; later ones do not.
+fn parts(path: str) -> Parts {
+    let out = Parts { root: path.starts_with("/"), names: [] }
+    let first = true
+    for p in path.split("/") {
+        if !p.is_empty() && (p != "." || (first && !out.root)) { out.names.push(p.clone()) }
+        first = false
+    }
+    out
+}
+
+/// True if the path goes up or starts at the current folder by name.
+pub fn has_dots(path: str) -> bool {
+    for p in parts(path).names { if p == "." || p == ".." { return true } }
+    false
+}
+
+/// The absolute path without links, or an error if it does not exist.
+pub fn canonical(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.open(path, O_PATH | platform.files.O_CLOEXEC, 0)?
+    defer std.os.close(move f) catch { _ => {} }
+    let raw = f.borrow().raw_fd()
+    let dir = std.os.DirFd.open_dir("/proc/self/fd")?
+    defer dir.close_quiet()
+    let b = Vec.filled<u8>(4096, 0)
+    let n = std.os.readlinkat(dir, "$raw", mut b)?
+    std.bytes.to_str(b[0..n]) ?? fail std.os.Errno { code: 84 }
+}
+
+/// `path` is `folder` or lies inside it. Both are canonical.
+pub fn within(path: str, folder: str) -> bool { folder == "/" || path == folder || path.starts_with("$folder/") }
+
+pub fn exists(path: str) -> bool needs { std.os.Libc } {
+    let f = std.os.open(path, O_PATH | platform.files.O_CLOEXEC, 0) catch { _ => return false }
+    std.os.close(move f) catch { _ => {} }
+    true
+}
+
+/// Creates `destination` with owner-only access and returns its canonical path.
+/// `strict` also refuses dots in the path and a client that is not a folder.
+pub fn create(client: str, destination: str, strict: bool) -> str needs { std.os.Libc } fails { Failed } {
+    if strict && has_dots(destination) { fail failed(UNSAFE) }
+    let real_client = canonical(client) catch { _ => fail failed("input_io") }
+    if strict {
+        let s = platform.files.look_path(real_client) catch { _ => fail failed("input_io") }
+        if !s.is_dir() { fail failed("input_io") }
+    }
+    let p = parts(destination)
+    // A bare name has no parent to check.
+    if p.names.is_empty() || (p.names.len() == 1 && !p.root) { fail failed(UNSAFE) }
+    let leaf = p.names[p.names.len() - 1]
+    let above = if p.root { "/" } else { "" }
+    for i in 0..p.names.len() - 1 { above.push("${p.names[i]}/") }
+    let parent = canonical(above) catch { _ => fail failed(UNSAFE) }
+    if leaf == ".." || leaf == "." { fail failed(UNSAFE) }
+    let target = if parent == "/" { "/$leaf" } else { "$parent/$leaf" }
+    if within(parent, real_client) || within(real_client, target) { fail failed(UNSAFE) }
+    if (try canonical("$client/Data")) is .Ok(data) { if within(parent, data) || within(data, target) { fail failed(UNSAFE) } }
+    let folder = parent.clone()
+    while true {
+        if exists("$folder/.git") { fail failed(UNSAFE) }
+        if folder == "/" { break }
+        let cut = std.num.max(folder.rfind("/") ?? 0, 1)
+        folder = folder[0..cut].clone()
+    }
+    std.os.mkdir(target, 0o700) catch { _ => fail failed("output_exists_or_unavailable") }
+    if strict { sync(parent)? }
+    target
+}
+
+pub fn sync(folder: str) needs { std.os.Libc } fails { Failed } { std.os.sync_dir(folder) catch { _ => fail failed(WRITE_FAILED) } }
+
+pub fn folder(path: str) needs { std.os.Libc } fails { Failed } { std.os.mkdir(path, 0o700) catch { _ => fail failed(WRITE_FAILED) } }
+
+/// Writes a new file under a temporary name, then links it to its own.
+pub fn publish(dir: str, name: str, bytes: [u8], durable: bool) needs { std.os.Libc } fails { Failed } {
+    write(dir, name, bytes) catch { _ => fail failed(WRITE_FAILED) }
+    if durable { sync(dir)? }
+}
+
+fn write(dir: str, name: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let pending = "$dir/$name.part"
+    let f = std.os.open(pending, O_CREATE_NEW | platform.files.O_CLOEXEC, 0o600)?
+    let done = try write_all(f, bytes)
+    std.os.close(move f) catch { _ => {} }
+    done?
+    std.os.link(pending, "$dir/$name")?
+    std.os.unlink(pending)?
+}
+
+fn write_all(f: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() { at += f.pwrite(bytes[at..], at)? }
+    std.os.sync(f)?
+}
+
+pub fn remove(path: str) needs { std.os.Libc } fails { Failed } { std.os.unlink(path) catch { _ => fail failed(WRITE_FAILED) } }
+
+/// Reads at most `max` bytes and one more, following links.
+pub fn read_prefix(path: str, max: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.open(path, platform.files.O_CLOEXEC, 0)?
+    defer std.os.close(move f) catch { _ => {} }
+    let out: Vec<u8> = []
+    let part = Vec.filled<u8>(65_536, 0)
+    while out.len() <= max {
+        let n = f.read(mut part)?
+        if n == 0 { break }
+        out.append_copy(part[0..std.num.min(n, max + 1 - out.len())].to_vec())
+    }
+    out
+}
+
+/// None if the file is longer than `max`.
+pub fn read_capped(path: str, max: u64) -> Option<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
+    let b = read_prefix(path, max)?
+    if b.len() > max { .None } else { .Some(b) }
+}
+
+/// Why a finished folder cannot be read as one.
+@derive(Copy, Eq)
+pub enum Problem { Input, UnsafePath, TooMany }
+
+pub fn check_folder(path: str) needs { std.os.Libc } fails { Problem } {
+    let i = platform.files.look_path(path) catch { _ => fail .Input }
+    if i.is_link() { fail .UnsafePath }
+    if !i.is_dir() { fail .Input }
+}
+
+/// The sorted names in a folder that may hold no links and at most `limit` names.
+pub fn names(path: str, limit: u64) -> Vec<str> needs { std.os.Libc } fails { Problem } {
+    let listed = std.os.list_dir_lossless(path) catch { _ => fail .Input }
+    if !listed.invalid.is_empty() { fail .UnsafePath }
+    let out: Vec<str> = []
+    for e in listed.entries {
+        let i = platform.files.look_path("$path/${e.name}") catch { _ => fail .Input }
+        if i.is_link() { fail .UnsafePath }
+        out.push(e.name.clone())
+    }
+    if out.len() > limit { fail .TooMany }
+    out.sort_unstable()
+    out
+}
+
+pub fn any_pending(names: [str]) -> bool {
+    for n in names { if n.ends_with(".part") { return true } }
+    false
+}
+
+/// A whole regular file of at most `max` bytes that is not a link.
+pub fn read_regular(path: str, max: u64) -> Vec<u8> needs { std.os.Libc } fails { Problem } {
+    let i = platform.files.look_path(path) catch { _ => fail .Input }
+    if i.is_link() { fail .UnsafePath }
+    if !i.is_file() || i.size() > max { fail .Input }
+    let b = read_prefix(path, max) catch { _ => fail .Input }
+    if b.len() != i.size() { fail .Input }
+    b
+}
+
+/// The client's build description, to notice an update during a run.
+pub fn build_info(client: str) -> Vec<u8> needs { std.os.Libc } fails { Failed } {
+    let read = read_capped("$client/.build.info", 262_144) catch { _ => fail failed("input_io") }
+    let .Some(b) = move read else { fail failed("read_policy_limit") }
+    b
+}
+
+/// The path itself and every folder above it that the path names.
+pub fn ancestors(path: str) -> Vec<str> {
+    let p = parts(path)
+    let out: Vec<str> = []
+    let at = ""
+    if p.root {
+        at.push("/")
+        out.push("/")
+    }
+    for i in 0..p.names.len() {
+        if i > 0 { at.push("/") }
+        at.push(p.names[i])
+        out.push(at.clone())
+    }
+    out
+}

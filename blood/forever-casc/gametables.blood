@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (gametables and its batch, catalog, manifest, verify and options modules).
+/// Extracts the client's game tables, which are tab separated text, into a new
+/// folder with a manifest, and checks such a folder again later.
+namespace casc.gametables
+
+pub const VERSION: str = "0.1.0"
+pub const PROFILE: str = "gt-catalog-70338-v1"
+pub const MAX_FILE_BYTES: u64 = 4_194_304
+const MAX_DATA_ROWS: u64 = 100_000
+const MAX_VALUES: u64 = 1_000_000
+const MAX_MANIFEST_BYTES: u64 = 65_536
+const MANIFEST_NAME: str = "forever-gt-manifest.json"
+const MARKER_NAME: str = ".rustycore-forever-gt-incomplete.json"
+/// The SHA-256 of `contracts/forever-gt-catalog-v1.json`, where these facts come from.
+const FACTS_SHA256: str = "45fbc37f023eb54d71e1e47ab2fe252fabb139a5c923e25b1f9244399c29fec4"
+
+/// `columns` is 0 for a table that is copied without reading its numbers.
+@derive(Copy, Eq)
+pub struct Table { pub file_id: u32, pub columns: u64, at: u8 }
+
+const NAMES: str = "ArtifactKnowledgeMultiplier ArtifactLevelXP BarberShopCostBase BaseMp BaseProfessionRatings BattlePetTypeDamageMod BattlePetXP CombatRatings CombatRatingsMultByILvl HonorLevel HpPerSta ItemLevelByLevel ItemLevelSquish ItemSocketCostPerLevel NPCManaCostScaler ProfessionRatings SandboxScaling SpellScaling StaminaMultByILvl xp"
+const IDS: [u32; 20] = [1582086, 1391662, 1391663, 1391664, 4494528, 1391665, 1391666, 1391669, 1391670, 1391671, 1391642, 2012881, 1726830, 1391643, 1391651, 4492239, 1391659, 1391660, 1980632, 1391661]
+const COLUMNS: [u8; 20] = [1, 2, 1, 15, 0, 0, 2, 32, 4, 0, 1, 1, 0, 1, 1, 0, 0, 24, 4, 5]
+
+pub fn Table.name(t: Table) -> str {
+    let i: u8 = 0
+    for n in NAMES.split(" ") {
+        if i == t.at { return n.clone() }
+        i += 1
+    }
+    ""
+}
+pub fn table(at: u8) -> Table { Table { file_id: IDS[at.to_u64()], columns: COLUMNS[at.to_u64()].to_u64(), at } }
+
+/// `Catalog` takes all twenty tables, the others some of the six typed ones.
+@derive(Copy, Eq)
+pub enum Selection { All, Initial, SpellValues, Catalog }
+
+pub fn Selection.name(s: Selection) -> str { match s { .All => "all", .Initial => "initial", .SpellValues => "spell-values", .Catalog => "catalog" } }
+pub fn Selection.named(t: str) -> Option<Selection> {
+    match t { "all" => .Some(.All), "initial" => .Some(.Initial), "spell-values" => .Some(.SpellValues), "catalog" => .Some(.Catalog), _ => .None }
+}
+pub fn Selection.tables(s: Selection) -> Vec<Table> {
+    let at: Vec<u8> = match s {
+        .All => [3, 10, 19, 17, 8, 18]
+        .Initial => [3, 10, 19]
+        .SpellValues => [17, 8, 18]
+        .Catalog => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    }
+    let out: Vec<Table> = []
+    for i in at { out.push(table(i)) }
+    out
+}
+fn Selection.scope(s: Selection) -> str { if s == Selection.Catalog { "pinned_gt_catalog" } else { "explicit_gt_batch" } }
+fn Selection.max_batch(s: Selection) -> u64 { if s == Selection.Catalog { 20 * MAX_FILE_BYTES } else { 6 * MAX_FILE_BYTES } }
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Utf8, Text, Header, Row, Numeric, Schema }
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "gt_policy_limit"
+        .Utf8 => "gt_invalid_utf8"
+        .Text => "gt_invalid_text"
+        .Header => "gt_header_columns"
+        .Row => "gt_row_columns"
+        .Numeric => "gt_numeric_admission"
+        .Schema => "gt_schema_unknown"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Facts { pub data_rows: u64, pub terminated_early: bool }
+
+/// `values` holds the bits of every number, row by row after a row of zeros,
+/// as the server's loader keeps them.
+pub struct Parsed { pub facts: Facts, pub values: Vec<u32> }
+
+pub fn parse(b: [u8], columns: u64) -> Parsed fails { Error } {
+    if columns == 0 || columns > 32 { fail .Schema }
+    if b.len() > MAX_FILE_BYTES { fail .Limit }
+    if !casc.valid_text(b) { fail .Utf8 }
+    for c in b { if c == 0 { fail .Text } }
+    if b.is_empty() { fail .Header }
+    let tokens: u64 = 0
+    let at = line_end(b, 0)
+    let filled = false
+    for i in 0..at + 1 {
+        if i == at || b[i] == 9 {
+            if filled { tokens += 1 }
+            filled = false
+        } else { filled = true }
+    }
+    if tokens != columns + 1 { fail .Header }
+    let values = Vec.filled<u32>(columns, 0)
+    let rows: u64 = 1
+    let early = false
+    at += 1
+    while at < b.len() {
+        let end = line_end(b, at)
+        // A carriage return ends the meaningful part of a line.
+        let stop = at
+        while stop < end && b[stop] != 13 { stop += 1 }
+        while stop > at && b[stop - 1] == 9 { stop -= 1 }
+        let count: u64 = 1
+        for i in at..stop { if b[i] == 9 { count += 1 } }
+        if count == 1 {
+            early = true
+            break
+        }
+        if count != columns + 1 { fail .Row }
+        if rows > MAX_DATA_ROWS || (rows + 1) * columns > MAX_VALUES { fail .Limit }
+        while b[at] != 9 { at += 1 }
+        for _ in 0..columns {
+            let start = at + 1
+            at = start
+            while at < stop && b[at] != 9 { at += 1 }
+            values.push(decimal_bits(b[start..at])?)
+        }
+        rows += 1
+        at = end + 1
+    }
+    Parsed { facts: Facts { data_rows: rows - 1, terminated_early: early }, values: move values }
+}
+
+fn line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != 10 { i += 1 }
+    i
+}
+
+/// A decimal number that is neither too large for an `f32` nor lost in it.
+fn decimal_bits(cell: [u8]) -> u32 fails { Error } {
+    let at: u64 = 0
+    // Rust's ASCII white space, which has no vertical tab.
+    while at < cell.len() && (cell[at] == 32 || (cell[at] >= 9 && cell[at] <= 13 && cell[at] != 11)) { at += 1 }
+    let t = cell[at..]
+    let i: u64 = 0
+    if i < t.len() && (t[i] == '+' || t[i] == '-') { i += 1 }
+    let digits: u64 = 0
+    let nonzero = false
+    let point = false
+    while i < t.len() && (casc.is_digit(t[i]) || (t[i] == '.' && !point)) {
+        if t[i] == '.' { point = true } else {
+            digits += 1
+            if t[i] != '0' { nonzero = true }
+        }
+        i += 1
+    }
+    if digits == 0 { fail .Numeric }
+    if i < t.len() && (t[i] == 'e' || t[i] == 'E') {
+        i += 1
+        if i < t.len() && (t[i] == '+' || t[i] == '-') { i += 1 }
+        let start = i
+        while i < t.len() && casc.is_digit(t[i]) { i += 1 }
+        if i == start { fail .Numeric }
+    }
+    if i != t.len() { fail .Numeric }
+    let wide = std.num.parse_f64_bytes(t) catch { _ => fail .Numeric }
+    let narrow = wide.to_f32()
+    if !std.f64.is_finite(wide) || !std.f64.is_finite(narrow.to_f64()) || (wide == 0.0 && nonzero) || (narrow == 0.0 && wide != 0.0) { fail .Numeric }
+    narrow.to_bits()
+}
+
+/// Without an error code the file is complete. `facts` is None for a copied one.
+struct Artifact { table: Table, bytes: u64 = 0, sha256: str = "", facts: Option<Facts> = .None, error: Option<str> = .None }
+
+pub struct Manifest { newer: bool, pub profile: Option<casc.acquisition.Profile>, pub build: u32, locale: casc.Locale, selection: Selection, artifacts: Vec<Artifact>, extractor_version: str }
+
+fn Manifest.complete(m: Manifest) -> bool {
+    for a in m.artifacts { if a.error.is_some() { return false } }
+    true
+}
+
+struct Inventory { files: u64, bytes: u64, sha256: str }
+
+fn Manifest.inventory(m: Manifest) -> Inventory {
+    let paths: Vec<(str, str)> = []
+    let bytes: u64 = 0
+    for a in m.artifacts {
+        if a.error.is_some() { continue }
+        bytes += a.bytes
+        let path = "gt/${a.table.name()}.txt"
+        paths.push((path.clone(), "${a.sha256}  $path\n"))
+    }
+    paths.sort_unstable()
+    let o = ""
+    for (_, line) in paths { o.push(line) }
+    Inventory { files: paths.len(), bytes, sha256: casc.hex(casc.sha256(std.bytes.of_str(o))) }
+}
+
+fn Manifest.render(m: Manifest) -> str {
+    let catalog = m.selection == Selection.Catalog
+    let i = m.inventory()
+    let rows: Vec<str> = []
+    for a in m.artifacts {
+        let name = a.table.name()
+        let mode = if !catalog { "" } else if a.table.columns == 0 { "\"validation_mode\":\"raw\"," } else { "\"validation_mode\":\"f32\"," }
+        let columns: Option<u64> = if a.table.columns == 0 { .None } else { .Some(a.table.columns) }
+        let numeric = "\"data_rows\":null,\"consumer_rows_including_zero\":null,\"terminated_early\":null"
+        if a.facts is .Some(f) { numeric = "\"data_rows\":${f.data_rows},\"consumer_rows_including_zero\":${f.data_rows + 1},\"terminated_early\":${f.terminated_early}" }
+        let state = if a.error is .Some(code) { "\"status\":\"error\",\"bytes\":null,\"sha256\":null,$numeric,\"error_code\":\"$code\"" } else { "\"status\":\"complete\",\"bytes\":${a.bytes},\"sha256\":\"${a.sha256}\",$numeric,\"error_code\":null" }
+        rows.push("{\"name\":\"$name\",\"file_id\":${a.table.file_id},\"relative_path\":\"gt/$name.txt\",$mode\"value_columns\":${casc.json.number_or_null(columns)},$state}")
+    }
+    let o = "{\"manifest_version\":1,\"scope\":\"${m.selection.scope()}\",\"status\":\"${if m.complete() { "complete" } else { "partial" }}\",\"product\":\"wow_classic_beta\",\"build\":${m.build},\"locale\":\"${m.locale.name()}\",\"extractor\":\"forever-gt-extract\",\"extractor_version\":\"${m.extractor_version}\",\"oracle_commit\":\"${casc.tables.ORACLE_COMMIT}\","
+    if catalog { o.push("\"catalog_sha256\":\"$FACTS_SHA256\",") }
+    o.push("\"plan\":\"${m.selection.name()}\",\"numeric_policy\":\"finite_decimal_f64_to_f32_v1\",")
+    if catalog { o.push("\"max_files\":20,") }
+    o.push("\"max_file_bytes\":$MAX_FILE_BYTES,\"max_batch_bytes\":${m.selection.max_batch()},\"offline\":true,\"downloaded_bytes\":0,\"paths_redacted\":true,\"full_client_extraction\":false,\"typed_loaders_executed\":false,")
+    o.push("\"artifacts\":[${std.text.join(rows, ",")}],\"integrity\":{\"file_count\":${i.files},\"total_bytes\":${i.bytes},\"inventory_sha256\":\"${i.sha256}\"}}\n")
+    casc.acquisition.versioned(o, "manifest_version", version(m.newer, m.profile, m.selection, 1), component(m.newer), m.profile)
+}
+
+fn component(newer: bool) -> Option<str> { if newer { .Some(PROFILE) } else { .None } }
+/// `base` is the first version: 1, or 2 for the full catalog.
+fn version(newer: bool, p: Option<casc.acquisition.Profile>, s: Selection, base: u32) -> u32 {
+    if newer { 4 } else if p.is_some() { 3 } else if s == Selection.Catalog { base + 1 } else { base }
+}
+
+pub fn admits(newer: bool, build: u32) -> bool { if newer { build == 70338 } else { build == 70170 || build == 70205 } }
+
+fn valid_code(t: str) -> bool {
+    for b in std.bytes.of_str(t) { if !(b >= 'a' && b <= 'z') && !casc.is_digit(b) && b != '_' { return false } }
+    !t.is_empty() && t.len() <= 80
+}
+pub fn valid_version(t: str) -> bool {
+    for b in std.bytes.of_str(t) { if !(casc.lower(b) >= 'a' && casc.lower(b) <= 'z') && !casc.is_digit(b) && b != '.' && b != '-' && b != '+' { return false } }
+    !t.is_empty() && t.len() <= 64
+}
+/// The error code of a file entry, or None if it is complete.
+pub fn entry_error(d: casc.json.Document, a: u64) -> Option<str> fails { casc.json.Bad } {
+    let status = d.text(a, "status")?
+    if status == "complete" { return .None }
+    let code = d.text(a, "error_code")?
+    if status != "error" || !valid_code(code) { fail casc.json.Bad {} }
+    .Some(move code)
+}
+
+/// Collects the facts of a manifest, then compares it with what they render to.
+fn decode(text: [u8]) -> Manifest fails { casc.json.Bad } {
+    if text.len() > MAX_MANIFEST_BYTES { fail casc.json.Bad {} }
+    let d = casc.json.parse(text, 8)?
+    let selection = Selection.named(d.text(0, "plan")?)
+    let .Some(s) = selection else { fail casc.json.Bad {} }
+    let newer = d.number(0, "manifest_version")? == 4
+    let profile: Option<casc.acquisition.Profile> = .None
+    let cap = MAX_FILE_BYTES
+    if d.get(0, "acquisition") is .Some(at) {
+        let p = casc.acquisition.Profile.decode(d, at, MAX_FILE_BYTES.to_u32())?
+        profile = .Some(p)
+        cap = p.max_file_bytes.to_u64()
+    }
+    let build = d.number(0, "build")?
+    if build > u32.MAX.to_u64() || !admits(newer, build.to_u32()) || (newer && (s != Selection.Catalog || profile.is_none())) { fail casc.json.Bad {} }
+    let .Some(locale) = casc.Locale.parse(d.text(0, "locale")?) else { fail casc.json.Bad {} }
+    let m = Manifest { newer, profile, build: build.to_u32(), locale, selection: s, artifacts: [], extractor_version: d.text(0, "extractor_version")? }
+    if !valid_version(m.extractor_version) { fail casc.json.Bad {} }
+    let items = d.items(0, "artifacts")?
+    let tables = s.tables()
+    if items.len() != tables.len() { fail casc.json.Bad {} }
+    for i in 0..items.len() {
+        let a = Artifact { table: tables[i], error: entry_error(d, items[i])? }
+        if a.error.is_none() {
+            a.bytes = d.number(items[i], "bytes")?
+            a.sha256 = d.text(items[i], "sha256")?
+            if a.bytes > cap || !casc.tables.valid_hex(a.sha256, 64) { fail casc.json.Bad {} }
+            if a.table.columns != 0 {
+                let rows = d.number(items[i], "data_rows")?
+                if rows > MAX_DATA_ROWS || (rows + 1) * a.table.columns > MAX_VALUES { fail casc.json.Bad {} }
+                a.facts = .Some(Facts { data_rows: rows, terminated_early: d.flag(items[i], "terminated_early")? })
+            }
+        }
+        m.artifacts.push(move a)
+    }
+    if m.inventory().bytes > s.max_batch() { fail casc.json.Bad {} }
+    let expected = casc.json.parse(std.bytes.of_str(m.render()), 8)?
+    if !casc.json.same(d, 0, expected, 0) { fail casc.json.Bad {} }
+    m
+}
+
+pub struct Options { pub newer: bool, pub client: str, pub output: str, pub locale: casc.Locale, pub acquisition: casc.acquisition.Selection, pub selection: Selection }
+
+pub fn options(args: [str]) -> Options fails { casc.acquisition.CliError } {
+    let shared = casc.acquisition.pairs(args, ["--client", "--output", "--locale", "--group", "--profile"])?
+    let .Some(_) = casc.acquisition.option(args, "--locale") else { fail casc.acquisition.invalid() }
+    let selection: Option<Selection> = .Some(.All)
+    if casc.acquisition.option(args, "--group") is .Some(g) { selection = Selection.named(g) }
+    let .Some(s) = selection else { fail casc.acquisition.invalid() }
+    let a = shared.finish(MAX_FILE_BYTES.to_u32())?
+    let newer = false
+    if casc.acquisition.option(args, "--profile") is .Some(p) {
+        if p != PROFILE || s != Selection.Catalog || a.profile().is_none() { fail casc.acquisition.invalid() }
+        newer = true
+    }
+    let .Some(client) = casc.acquisition.option(args, "--client") else { fail casc.acquisition.invalid() }
+    let .Some(output) = casc.acquisition.option(args, "--output") else { fail casc.acquisition.invalid() }
+    Options { newer, client: move client, output: move output, locale: casc.acquisition.locale(args)?, acquisition: a, selection: s }
+}
+
+pub struct Report { pub complete: bool, pub json: str }
+
+fn bad(code: str) -> casc.output.Failed { casc.tables.bad(code) }
+
+/// The client still has the same build.
+pub fn same_build(client: str, build: u32) needs { std.os.Libc } fails { casc.output.Failed } {
+    let now = casc.admission.admit(client, .Legacy) catch { e => fail bad(e.code()) }
+    if now != build { fail bad("client_build_changed") }
+}
+
+pub fn extract(o: Options, mut session: casc.acquisition.Session) -> Report needs { std.os.Libc } fails { casc.output.Failed } {
+    let build = session.build
+    let cap: u64 = session.profile.max_file_bytes.to_u64()
+    if cap == 0 || cap > MAX_FILE_BYTES { fail bad("gt_policy_limit") }
+    if !admits(o.newer, build) { fail bad("unsupported_client") }
+    same_build(o.client, build)?
+    let before = casc.output.build_info(o.client)?
+    let dir = casc.output.create(o.client, o.output, true)?
+    casc.output.publish(dir, MARKER_NAME, std.bytes.of_str("{\"status\":\"incomplete\",\"scope\":\"${o.selection.scope()}\"}\n"), true)?
+    casc.output.folder("$dir/gt")?
+    casc.output.sync(dir)?
+    let total: u64 = 0
+    let m = Manifest { newer: o.newer, profile: .Some(session.profile), build, locale: o.locale, selection: o.selection, artifacts: [], extractor_version: VERSION }
+    for t in o.selection.tables() {
+        same_build(o.client, build)?
+        let budget = std.num.min(cap, o.selection.max_batch() - total)
+        m.artifacts.push(one(dir, t, budget, mut total, mut session)?)
+    }
+    if casc.output.build_info(o.client)? != before { fail bad("client_metadata_changed") }
+    same_build(o.client, build)?
+    let complete = m.complete()
+    casc.output.publish(dir, MANIFEST_NAME, std.bytes.of_str(m.render()), true)?
+    if complete {
+        casc.output.remove("$dir/$MARKER_NAME")?
+        casc.output.sync(dir)?
+    }
+    let text = "{\"report_version\":1,\"scope\":\"${o.selection.scope()}\",\"status\":\"${if complete { "complete" } else { "partial" }}\",\"all_requested_files_complete\":$complete,\"build\":$build,\"locale\":\"${o.locale.name()}\",\"plan\":\"${o.selection.name()}\",\"files_requested\":${m.artifacts.len()},\"files_published\":${m.inventory().files},\"full_client_extraction\":false,\"typed_loaders_executed\":false,\"offline\":true,\"paths_redacted\":true}"
+    Report { complete, json: casc.acquisition.versioned(text, "report_version", version(o.newer, m.profile, o.selection, 1), component(o.newer), m.profile) }
+}
+
+fn one(dir: str, t: Table, budget: u64, mut total: u64, mut session: casc.acquisition.Session) -> Artifact needs { std.os.Libc } fails { casc.output.Failed } {
+    if budget == 0 { return Artifact { table: t, error: .Some("gt_policy_limit") } }
+    let bytes: Vec<u8> = match move (try session.read(t.file_id, budget)) {
+        .Ok(b) => b
+        .Err(x) => {
+            if x.is_input_changed() { fail bad(x.code()) }
+            return Artifact { table: t, error: .Some(x.code()) }
+        }
+    }
+    total += bytes.len()
+    let facts: Option<Facts> = .None
+    if t.columns != 0 {
+        match move (try parse(bytes, t.columns)) { .Ok(p) => facts = .Some(p.facts), .Err(x) => return Artifact { table: t, error: .Some(x.code()) } }
+    }
+    if (try casc.output.publish("$dir/gt", "${t.name()}.txt", bytes, true)) is .Err(x) { return Artifact { table: t, error: .Some(x.code.clone()) } }
+    Artifact { table: t, bytes: bytes.len(), sha256: casc.hex(casc.sha256(bytes)), facts }
+}
+
+/// The report of a run that failed before it could write a manifest.
+pub fn failure(o: Option<Options>, code: str) -> str {
+    let newer = false
+    let s = Selection.All
+    let p: Option<casc.acquisition.Profile> = .None
+    if o is .Some(x) {
+        newer = x.newer
+        s = x.selection
+        p = x.acquisition.profile()
+    }
+    casc.acquisition.versioned("{\"report_version\":1,\"scope\":\"${s.scope()}\",\"status\":\"error\",\"code\":\"$code\",\"offline\":true,\"paths_redacted\":true,\"full_client_extraction\":false}", "report_version", version(newer, p, s, 1), component(newer), p)
+}
+
+@derive(Copy, Eq)
+pub enum Code { Verified, Invocation, Input, Manifest, Incomplete, UnsafePath, Inventory, Numeric }
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .Verified => "verified"
+        .Invocation => "invalid_invocation"
+        .Input => "input_io"
+        .Manifest => "GT_MANIFEST_INVALID"
+        .Incomplete => "INCOMPLETE_RUN"
+        .UnsafePath => "UNSAFE_PATH"
+        .Inventory => "INVENTORY_MISMATCH"
+        .Numeric => "GT_PARSE_MISMATCH"
+    }
+}
+pub fn Code.exit(c: Code) -> u8 { match c { .Verified => 0, .Invocation | .Manifest => 2, .Input => 4, .Incomplete => 8, _ => 9 } }
+
+pub struct Verification { pub code: Code, manifest: Option<Manifest> = .None }
+
+pub fn Verification.json(v: Verification) -> str {
+    let ok = v.code == Code.Verified
+    let newer = false
+    let build: Option<u64> = .None
+    let files: u64 = 0
+    let p: Option<casc.acquisition.Profile> = .None
+    if v.manifest is .Some(m) {
+        newer = m.newer
+        build = .Some(m.build.to_u64())
+        files = m.artifacts.len()
+        p = m.profile
+    }
+    let text = "{\"report_version\":1,\"scope\":\"forever_gt_verification\",\"status\":\"${if ok { "verified" } else { "failed" }}\",\"code\":\"${v.code.name()}\",\"exit_code\":${v.code.exit()},\"build\":${casc.json.number_or_null(build)},\"artifacts_verified\":$files,\"offline\":true,\"read_only\":true,\"paths_redacted\":true,\"typed_loaders_executed\":false,\"full_client_extraction\":false}"
+    casc.acquisition.versioned(text, "report_version", version(newer, p, .All, 1), component(newer), p)
+}
+
+pub fn verify(root: str) -> Verification needs { std.os.Libc } {
+    match move (try check(root)) { .Ok(m) => Verification { code: .Verified, manifest: .Some(move m) }, .Err(code) => Verification { code } }
+}
+
+fn of(p: casc.output.Problem) -> Code { match p { .Input => .Input, .UnsafePath => .UnsafePath, .TooMany => .Inventory } }
+
+fn check(root: str) -> Manifest needs { std.os.Libc } fails { Code } {
+    if casc.output.has_dots(root) { fail .UnsafePath }
+    casc.output.check_folder(root) catch { p => fail of(p) }
+    let names = casc.output.names(root, 8) catch { p => fail of(p) }
+    if casc.json.contains(names, MARKER_NAME) || casc.output.any_pending(names) { fail .Incomplete }
+    let text = casc.output.read_regular("$root/$MANIFEST_NAME", MAX_MANIFEST_BYTES) catch { p => fail of(p) }
+    let m = decode(text) catch { _ => fail .Manifest }
+    if !m.complete() { fail .Incomplete }
+    if names.len() != 2 || names[0] != MANIFEST_NAME || names[1] != "gt" { fail .Inventory }
+    casc.output.check_folder("$root/gt") catch { p => fail of(p) }
+    let files = casc.output.names("$root/gt", if m.selection == Selection.Catalog { 22 } else { 8 }) catch { p => fail of(p) }
+    if casc.output.any_pending(files) { fail .Incomplete }
+    if files.len() != m.artifacts.len() { fail .Inventory }
+    for a in m.artifacts { if !casc.json.contains(files, "${a.table.name()}.txt") { fail .Inventory } }
+    for a in m.artifacts {
+        let b = casc.output.read_regular("$root/gt/${a.table.name()}.txt", MAX_FILE_BYTES) catch { p => fail of(p) }
+        if b.len() != a.bytes || casc.hex(casc.sha256(b)) != a.sha256 { fail .Inventory }
+        if a.table.columns != 0 {
+            let p = parse(b, a.table.columns) catch { _ => fail .Numeric }
+            if a.facts != Option.Some(p.facts) { fail .Numeric }
+        }
+    }
+    m
+}

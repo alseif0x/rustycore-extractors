@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (package and package::model).
+/// The records of an output package: its context, one receipt for each file, a
+/// seal for each component, and the manifest. Every text has one exact form.
+namespace casc.package
+
+pub const MANIFEST: str = "forever-package.json"
+pub const INCOMPLETE: str = ".forever-package-incomplete"
+const LINE: u64 = 1024
+const MAX_HEADER_BYTES: u64 = 4_194_304
+const MAX_SECTIONS: u64 = 16
+const MAX_TABLES: u64 = 1161
+const MAX_TABLE_SECTIONS: u64 = 18_576
+/// What one receipt costs in memory besides its path.
+const RECEIPT_BYTES: u64 = 72
+
+@derive(Copy, Eq)
+pub enum Error { Limit, Allocation, Context, Path, Exists, Busy, Io, Changed, Schema, Incomplete, Inventory, Digest, Component, Sealed, Unsupported, StateVersion }
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Limit => "package_limit"
+        .Allocation => "package_allocation"
+        .Context => "package_context"
+        .Path => "package_path"
+        .Exists => "package_exists"
+        .Busy => "package_busy"
+        .Io => "package_io"
+        .Changed => "package_input_changed"
+        .Schema => "package_schema"
+        .Incomplete => "package_incomplete"
+        .Inventory => "package_inventory"
+        .Digest => "package_digest"
+        .Component => "package_component"
+        .Sealed => "package_component_sealed"
+        .Unsupported => "package_platform"
+        .StateVersion => "package_state_version"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Component { Db2, GameTables, Cameras, Terrain, Collision, Navigation }
+pub const COMPONENTS: [Component; 6] = [.Db2, .GameTables, .Cameras, .Terrain, .Collision, .Navigation]
+pub fn Component.name(c: Component) -> str { match c { .Db2 => "db2", .GameTables => "gt", .Cameras => "cameras", .Terrain => "maps", .Collision => "vmaps", .Navigation => "mmaps" } }
+pub fn Component.bit(c: Component) -> u8 { match c { .Db2 => 1, .GameTables => 2, .Cameras => 4, .Terrain => 8, .Collision => 16, .Navigation => 32 } }
+pub fn Component.named(t: str) -> Component fails { Error } {
+    for c in COMPONENTS { if c.name() == t { return c } }
+    fail .Component
+}
+
+fn unhex(t: str) -> [u8; 32] fails { Error } {
+    let b = std.bytes.of_str(t)
+    let k: [u8; 32] = [0; 32]
+    if b.len() != 64 { fail .Schema }
+    for i in 0..64u64 {
+        if !is_lower_hex(b[i]) { fail .Schema }
+        k[i / 2] = (k[i / 2] << 4) | (casc.nibble(b[i]) ?? 0)
+    }
+    k
+}
+fn is_lower_hex(b: u8) -> bool { casc.is_digit(b) || (b >= 'a' && b <= 'f') }
+
+/// One short record of the package.
+fn record(t: [u8]) -> casc.json.Document fails { Error } {
+    if t.len() > LINE { fail .Limit }
+    casc.json.parse(t, 64) catch { _ => fail .Schema }
+}
+fn text(d: casc.json.Document, at: u64, name: str) -> str fails { Error } { d.text(at, name) catch { _ => fail .Schema } }
+fn number(d: casc.json.Document, at: u64, name: str) -> u64 fails { Error } { d.number(at, name) catch { _ => fail .Schema } }
+
+/// What the whole package was made from. Nothing with another context may enter it.
+@derive(Copy, Eq)
+pub struct Context { pub build: u32, pub locale: casc.Locale, pub source_sha256: [u8; 32], pub plan_sha256: [u8; 32], pub producer_sha256: [u8; 32], pub components: u8 }
+
+pub fn Context.contains(c: Context, k: Component) -> bool { c.components & k.bit() != 0 }
+
+/// Each build admits only the sets of components that were made for it.
+fn admitted(build: u32, components: u8) -> bool {
+    match build {
+        70170 | 70205 | 70338 => true
+        70374 => components == 1 || components == 8 || components == 7
+        70425 => components == 16
+        70450 => components == 16 || components == 1 || components == 17 || components == 7 || components == 8 || components == 9 || components == 25 || components == 57 || components == 32
+        70862 => components == 1
+        _ => casc.admission.is_schema_bound_build(build) && casc.admission.is_schema_bound_components(components)
+    }
+}
+
+pub fn Context.validate(c: Context) fails { Error } {
+    if c.components == 0 || c.components > 63 || !admitted(c.build, c.components) { fail .Context }
+    let none: [u8; 32] = [0; 32]
+    if c.source_sha256 == none || c.plan_sha256 == none || c.producer_sha256 == none { fail .Context }
+}
+
+pub fn Context.json(c: Context) -> str {
+    "{\"build\":${c.build},\"locale\":\"${c.locale.name()}\",\"components\":${c.components},\"source_sha256\":\"${casc.hex(c.source_sha256)}\",\"plan_sha256\":\"${casc.hex(c.plan_sha256)}\",\"producer_sha256\":\"${casc.hex(c.producer_sha256)}\"}"
+}
+fn Context.hash(c: Context) -> str { casc.hex(casc.sha256(std.bytes.of_str(c.json()))) }
+
+pub fn Context.parse(t: [u8]) -> Context fails { Error } {
+    let d = record(t)?
+    let build = number(d, 0, "build")?
+    if build > u32.MAX.to_u64() { fail .Context }
+    let .Some(locale) = casc.Locale.parse(text(d, 0, "locale")?) else { fail .Context }
+    let components = number(d, 0, "components")?
+    if components > 255 { fail .Context }
+    let c = Context {
+        build: build.to_u32(), locale, components: components.to_u8()
+        source_sha256: unhex(text(d, 0, "source_sha256")?)?, plan_sha256: unhex(text(d, 0, "plan_sha256")?)?, producer_sha256: unhex(text(d, 0, "producer_sha256")?)?
+    }
+    c.validate()?
+    if std.bytes.of_str(c.json()) != t { fail .Schema }
+    c
+}
+
+@derive(Copy, Eq)
+pub struct Limits { pub files: u64 = 262_144, pub directories: u64 = 262_144, pub file_bytes: u64 = 134_217_728, pub total_bytes: u64 = 1_099_511_627_776, pub metadata_bytes: u64 = 268_435_456, pub manifest_bytes: u64 = 100_663_296 }
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    let d = Limits {}
+    if l.files > d.files || l.directories > d.directories || l.file_bytes > d.file_bytes || l.total_bytes > d.total_bytes || l.metadata_bytes > d.metadata_bytes || l.metadata_bytes < 131_072 || l.manifest_bytes > d.manifest_bytes { fail .Limit }
+}
+
+/// One file of the package.
+@derive(Eq)
+pub struct Artifact { pub component: Component, pub path: str, pub bytes: u64, pub sha256: [u8; 32] }
+
+pub fn Artifact.json(a: Artifact) -> str { "{\"component\":\"${a.component.name()}\",\"path\":\"${a.path}\",\"bytes\":${a.bytes},\"sha256\":\"${casc.hex(a.sha256)}\"}" }
+
+fn read_artifact(d: casc.json.Document, at: u64, c: Context, l: Limits) -> Artifact fails { Error } {
+    let a = Artifact { component: Component.named(text(d, at, "component")?)?, path: text(d, at, "path")?, bytes: number(d, at, "bytes")?, sha256: unhex(text(d, at, "sha256")?)? }
+    a.validate(c, l)?
+    a
+}
+
+pub fn Artifact.parse(t: [u8], c: Context, l: Limits) -> Artifact fails { Error } {
+    let a = read_artifact(record(t)?, 0, c, l)?
+    if std.bytes.of_str(a.json()) != t { fail .Schema }
+    a
+}
+
+pub fn Artifact.validate(a: Artifact, c: Context, l: Limits) fails { Error } {
+    check_path(a.path)?
+    if !c.contains(a.component) { fail .Component }
+    let prefix = if a.component == Component.Db2 { "dbc/${c.locale.name()}/" } else { "${a.component.name()}/" }
+    if !a.path.starts_with(prefix) { fail .Path }
+    if a.bytes > l.file_bytes { fail .Limit }
+}
+
+/// Printable ASCII in parts that every file system can hold, none hidden.
+fn check_path(t: str) fails { Error } {
+    let b = std.bytes.of_str(t)
+    if b.is_empty() || b.len() > 512 { fail .Path }
+    for x in b { if x < 32 || x > 126 || x == 34 || x == 92 || x == ':' || x == '*' || x == '?' || x == '<' || x == '>' || x == '|' { fail .Path } }
+    for p in t.split("/") { if p.is_empty() || p.starts_with(".") || p.ends_with(".") || p.ends_with(" ") { fail .Path } }
+}
+
+@derive(Copy, Eq)
+pub struct Summary { pub context: Context, pub files: u64, pub bytes: u64, pub inventory_sha256: [u8; 32] }
+pub fn Summary.json(s: Summary) -> str { "{\"report_version\":1,\"scope\":\"artifact_integrity\",\"status\":\"verified\",\"context\":${s.context.json()},\"files\":${s.files},\"bytes\":${s.bytes},\"inventory_sha256\":\"${casc.hex(s.inventory_sha256)}\"}" }
+
+/// A part of a DB2 table that stays encrypted, by the name of its key.
+@derive(Eq)
+pub struct EncryptedSection { pub lookup: str, pub frame_ordinal: u32, pub decoded_size: u64 }
+@derive(Eq)
+pub struct EncryptedTable { pub path: str, pub sections: Vec<EncryptedSection> }
+
+pub fn EncryptedSection.json(s: EncryptedSection) -> str { "{\"lookup\":\"${s.lookup}\",\"frame_ordinal\":${s.frame_ordinal},\"decoded_size\":${s.decoded_size}}" }
+fn sections_json(list: [EncryptedSection]) -> str {
+    let rows: Vec<str> = []
+    for s in list { rows.push(s.json()) }
+    "[${std.text.join(rows, ",")}]"
+}
+pub fn EncryptedTable.json(t: EncryptedTable) -> str { "{\"path\":\"${t.path}\",\"sections\":${sections_json(t.sections)}}" }
+
+pub fn copy_sections(list: [EncryptedSection]) -> Vec<EncryptedSection> {
+    let out: Vec<EncryptedSection> = []
+    for s in list { out.push(EncryptedSection { lookup: s.lookup.clone(), frame_ordinal: s.frame_ordinal, decoded_size: s.decoded_size }) }
+    out
+}
+
+fn check_sections(list: [EncryptedSection], max: u64) fails { Error } {
+    if list.len() > max { fail .Schema }
+    for i in 0..list.len() {
+        list[i].check()?
+        if i > 0 && list[i - 1].frame_ordinal >= list[i].frame_ordinal { fail .Schema }
+    }
+}
+fn EncryptedSection.check(s: EncryptedSection) fails { Error } {
+    let name = std.bytes.of_str(s.lookup)
+    if name.len() != 16 { fail .Schema }
+    for b in name { if !is_lower_hex(b) { fail .Schema } }
+}
+
+fn check_table(path: str, sections: [EncryptedSection]) fails { Error } {
+    if path.contains("..") || !path.ends_with(".db2") { fail .Path }
+    check_path(path)?
+    if sections.is_empty() { fail .Schema }
+    check_sections(sections, MAX_TABLE_SECTIONS)?
+}
+
+fn check_tables(list: [EncryptedTable]) fails { Error } {
+    if list.len() > MAX_TABLES { fail .Limit }
+    let total: u64 = 0
+    for t in list {
+        check_table(t.path, t.sections)?
+        total += t.sections.len()
+        if total > MAX_TABLE_SECTIONS { fail .Limit }
+    }
+    for i in 1..list.len() { if list[i - 1].path >= list[i].path { fail .Schema } }
+}
+
+fn parse_section(d: casc.json.Document, at: u64) -> EncryptedSection fails { Error } {
+    let lookup = text(d, at, "lookup")?
+    let ordinal = number(d, at, "frame_ordinal")?
+    if ordinal > u32.MAX.to_u64() { fail .Schema }
+    let s = EncryptedSection { lookup: move lookup, frame_ordinal: ordinal.to_u32(), decoded_size: number(d, at, "decoded_size")? }
+    s.check()?
+    if d.children(at).len() != 3 { fail .Schema }
+    s
+}
+
+/// The files of a package in order, within a memory budget.
+struct Inventory { facts: Vec<Artifact>, bytes: u64, owned: u64, room: u64, limits: Limits }
+
+fn Inventory.new(l: Limits) -> Inventory { Inventory { facts: [], bytes: 0, owned: 131_072, room: 0, limits: l } }
+
+fn Inventory.push(mut v: Inventory, move a: Artifact) fails { Error } {
+    let l = v.limits
+    if v.facts.len() >= l.files { fail .Limit }
+    v.bytes += a.bytes
+    if v.bytes > l.total_bytes { fail .Limit }
+    if v.facts.len() == v.room {
+        let next = std.num.min(std.num.max(v.room + 1, v.room * 2), l.files)
+        if v.owned + a.path.len() + next * RECEIPT_BYTES > l.metadata_bytes { fail .Limit }
+        v.owned += (next - v.room) * RECEIPT_BYTES
+        v.room = next
+    }
+    v.owned += a.path.len()
+    if v.owned > l.metadata_bytes { fail .Limit }
+    v.facts.push(move a)
+}
+
+/// Sorts by path without regard to case; two names that differ only in case cannot live together.
+fn Inventory.sort(mut v: Inventory) fails { Error } {
+    v.facts.sort_unstable_by(|a, b| { folded(a.path, b.path).cmp(0) })
+    for i in 1..v.facts.len() { if !ordered(v.facts[i - 1].path, v.facts[i].path) { fail .Inventory } }
+}
+
+/// The position of the first file whose path is not before `path`.
+fn Inventory.lower_bound(v: Inventory, path: str) -> u64 {
+    let low: u64 = 0
+    let high = v.facts.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if folded(v.facts[mid].path, path) < 0 { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+fn Inventory.has(v: Inventory, path: str) -> bool {
+    let i = v.lower_bound(path)
+    i < v.facts.len() && v.facts[i].path == path
+}
+
+fn Inventory.summary(v: Inventory, c: Context) -> Summary {
+    let h = std.crypto.Sha256.new()
+    for a in v.facts { h.update(std.bytes.of_str("${a.json()}\n")) }
+    Summary { context: c, files: v.facts.len(), bytes: v.bytes, inventory_sha256: h.finish() }
+}
+
+/// Negative, zero or positive, without regard to the case of letters.
+fn folded(a: str, b: str) -> i32 {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let p = casc.lower(x[i])
+        let q = casc.lower(y[i])
+        if p != q { return if p < q { -1 } else { 1 } }
+    }
+    if x.len() == y.len() { 0 } else if x.len() < y.len() { -1 } else { 1 }
+}
+
+/// `a` comes first, and the folders that both share are spelled the same.
+fn ordered(a: str, b: str) -> bool {
+    if folded(a, b) >= 0 { return false }
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let same = true
+    for i in 0..std.num.min(x.len(), y.len()) + 1 {
+        let end_x = i == x.len() || x[i] == 47
+        let end_y = i == y.len() || y[i] == 47
+        if end_x && end_y {
+            if !same { return false }
+            if i == x.len() || i == y.len() { return true }
+        } else if end_x || end_y || casc.lower(x[i]) != casc.lower(y[i]) { return true } else if x[i] != y[i] { same = false }
+    }
+    true
+}
+
+fn receipt_name(a: Artifact) -> str { ".state/files/${casc.hex(casc.sha256(std.bytes.of_str(a.path.lower())))}.json" }
+
+fn seal(c: Context, k: Component, v: Inventory) -> str {
+    let h = std.crypto.Sha256.new()
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for a in v.facts {
+        if a.component != k { continue }
+        h.update(std.bytes.of_str("${a.json()}\n"))
+        files += 1
+        bytes += a.bytes
+    }
+    "{\"component\":\"${k.name()}\",\"context_sha256\":\"${c.hash()}\",\"files\":$files,\"bytes\":$bytes,\"inventory_sha256\":\"${casc.hex(h.finish())}\"}"
+}
+
+/// What the package says about its encrypted parts.
+struct Declared { sections: Vec<EncryptedSection>, tables: Vec<EncryptedTable> }
+
+fn header(c: Context, sections: [EncryptedSection], tables: [EncryptedTable]) -> str fails { Error } {
+    check_sections(sections, MAX_SECTIONS)?
+    check_tables(tables)?
+    let o = "{\"manifest_version\":1,\"scope\":\"artifact_integrity\",\"status\":\"complete\",\"context\":${c.json()}"
+    if !sections.is_empty() { o.push(",\"partial_encrypted_sections\":${sections_json(sections)}") }
+    if !tables.is_empty() {
+        let rows: Vec<str> = []
+        for t in tables { rows.push(t.json()) }
+        o.push(",\"partial_encrypted_tables\":[${std.text.join(rows, ",")}]")
+    }
+    o.push(",\"artifacts\":[\n")
+    o
+}
+
+/// `line` is the first line without its end.
+fn parse_header(line: [u8], c: Context) -> Declared fails { Error } {
+    if line.len() > MAX_HEADER_BYTES { fail .Limit }
+    let whole = line.to_vec()
+    whole.append_copy(b"]}".to_vec())
+    let d = casc.json.parse(whole, 64) catch { _ => fail .Schema }
+    if number(d, 0, "manifest_version")? != 1 || text(d, 0, "scope")? != "artifact_integrity" || text(d, 0, "status")? != "complete" { fail .Schema }
+    if !(d.items(0, "artifacts") catch { _ => fail .Schema }).is_empty() { fail .Schema }
+    let out = Declared { sections: [], tables: [] }
+    if d.get(0, "partial_encrypted_sections").is_some() {
+        for i in (d.items(0, "partial_encrypted_sections") catch { _ => fail .Schema }) { out.sections.push(parse_section(d, i)?) }
+    }
+    check_sections(out.sections, MAX_SECTIONS)?
+    if d.get(0, "partial_encrypted_tables").is_some() {
+        for i in (d.items(0, "partial_encrypted_tables") catch { _ => fail .Schema }) {
+            let items = d.items(i, "sections") catch { _ => fail .Schema }
+            if items.len() > MAX_TABLE_SECTIONS { fail .Limit }
+            let sections: Vec<EncryptedSection> = []
+            for s in items { sections.push(parse_section(d, s)?) }
+            let path = text(d, i, "path")?
+            check_table(path, sections)?
+            if d.children(i).len() != 2 { fail .Schema }
+            out.tables.push(EncryptedTable { path: move path, sections: move sections })
+        }
+    }
+    check_tables(out.tables)?
+    // Any other field, order or spelling differs from the one exact form.
+    let exact = header(c, out.sections, out.tables)?
+    if std.bytes.of_str(exact)[0..exact.len() - 1] != line { fail .Schema }
+    out
+}
+
+fn footer(s: Summary) -> str { "],\"file_count\":${s.files},\"total_bytes\":${s.bytes},\"inventory_sha256\":\"${casc.hex(s.inventory_sha256)}\"}\n" }
+
+/// The whole manifest, as it must stand on disk.
+fn manifest_text(c: Context, v: Inventory, sections: [EncryptedSection], tables: [EncryptedTable]) -> std.bytes.Bytes fails { Error } {
+    let o = std.bytes.Bytes.new()
+    o.push_str(header(c, sections, tables)?)
+    for i in 0..v.facts.len() { o.push_str("${v.facts[i].json()}${if i + 1 == v.facts.len() { "" } else { "," }}\n") }
+    o.push_str(footer(v.summary(c)))
+    o
+}
+fn manifest_fact(m: [u8]) -> Artifact { Artifact { component: .Db2, path: MANIFEST, bytes: m.len(), sha256: casc.sha256(m) } }

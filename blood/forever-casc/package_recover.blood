@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (package::disk::recover).
+/// Continues a package whose run was stopped at any moment. Everything is
+/// checked first; only then the leftovers of the one open step are removed.
+namespace casc.package
+
+fn transaction(c: Context, a: Artifact) -> str { "{\"transaction_version\":2,\"context_sha256\":\"${c.hash()}\",\"artifact\":${a.json()}}" }
+
+fn parse_transaction(b: [u8], c: Context, l: Limits) -> Artifact fails { Error } {
+    let d = record(b)?
+    let at = d.need(0, "artifact") catch { _ => fail .Schema }
+    let a = read_artifact(d, at, c, l)?
+    if b != std.bytes.of_str(transaction(c, a)) { fail .Context }
+    a
+}
+
+/// None if the file or one of its folders does not exist.
+fn Root.look_deep(r: Root, name: str) -> Option<platform.files.Identity> needs { std.os.Libc } fails { Error } {
+    r.guard()?
+    let (folders, leaf) = split(name)
+    let at = anchor(r.handle)
+    let depth: u64 = 0
+    // The folders must be real ones; their handles are not needed afterwards.
+    for p in folders.split("/") {
+        if folders.is_empty() { break }
+        if p.is_empty() || p == "." || p == ".." { fail .Path }
+        depth += 1
+        if depth > 16 { fail .Limit }
+        at = "$at/$p"
+        let f = open_at(at, platform.files.O_DIRECTORY) catch { e => if e.code == ENOENT { return .None } else { fail .Path } }
+        std.os.close(move f) catch { _ => {} }
+    }
+    if leaf.is_empty() || leaf == "." || leaf == ".." { fail .Path }
+    look("$at/$leaf")?
+}
+
+fn pending_name(name: str) -> str {
+    let (folder, leaf) = split(name)
+    if folder.is_empty() { ".$leaf.part" } else { "$folder/.$leaf.part" }
+}
+
+fn Root.remove(r: Root, name: str, l: Limits) needs { std.os.Libc } fails { Error } {
+    let p = r.parent(name, false, mut 0u64, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    let folder = anchor(p.borrow().raw_fd())
+    let path = "$folder/${split(name).1}"
+    let i = platform.files.look_path(path) catch { _ => fail .Changed }
+    if !i.is_file() || i.links() != 1 { fail .Path }
+    unlink(path)?
+    sync(folder)?
+    r.guard()?
+}
+
+/// Leftovers: `extra` may be there, and `cleanup` of them goes away.
+struct Leftovers { extra: Vec<Special> = [], cleanup: Vec<Special> = [] }
+
+fn Leftovers.add(mut p: Leftovers, name: str, i: platform.files.Identity, cleanup: bool) fails { Error } {
+    if p.extra.len() >= 24 { fail .Limit }
+    p.extra.push(Special { name: name.clone(), was: i })
+    if cleanup { p.cleanup.push(Special { name: name.clone(), was: i }) }
+}
+
+/// Looks at a file and its temporary name, in every state that a stop can leave.
+fn Leftovers.pair(mut p: Leftovers, r: Root, name: str, temporary: str, max: u64) -> Option<platform.files.Identity> needs { std.os.Libc } fails { Error } {
+    let done = r.look_deep(name)?
+    let part = r.look_deep(temporary)?
+    if done is .Some(a) { if !a.is_file() { fail .Path } }
+    if part is .Some(b) {
+        if !b.is_file() { fail .Path }
+        if done is .Some(a) {
+            if a.links() != 2 || a != b { fail .Path }
+            p.add(name, a, false)?
+        } else if b.links() != 1 || b.size() > max { fail .Path }
+        p.add(temporary, b, true)?
+    } else if done is .Some(a) { if a.links() != 1 { fail .Path } }
+    done
+}
+
+fn Leftovers.apply(p: Leftovers, r: Root, l: Limits) needs { std.os.Libc } fails { Error } {
+    for s in p.cleanup {
+        let f = r.parent(s.name, false, mut 0u64, l)?
+        defer std.os.close(move f) catch { _ => {} }
+        let folder = anchor(f.borrow().raw_fd())
+        let path = "$folder/${split(s.name).1}"
+        let now = platform.files.look_path(path) catch { _ => fail .Changed }
+        if now != s.was { fail .Changed }
+        unlink(path)?
+        sync(folder)?
+        r.guard()?
+    }
+}
+
+/// The files of open components, which the new run must produce again.
+fn replay_of(v: Inventory, sealed: u8) -> Vec<Replay> fails { Error } {
+    let out: Vec<Replay> = []
+    for a in v.facts { if sealed & a.component.bit() == 0 { out.push(Replay { hash: path_hash(a.path), component: a.component, seen: false }) } }
+    let left = if v.owned > v.limits.metadata_bytes { 0u64 } else { v.limits.metadata_bytes - v.owned }
+    if out.len() * REPLAY_BYTES > left { fail .Limit }
+    out.sort_unstable_by(|a, b| a.hash.cmp(b.hash))
+    out
+}
+
+fn Root.declared_in(r: Root, name: str, c: Context, l: Limits) -> Declared needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(name, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    let i = held(f, .Io)?
+    if !i.is_file() || i.size() > l.manifest_bytes { fail .Path }
+    let b = Vec.filled<u8>(std.num.min(i.size(), MAX_HEADER_BYTES + 1), 0)
+    let n = casc.store.fill(f, 0, mut b) catch { _ => fail .Io }
+    b.truncate(n)
+    let out = parse_header(b[0..line_end(b, 0, MAX_HEADER_BYTES)?], c)?
+    if held(f, .Changed)? != i { fail .Changed }
+    r.same_file(name, i, l)?
+    out
+}
+
+pub fn Run.resume(output: str, c: Context, protected: [str], l: Limits) -> Run needs { std.os.Libc } fails { Error } {
+    c.validate()?
+    l.validate()?
+    let r = Root.open(target(output, protected)?)?
+    let lock: i32 = match try r.lock(true, l) {
+        .Ok(x) => x
+        .Err(e) => {
+            shut(r.handle)
+            fail e
+        }
+    }
+    let run = Run { root: move r, lock, context: c, limits: l, dirs: 0 }
+    if (try recover(mut run)) is .Err(e) {
+        run.close()
+        fail e
+    }
+    run
+}
+
+fn recover(mut run: Run) needs { std.os.Libc } fails { Error } {
+    let l = run.limits
+    let c = run.context
+    if !run.root.has(INCOMPLETE, l)? { fail .Sealed }
+    if run.root.small(INCOMPLETE, l)? != b"incomplete\n" { fail .Incomplete }
+    if run.root.context(l)? != c { fail .Context }
+    if !run.root.has(PROTOCOL, l)? { fail .StateVersion }
+    run.root.check_protocol(c, l)?
+    run.root.still_locked(run.lock, l)?
+    let plan = Leftovers {}
+    let noted = plan.pair(run.root, TRANSACTION, pending_name(TRANSACTION), LINE)?
+    let open: Option<Artifact> = .None
+    let payload: Option<platform.files.Identity> = .None
+    let receipt: Option<platform.files.Identity> = .None
+    if noted is .Some(i) {
+        let a = parse_transaction(run.root.small(TRANSACTION, l, i.links())?, c, l)?
+        payload = plan.pair(run.root, a.path, pending_name(a.path), a.bytes)?
+        let name = receipt_name(a)
+        receipt = plan.pair(run.root, name, pending_name(name), a.json().len())?
+        if payload is .Some(p) { run.root.check(a, l, p.links())? }
+        if receipt is .Some(p) { if payload.is_none() || run.root.small(name, l, p.links())? != std.bytes.of_str(a.json()) { fail .Inventory } }
+        if payload.is_none() && run.root.look_deep(pending_name(name))?.is_some() { fail .Inventory }
+        open = .Some(move a)
+    }
+    let v = run.root.collect(c, l, plan.extra)?
+    let receipts = v.facts.len()
+    for a in v.facts {
+        let links: u64 = 1
+        if open is .Some(t) {
+            if folded(t.path, a.path) == 0 && t != a { fail .Inventory }
+            if t == a { if payload is .Some(p) { links = p.links() } }
+        }
+        run.root.check(a, l, links)?
+    }
+    if receipt.is_none() {
+        if open is .Some(a) {
+            v.push(Artifact { component: a.component, path: a.path.clone(), bytes: a.bytes, sha256: a.sha256 })?
+            v.sort()?
+        }
+    }
+    let mask: u8 = 0
+    for k in COMPONENTS {
+        let name = ".state/sealed/${k.name()}"
+        let exact = seal(c, k, v)
+        if plan.pair(run.root, name, pending_name(name), exact.len())? is .Some(i) {
+            if !c.contains(k) || run.root.small(name, l, i.links())? != std.bytes.of_str(exact) { fail .Inventory }
+            mask |= k.bit()
+        }
+        if !c.contains(k) && run.root.look_deep(pending_name(name))?.is_some() { fail .Component }
+    }
+    if open is .Some(a) { if receipt.is_none() && mask & a.component.bit() != 0 { fail .Inventory } }
+    let declared = Declared { sections: [], tables: [] }
+    let found = false
+    if run.root.has(MANIFEST, l)? {
+        declared = run.root.declared_in(MANIFEST, c, l)?
+        found = true
+    } else if run.root.has(PENDING_MANIFEST, l)? {
+        match move (try run.root.declared_in(PENDING_MANIFEST, c, l)) {
+            .Ok(d) => {
+                declared = move d
+                found = true
+            }
+            // The run stopped before the first line was complete.
+            .Err(e) => if e != Error.Schema { fail e }
+        }
+    }
+    let manifest = manifest_text(c, v, declared.sections, declared.tables)?
+    if manifest.len() > l.manifest_bytes { fail .Limit }
+    let ready = plan.pair(run.root, MANIFEST, PENDING_MANIFEST, manifest.len())?
+    if ready.is_some() || run.root.look_deep(PENDING_MANIFEST)?.is_some() {
+        if mask != c.components || open.is_some() { fail .Incomplete }
+        if ready is .Some(i) { run.root.check(manifest_fact(manifest.view_of()), manifest_limits(l), i.links())? }
+    }
+    if noted is .Some(i) { if i.links() == 1 { plan.add(TRANSACTION, i, false)? } }
+    let payloads = receipts + (if open.is_some() && receipt.is_none() && payload.is_some() { 1u64 } else { 0u64 })
+    run.dirs = run.root.scan(v, c, l, false, ready.is_some(), plan.extra, receipts, payloads)?
+    run.check_disk()?
+    run.replay = replay_of(v, mask)?
+    plan.apply(run.root, l)?
+    if open is .Some(a) {
+        if run.root.small(TRANSACTION, l)? != std.bytes.of_str(transaction(c, a)) { fail .Changed }
+        if payload.is_some() {
+            run.root.check(a, l)?
+            if receipt.is_none() { run.root.publish(receipt_name(a), std.bytes.of_str(a.json()), mut 0u64, l)? }
+            run.root.remove(TRANSACTION, l)?
+        }
+    }
+    let now = run.inventory()?
+    run.files = now.facts.len()
+    run.bytes = now.bytes
+    for a in now.facts { run.root.check(a, l)? }
+    let _ = run.root.seals(c, now, l)?
+    run.check_disk()?
+    if found {
+        run.sections = .Some(move declared.sections)
+        run.tables = move declared.tables
+    }
+}

@@ -5,8 +5,7 @@ Case: size, operation, catalog, argument, hole start, hole end, name size, name,
 """
 import random, re, struct, sys
 from pathlib import Path
-seed, count, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-R = random.Random(seed); P = struct.pack
+R = random.Random(int(sys.argv[1])); P = struct.pack
 rows = Path(__file__).resolve().parents[1].joinpath('forever-db2/catalog_rows.blood').read_text()
 sets = {n: {l.split()[0]: l.split() for l in t.strip().splitlines()} for n, t in re.findall(r'pub const (\w+): str = r#"\n(.*?)"#', rows, re.S)}
 CATALOGS = ['pinned', 70205, 70338, 70374, 70425, 70450, 70862]
@@ -139,33 +138,34 @@ allnames = [sorted(sets['PINNED'])] + [sorted(sets['WOWDBDEFS'])] * 6
 def tame(b, cat, name):
     """Small values where a projection demands a narrow range."""
     return b
-with open(path, 'wb') as f:
-    for _ in range(count):
-        op = R.choice([0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10]); cat = R.randrange(7); arg = 0
-        name = R.choice(allnames[cat]); nsec = 1; tact = False
-        if op == 1: arg = R.randrange(4)
-        elif op == 2: name = R.choice(HIGH + [name])
-        elif op == 3: name = R.choice([name, R.choice(COLLECT), R.choice(HIGH)])
-        elif op == 4: name = R.choice(COLLECT + [name]); cat = 5
-        elif op in (5, 6): cat = R.choice([0, 0, 0, cat]); name = R.choice(sorted(sets['REVIEWED'])); arg = R.choice([16, 16, 4, 1, 17]); nsec = R.choice([2, 3, 5])
-        elif op == 7: arg = R.choice([16, 16, 3]); nsec = R.choice([1, 2, 3, 6])
-        elif op == 8:
-            cat, names = R.choice([(0, SMALL), (4, SMALL[2:4]), (5, ['Map', *SMALL[2:]]), (6, SMALL[2:])]); name = R.choice(names); arg = R.randrange(3) if name == 'Map' else 0
-        elif op == 9:
-            cat = R.choice([3, 4, 5, 6]); name = R.choice(SMALL[:2]); arg = R.randrange(3) if name == 'Map' and cat >= 5 else R.randrange(2) if name == 'Map' else 0; nsec = R.randrange(5); tact = True
-        elif op == 10: cat = R.choice([5, 6]); arg = R.choice([0, 1, 2]) if cat == 6 else R.choice([0, 1]); nsec = R.randrange(5); tact = True; name = R.choice([name, 'Item', 'ItemSparse', 'SpellEffect'])
-        r = R.random()
-        if op in (3, 4) and name in COLLECT and r < .8 or op in (0, 1, 3) and r < .15 or op == 10 and r < .3: b = sparse(cat, name)
-        elif r > .95 or nsec == 0: b = empty(cat, name)
-        else: b = regular(cat, name, nsec, tact)
-        r = R.random()
-        if r < .03: b = b[:R.randrange(len(b) + 1)]
-        elif r < .12:
-            k = bytearray(b); at = R.randrange(len(k)) if R.random() < .4 else R.randrange(130, min(len(k), 400))
-            k[at] = R.choice([0, 1, 255, k[at] ^ (1 << R.randrange(8)), (k[at] + 1) & 255]); b = bytes(k)
-        elif r < .13: b += b'\0'
-        hole = (0, 0)
-        if op in (9, 10) and R.random() < .15 and b: h0 = R.randrange(len(b)); hole = (h0, min(len(b), h0 + R.randrange(1, 9)))
-        if R.random() < .01: name = 'NoSuchTable'
-        nb = name.encode()
-        f.write(P('<7I', len(b), op, cat, arg, *hole, len(nb)) + nb + b)
+if __name__ == '__main__':
+    with open(sys.argv[3], 'wb') as f:
+        for _ in range(int(sys.argv[2])):
+            op = R.choice([0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10]); cat = R.randrange(7); arg = 0
+            name = R.choice(allnames[cat]); nsec = 1; tact = False
+            if op == 1: arg = R.randrange(4)
+            elif op == 2: name = R.choice(HIGH + [name])
+            elif op == 3: name = R.choice([name, R.choice(COLLECT), R.choice(HIGH)])
+            elif op == 4: name = R.choice(COLLECT + [name]); cat = 5
+            elif op in (5, 6): cat = R.choice([0, 0, 0, cat]); name = R.choice(sorted(sets['REVIEWED'])); arg = R.choice([16, 16, 4, 1, 17]); nsec = R.choice([2, 3, 5])
+            elif op == 7: arg = R.choice([16, 16, 3]); nsec = R.choice([1, 2, 3, 6])
+            elif op == 8:
+                cat, names = R.choice([(0, SMALL), (4, SMALL[2:4]), (5, ['Map', *SMALL[2:]]), (6, SMALL[2:])]); name = R.choice(names); arg = R.randrange(3) if name == 'Map' else 0
+            elif op == 9:
+                cat = R.choice([3, 4, 5, 6]); name = R.choice(SMALL[:2]); arg = R.randrange(3) if name == 'Map' and cat >= 5 else R.randrange(2) if name == 'Map' else 0; nsec = R.randrange(5); tact = True
+            elif op == 10: cat = R.choice([5, 6]); arg = R.choice([0, 1, 2]) if cat == 6 else R.choice([0, 1]); nsec = R.randrange(5); tact = True; name = R.choice([name, 'Item', 'ItemSparse', 'SpellEffect'])
+            r = R.random()
+            if op in (3, 4) and name in COLLECT and r < .8 or op in (0, 1, 3) and r < .15 or op == 10 and r < .3: b = sparse(cat, name)
+            elif r > .95 or nsec == 0: b = empty(cat, name)
+            else: b = regular(cat, name, nsec, tact)
+            r = R.random()
+            if r < .03: b = b[:R.randrange(len(b) + 1)]
+            elif r < .12:
+                k = bytearray(b); at = R.randrange(len(k)) if R.random() < .4 else R.randrange(130, min(len(k), 400))
+                k[at] = R.choice([0, 1, 255, k[at] ^ (1 << R.randrange(8)), (k[at] + 1) & 255]); b = bytes(k)
+            elif r < .13: b += b'\0'
+            hole = (0, 0)
+            if op in (9, 10) and R.random() < .15 and b: h0 = R.randrange(len(b)); hole = (h0, min(len(b), h0 + R.randrange(1, 9)))
+            if R.random() < .01: name = 'NoSuchTable'
+            nb = name.encode()
+            f.write(P('<7I', len(b), op, cat, arg, *hole, len(nb)) + nb + b)

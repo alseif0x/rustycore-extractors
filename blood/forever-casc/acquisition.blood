@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (acquisition, acquisition::options, acquisition::profile, options).
+/// How the older component tools choose and record their way into the client.
+namespace casc.acquisition
+
+const PROFILE: str = "local-v7-ckey-root-nz-v1"
+pub const MAX_COMPONENT_BYTES: u32 = 16_777_216
+
+/// A command line failure with its exit code.
+pub struct CliError { pub code: str, pub exit: u8 }
+pub fn error(code: str, exit: u8) -> CliError { CliError { code: code.clone(), exit } }
+pub fn invalid() -> CliError { error("invalid_invocation", 2) }
+pub fn of(e: casc.Error) -> CliError { error(e.code(), e.exit_code().to_u8()) }
+
+@derive(Copy, Eq)
+pub struct Profile { pub index_layout: casc.index.Layout, pub root_layout: casc.root.Layout, pub max_file_bytes: u32 }
+
+/// `Native` was the C++ reader. It is not part of this port, as it is not part
+/// of the distributed Rust build.
+@derive(Copy, Eq)
+pub enum Selection { Native, RustLocal(Profile) }
+
+pub fn Selection.profile(s: Selection) -> Option<Profile> { match s { .Native => .None, .RustLocal(p) => .Some(p) } }
+pub fn Selection.ensure_available(s: Selection) fails { CliError } { if s == Selection.Native { fail error("backend_unavailable", 2) } }
+
+/// Collects the options shared by all component tools.
+pub struct Builder { rust_local: Option<bool> = .None, index_layout: Option<casc.index.Layout> = .None, root_layout: Option<casc.root.Layout> = .None, max_file_bytes: Option<u32> = .None }
+
+fn index_layout(v: str) -> Option<casc.index.Layout> { match v { "contiguous" => .Some(.Contiguous), "paged" => .Some(.Paged), _ => .None } }
+fn index_name(l: casc.index.Layout) -> str { match l { .Contiguous => "contiguous", .Paged => "paged" } }
+fn root_layout(v: str) -> Option<casc.root.Layout> {
+    match v {
+        "headerless-18125" => .Some(.Headerless18125)
+        "header-30080" => .Some(.Header30080)
+        "header-50893-v1" => .Some(.Header50893V1)
+        "header-50893-v2" => .Some(.Header50893V2)
+        _ => .None
+    }
+}
+fn root_name(l: casc.root.Layout) -> str {
+    match l { .Headerless18125 => "headerless-18125", .Header30080 => "header-30080", .Header50893V1 => "header-50893-v1", .Header50893V2 => "header-50893-v2" }
+}
+
+/// False if `key` is not one of the shared options.
+pub fn Builder.push(mut b: Builder, key: str, value: str) -> bool fails { CliError } {
+    match key {
+        "--backend" => {
+            if b.rust_local.is_some() || (value != "native" && value != "rust-local") { fail invalid() }
+            b.rust_local = .Some(value == "rust-local")
+        }
+        "--index-layout" => {
+            let v = index_layout(value)
+            if b.index_layout.is_some() || v.is_none() { fail invalid() }
+            b.index_layout = v
+        }
+        "--root-layout" => {
+            let v = root_layout(value)
+            if b.root_layout.is_some() || v.is_none() { fail invalid() }
+            b.root_layout = v
+        }
+        "--max-file-bytes" => {
+            let v = casc.number(std.bytes.of_str(value))
+            if b.max_file_bytes.is_some() || v.is_none() || v == Option.Some(0) { fail invalid() }
+            b.max_file_bytes = v
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn Builder.finish(b: Builder, component_cap: u32) -> Selection fails { CliError } {
+    if !(b.rust_local ?? false) {
+        if b.index_layout.is_some() || b.root_layout.is_some() || b.max_file_bytes.is_some() { fail invalid() }
+        return .Native
+    }
+    let max = b.max_file_bytes ?? component_cap
+    if component_cap == 0 || component_cap > MAX_COMPONENT_BYTES || max > component_cap { fail invalid() }
+    let .Some(index) = b.index_layout else { fail invalid() }
+    let .Some(root) = b.root_layout else { fail invalid() }
+    .RustLocal(Profile { index_layout: index, root_layout: root, max_file_bytes: max })
+}
+
+/// One option by name. Arguments are pairs of names and values.
+pub fn option(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return .Some(args[i + 1].clone()) }
+        i += 2
+    }
+    .None
+}
+
+/// Checks that arguments are pairs without empty values or repeats, and gives
+/// the shared ones to a builder.
+pub fn pairs(args: [str], allowed: [str]) -> Builder fails { CliError } {
+    if args.is_empty() || args.len() % 2 != 0 { fail invalid() }
+    let b = Builder {}
+    let i: u64 = 0
+    while i < args.len() {
+        if !b.push(args[i], args[i + 1])? {
+            if !casc.json.contains(allowed, args[i]) || args[i + 1].is_empty() { fail invalid() }
+            for j in 0..i / 2 { if args[j * 2] == args[i] { fail invalid() } }
+        }
+        i += 2
+    }
+    b
+}
+
+pub fn locale(args: [str]) -> casc.Locale fails { CliError } {
+    let .Some(name) = option(args, "--locale") else { fail invalid() }
+    let .Some(l) = casc.Locale.parse(name) else { fail error("unsupported_locale", 2) }
+    l
+}
+
+fn Profile.limits(p: Profile) -> casc.store.Limits {
+    let l = casc.store.Limits.standard()
+    l.max_decoded_file_bytes = p.max_file_bytes.to_u64()
+    l
+}
+
+pub fn Profile.render(p: Profile) -> str {
+    let l = p.limits()
+    let o = "{\"backend\":\"rust-local\",\"profile\":\"$PROFILE\",\"index_layouts\":["
+    for i in 0..16u64 { o.push("${if i == 0 { "" } else { "," }}\"${index_name(p.index_layout)}\"") }
+    o.push("],\"root_layout\":\"${root_name(p.root_layout)}\",\"offline\":true,\"complete_ckey_md5\":true,\"ekey_validation\":\"prefix9\",\"limits\":{")
+    o.push("\"resident_bytes\":${l.max_resident_bytes},\"scratch_bytes\":${l.max_scratch_bytes},\"combined_bytes\":${l.max_memory_bytes},")
+    o.push("\"build_info_bytes\":${l.max_build_info_bytes},\"build_info_rows\":${l.max_build_info_rows},\"path_bytes\":${l.max_path_bytes},")
+    o.push("\"config_bytes\":${l.config.max_bytes},\"config_lines\":${l.config.max_lines},\"config_keys\":${l.config.max_keys},")
+    o.push("\"directory_entries\":${l.max_directory_entries},\"index_files\":${l.max_index_files},\"index_bytes\":${l.index.max_bytes},")
+    o.push("\"index_entries\":${l.index.max_entries},\"index_pages\":${l.index.max_pages},\"encoding_bytes\":${l.encoding.max_bytes},")
+    o.push("\"encoding_pages\":${l.encoding.max_pages},\"encoding_page_bytes\":${l.encoding.max_page_bytes},\"encoding_espec_bytes\":${l.encoding.max_espec_bytes},")
+    o.push("\"encoding_tail_bytes\":${l.encoding.max_tail_bytes},\"encoding_entries\":${l.encoding.max_entries},\"encoding_keys\":${l.encoding.max_encoded_keys},")
+    o.push("\"root_bytes\":${l.root.max_bytes},\"root_header_bytes\":${l.root.max_header_bytes},\"root_blocks\":${l.root.max_blocks},")
+    o.push("\"root_entries\":${l.root.max_entries},\"archive_span_bytes\":${l.max_archive_span_bytes},\"file_bytes\":${l.max_decoded_file_bytes},")
+    o.push("\"candidate_attempts\":${l.max_candidate_attempts},\"blte_frames\":${l.max_blte_frames}}}")
+    o
+}
+
+/// The profile written at `at`, which must say exactly what `render` writes.
+pub fn Profile.decode(d: casc.json.Document, at: u64, component_cap: u32) -> Profile fails { casc.json.Bad } {
+    let layouts = d.items(at, "index_layouts")?
+    if layouts.is_empty() { fail casc.json.Bad {} }
+    let .Some(index) = index_layout(d.values[layouts[0]].text) else { fail casc.json.Bad {} }
+    let .Some(root) = root_layout(d.text(at, "root_layout")?) else { fail casc.json.Bad {} }
+    let max = d.number(d.need(at, "limits")?, "file_bytes")?
+    if max == 0 || max > std.num.min(component_cap, MAX_COMPONENT_BYTES).to_u64() { fail casc.json.Bad {} }
+    let p = Profile { index_layout: index, root_layout: root, max_file_bytes: max.to_u32() }
+    let expected = casc.json.parse(std.bytes.of_str(p.render()), 4)?
+    if !casc.json.same(d, at, expected, 0) { fail casc.json.Bad {} }
+    p
+}
+
+pub fn Profile.parse(t: str, component_cap: u32) -> Profile fails { casc.json.Bad } {
+    if t.len() > 8192 { fail casc.json.Bad {} }
+    Profile.decode(casc.json.parse(std.bytes.of_str(t), 4)?, 0, component_cap)?
+}
+
+/// Puts a newer version number and extra fields in place of a report's first one.
+pub fn versioned(text: str, name: str, version: u32, component: Option<str>, p: Option<Profile>) -> str {
+    let extra = ""
+    if component is .Some(c) { extra.push(",\"component_profile\":\"$c\"") }
+    if p is .Some(x) { extra.push(",\"acquisition\":${x.render()}") }
+    let comma = text.find(",") ?? 0
+    "{\"$name\":$version$extra${text[comma..]}"
+}
+
+pub struct Session { store: casc.store.LocalStore, pub build: u32, pub profile: Profile, changed: bool = false }
+
+pub fn Session.open(client: str, locale: casc.Locale, s: Selection) -> Session needs { std.os.Libc } fails { casc.Error } {
+    let .RustLocal(p) = s else { fail .BackendUnavailable }
+    let options = casc.store.Options { locale, index_layouts: [p.index_layout; 16], root_layout: p.root_layout, limits: p.limits() }
+    let store = casc.store.LocalStore.open(client, options, .None, .Legacy) catch { e => fail .LocalStore(e) }
+    let build = store.build.build
+    Session { store: move store, build, profile: p }
+}
+
+/// After the client changes, every later read fails the same way.
+pub fn Session.read(mut s: Session, id: u32, budget: u64) -> Vec<u8> needs { std.os.Libc } fails { casc.Error } {
+    if s.changed { fail .LocalStore(.InputChanged) }
+    match move (try s.store.read_file(id, casc.store.Bounds { max_decoded: budget })) {
+        .Ok(f) => {
+            let casc.store.VerifiedFile { file_data_id: _, content_key: _, bytes, candidate_attempts: _ } = move f
+            bytes
+        }
+        .Err(e) => {
+            if e == casc.store.Error.InputChanged { s.changed = true }
+            fail .LocalStore(e)
+        }
+    }
+}

@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Output packages: runs the steps of one script in a folder of its own.
+namespace casc_parity
+
+fn str_of(b: [u8]) -> str { std.bytes.to_str(b) ?? "" }
+
+fn encrypted(b: [u8]) -> Vec<casc.package.EncryptedSection> {
+    let out: Vec<casc.package.EncryptedSection> = []
+    let at: u64 = 0
+    while casc.next_line(b, mut at) is .Some(l) {
+        let v: Vec<str> = []
+        for w in str_of(l).split(" ") { v.push(w.clone()) }
+        out.push(casc.package.EncryptedSection { lookup: v[0].clone(), frame_ordinal: (std.num.parse_u64(v[1]) ?? 0).to_u32(), decoded_size: std.num.parse_u64(v[2]) ?? 0 })
+    }
+    out
+}
+
+/// Changes to the files themselves. Those that cannot be made are left out.
+fn spoil(op: str, at: str, second: [u8], dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let other = "$dir/${str_of(second)}"
+    match op {
+        "rm" => {
+            let i = try platform.files.look_path(at)
+            if i.is_ok() { std.sys.Fs.remove_tree(at)? }
+        }
+        "write" => {
+            let _ = try std.os.unlink(at)
+            fresh(at, second)
+        }
+        "new" => if (try platform.files.look_path(at)).is_err() { fresh(at, second) }
+        "flip" | "trim" | "grow" | "head" => {
+            let b = std.sys.Fs.read(at)?
+            if op == "head" {
+                fresh(other, b[0..b.len() / 2])
+                return
+            }
+            if op == "grow" { b.push(32) }
+            else if op == "trim" { b.truncate(if b.is_empty() { 0 } else { b.len() - 1 }) }
+            else if !b.is_empty() {
+                let i = b.len() - 1
+                b[i] = b[i] ^ 1
+            }
+            overwrite(at, b)?
+        }
+        "link" => { let _ = try std.os.link(at, other) }
+        "move" => { let _ = try std.os.rename(at, other) }
+        "sym" => { let _ = try std.os.symlink(str_of(second), at) }
+        "mkdir" => { let _ = try std.os.mkdir(at, 0o777) }
+        _ => std.sys.Fs.make_dir_all(at)?
+    }
+}
+
+/// Writes through an existing name, as a plain open for writing does.
+fn fresh(path: str, b: [u8]) needs { std.os.Libc } {
+    let f = std.os.open(path, 0x241 | platform.files.O_CLOEXEC, 0o666) catch { _ => return }
+    defer std.os.close(move f) catch { _ => {} }
+    let at: u64 = 0
+    while at < b.len() { at += f.pwrite(b[at..], at) catch { _ => return } }
+}
+
+struct Visitor { stop: u64, seen: u64 = 0, log: std.bytes.Bytes }
+impl casc.package.Inspector for Visitor {
+    fn admit(mut s: Self, files: [casc.package.Artifact], sections: [casc.package.EncryptedSection], tables: [casc.package.EncryptedTable]) fails { casc.package.Error } {
+        s.log.push_str("${files.len()}\n")
+        for x in sections { s.log.push_str(x.json()) }
+        s.log.push_byte(10)
+        for t in tables {
+            s.log.push_str(t.path)
+            for x in t.sections { s.log.push_str(x.json()) }
+            s.log.push_byte(10)
+        }
+    }
+    fn reads(s: Self) -> bool { true }
+    fn inspect(mut s: Self, a: casc.package.Artifact, bytes: [u8]) fails { casc.package.Error } {
+        s.log.push_str("${a.path} ${casc.sha256(bytes)[0]}\n")
+        s.seen += 1
+        if s.seen == s.stop { fail .Component }
+    }
+}
+
+/// `runs` holds the open run, if there is one.
+struct Script { dir: str, context: casc.package.Context, limits: casc.package.Limits, runs: Vec<casc.package.Run> }
+
+fn Script.close(mut s: Script) needs { std.os.Libc } {
+    for r in s.runs { r.close() }
+    s.runs = []
+}
+
+fn Script.step(mut s: Script, mut o: std.bytes.Bytes, op: str, k: u64, a: [u8], b: [u8]) needs { std.os.Libc, std.sys.Fs } fails { casc.package.Error } {
+    let out = "${s.dir}/out"
+    let kind = casc.package.COMPONENTS[k]
+    match op {
+        "create" => {
+            s.close()
+            s.runs.push(casc.package.Run.create(out, s.context, ["${s.dir}/client"], s.limits)?)
+        }
+        "resume" => {
+            s.close()
+            s.runs.push(casc.package.Run.resume(out, s.context, ["${s.dir}/client"], s.limits)?)
+        }
+        "close" => s.close()
+        "plan" => s.context.plan_sha256 = [9; 32]
+        "verify" => {
+            let i = casc.package.IntegrityOnly {}
+            o.push_u64_le(casc.sha256(std.bytes.of_str(casc.package.verify(out, .Some(s.context), s.limits, mut i)?.json()))[0].to_u64())
+        }
+        "visit" => {
+            let v = Visitor { stop: std.num.parse_u64(str_of(a)) ?? 0, log: std.bytes.Bytes.new() }
+            let r = try casc.package.verify(out, .None, s.limits, mut v)
+            o.push_bytes(v.log.view_of())
+            let _ = r?
+        }
+        "put" | "fin" | "sections" | "table" | "admit" | "sealed" | "completed" => {
+            if s.runs.is_empty() { return }
+            match op {
+                "put" => o.push_u64_le(flag(s.runs[0].put(kind, str_of(a), b)? == casc.package.Put.Written))
+                "fin" => s.runs[0].finish_component(kind)?
+                "sections" => s.runs[0].set_sections(encrypted(b))?
+                "table" => s.runs[0].set_table(str_of(a), encrypted(b))?
+                "admit" => {
+                    let names: Vec<str> = []
+                    for n in str_of(a).split("\n") { names.push(n.clone()) }
+                    s.runs[0].admit_encrypted(k == 1, names)?
+                }
+                "sealed" => s.runs[0].check_sealed(casc.package.Artifact { component: kind, path: str_of(a), bytes: b.len(), sha256: casc.sha256(b) })?
+                _ => o.push_u64_le(s.runs[0].completed()?.to_u64())
+            }
+        }
+        "finish" => if (try s.runs.pop()) is .Ok(r) { o.push_str(r.finish()?.json()) }
+        _ => spoil(op, "${s.dir}/${str_of(a)}", b, s.dir) catch { _ => {} }
+    }
+}
+
+fn package(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, std.sys.Fs } {
+    let one: [u8; 32] = [1; 32]
+    let s = Script {
+        dir: "$base/${str_of(c.b[0])}", runs: []
+        context: casc.package.Context { build: c.n[0].to_u32(), locale: .EnUs, source_sha256: one, plan_sha256: [2; 32], producer_sha256: [3; 32], components: c.n[1].to_u8() }
+        limits: casc.package.Limits { files: c.n[2], directories: c.n[3], file_bytes: c.n[4], total_bytes: c.n[5], metadata_bytes: c.n[6], manifest_bytes: c.n[7] }
+    }
+    std.sys.Fs.make_dir_all("${s.dir}/client") catch { _ => {} }
+    let i: u64 = 1
+    while i < c.b.len() {
+        let whole = str_of(c.b[i])
+        let cut = whole.find(":") ?? whole.len()
+        let op = whole[0..cut].clone()
+        let k = if cut < whole.len() { std.num.parse_u64(whole[cut + 1..]) ?? 0 } else { 0 }
+        o.push_str("$op ")
+        match try s.step(mut o, op, k, c.b[i + 1], c.b[i + 2]) { .Ok(_) => say(mut o, "ok"), .Err(e) => say(mut o, e.code()) }
+        i += 3
+    }
+    s.close()
+}

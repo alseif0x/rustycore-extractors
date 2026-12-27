@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Checks that need no Rust build. The parity packages compare far more cases.
+namespace casc.package
+
+fn context() -> Context {
+    let one: [u8; 32] = [1; 32]
+    Context { build: 70338, locale: .EnUs, source_sha256: one, plan_sha256: one, producer_sha256: one, components: 9 }
+}
+
+/// Verifies with no more than the package itself.
+priv fn checked(dir: str) -> Result<Summary, Error> needs { std.os.Libc } {
+    let i = IntegrityOnly {}
+    try verify(dir, .Some(context()), Limits {}, mut i)
+}
+
+test "a package is written once, resumed, sealed and verified" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-casc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let out = "${temp.path()}/out"
+        let run = Run.create(out, context(), [], Limits {})?
+        assert run.put(.Db2, "dbc/enUS/Map.db2", b"map")? == Put.Written
+        assert run.put(.Terrain, "maps/0000.map", b"tile")? == Put.Written
+        assert run.put(.Terrain, "maps/0000.map", b"tile")? == Put.AlreadyPresent
+        run.finish_component(.Db2)?
+        assert (try run.put(.Db2, "dbc/enUS/New.db2", b"x")) is .Err(.Sealed)
+        // One refusal ends the run; its files stay for the next one.
+        assert (try run.put(.Terrain, "maps/0001.map", b"x")) is .Err(.Incomplete)
+        run.close()
+        assert checked(out) is .Err(.Incomplete)
+        let next = Run.resume(out, context(), [], Limits {})?
+        assert next.completed()? == 1
+        assert (try next.finish_component(.Terrain)) is .Err(.Incomplete)
+        next.close()
+        let last = Run.resume(out, context(), [], Limits {})?
+        assert last.put(.Terrain, "maps/0000.map", b"tile")? == Put.AlreadyPresent
+        last.finish_component(.Terrain)?
+        let s = last.finish()?
+        assert s.files == 2 && s.bytes == 7
+        match checked(out) { .Ok(v) => { assert v == s }, .Err(_) => { assert false } }
+        std.sys.Fs.write("$out/maps/extra", b"x".to_vec())?
+        assert checked(out) is .Err(.Inventory)
+        std.sys.Fs.remove("$out/maps/extra")?
+        std.sys.Fs.write("$out/maps/0000.map", b"tilE".to_vec())?
+        assert checked(out) is .Err(.Digest)
+    }
+}
+
+test "a second writer finds the package busy" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("rce-blood-casc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let out = "${temp.path()}/out"
+        let run = Run.create(out, context(), [], Limits {})?
+        defer run.close()
+        assert (try Run.resume(out, context(), [], Limits {})) is .Err(.Busy)
+        assert (try Run.create(out, context(), [], Limits {})) is .Err(.Exists)
+        assert (try Run.create("${temp.path()}/in/out", context(), [], Limits {})) is .Err(.Path)
+        assert (try Run.create("${temp.path()}/new", context(), [temp.path()], Limits {})) is .Err(.Path)
+    }
+}
+
+test "paths stay inside their component and never differ only in case" {
+    for p in ["maps/a", "maps/a b/c.map"] { check_path(p)? }
+    for p in ["", "/a", "a/", "a//b", "a/../b", ".a", "a/.b", "a.", "a ", "a:b", "a\\b", "ñ"] { assert (try check_path(p)) is .Err(.Path) }
+    assert ordered("maps/a", "maps/B")
+    assert !ordered("maps/a", "maps/A")
+    assert !ordered("Maps/a", "maps/b")
+}
+
+test "every build has its own sets of components" {
+    for (build, components, fits) in [(70425u32, 16u8, true), (70425, 1, false), (70862, 1, true), (70862, 9, false), (71619, 15, true), (71619, 63, false), (99, 1, false)] {
+        let c = context()
+        c.build = build
+        c.components = components
+        assert (try c.validate()).is_ok() == fits
+    }
+    let exact = context().json()
+    assert Context.parse(std.bytes.of_str(exact))? == context()
+    assert (try Context.parse(std.bytes.of_str("$exact "))) is .Err(.Schema)
+}
+
+test "JSON is strict" {
+    for t in ["{\"a\":1,\"a\":1}", "01", "1.5", "[1,]", "\"\\ud800\"", "9223372036854775808", "{} x", ""] { assert (try casc.json.parse(std.bytes.of_str(t), 8)).is_err() }
+    let a = casc.json.parse(b"{\"x\":[1,-2],\"y\":\"\\u00f1\"}", 8)?
+    let b = casc.json.parse(b" { \"y\" : \"\xc3\xb1\", \"x\" : [ 1, -2 ] } ", 8)?
+    assert casc.json.same(a, 0, b, 0)
+}
+
+test "containers are checked whole" {
+    let plain = b"BLTE\0\0\0\0Nhello"
+    let l = casc.blte.Limits { max_encoded_bytes: 100, max_decoded_bytes: 100, max_frames: 4 }
+    assert casc.blte.decode(plain, 5, .Some(casc.md5(b"hello")), l, .None)? == b"hello"
+    assert (try casc.blte.decode(plain, 5, .Some(casc.md5(b"other")), l, .None)).is_err()
+    assert (try casc.blte.decode(plain, 6, .None, l, .None)).is_err()
+}
+
+test "game table numbers follow the server's loader" {
+    let p = casc.gametables.parse(b"Level\tValue\n1\t-2.5\n2\t.5e1\t\n\nignored", 1)?
+    assert p.facts.data_rows == 2 && p.facts.terminated_early
+    assert p.values == [0u32, (-2.5f32).to_bits(), (5.0f32).to_bits()]
+    for t in ["Level\tValue\n1\tx", "Level\tValue\n1\t1e39", "Level\tValue\n1\t1e-60"] { assert (try casc.gametables.parse(std.bytes.of_str(t), 1)) is .Err(.Numeric) }
+    assert (try casc.gametables.parse(b"Level\n", 1)) is .Err(.Header)
+}

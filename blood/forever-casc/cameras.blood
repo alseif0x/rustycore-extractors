@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (cameras and its batch, contract, manifest, verify and options modules).
+/// Finds every camera model that the CinematicCamera table names, extracts them
+/// unread into a new folder with a manifest, and checks such a folder again later.
+namespace casc.cameras
+
+pub const PROFILE: str = "camera-raw-70338-v1"
+pub const SOURCE_FILE_ID: u32 = 1_294_214
+const SOURCE_NAME: str = "CinematicCamera.db2"
+const SOURCE_LAYOUT: u32 = 0x8BFD_752B
+const FILE_ID_FIELD: u64 = 3
+pub const MAX_FILE_BYTES: u64 = 16_777_216
+const MAX_FILES: u64 = 4096
+const MAX_TOTAL_BYTES: u64 = 268_435_456
+const MAX_MANIFEST_BYTES: u64 = 2_097_152
+const MANIFEST_NAME: str = "forever-camera-manifest.json"
+const MARKER_NAME: str = ".rustycore-forever-camera-incomplete.json"
+
+/// The file numbers of all cameras, rising and each once.
+pub struct Plan { pub direct_records: u32, pub ids: Vec<u32> }
+
+fn bad(code: str) -> casc.output.Failed { casc.tables.bad(code) }
+
+pub fn discover(b: [u8], catalog: db2.catalog.Catalog) -> Plan fails { casc.output.Failed } {
+    if b.len() > MAX_FILE_BYTES { fail bad("camera_policy_limit") }
+    let m = db2.Metadata.parse(b) catch { e => fail bad(e.code()) }
+    let .Some(t) = db2.catalog.table(catalog, "CinematicCamera") else { fail bad("camera_source_schema") }
+    if m.header.layout_hash != SOURCE_LAYOUT { fail bad("camera_source_schema") }
+    let d = db2.read_with_direct(b, t, FILE_ID_FIELD) catch { e => fail bad(e.code()) }
+    let ids = d.direct.to_vec_cloned()
+    if ids.len() > MAX_FILES { fail bad("camera_policy_limit") }
+    Plan { direct_records: m.header.record_count, ids: move ids }
+}
+
+fn ids_hash(ids: [u32]) -> str {
+    let o = std.bytes.Bytes.new()
+    for i in ids { o.push_u32_le(i) }
+    casc.hex(casc.sha256(o.view_of()))
+}
+
+pub fn file_name(id: u32) -> str {
+    let h = casc.hex([(id >> 24).to_u8(), (id >> 16).to_u8(), (id >> 8).to_u8(), id.to_u8()])
+    "FILE${h.upper()}.xxx"
+}
+
+/// Without an error code the file is complete.
+struct File { bytes: u64 = 0, sha256: str = "", error: Option<str> = .None }
+
+fn File.of(b: [u8]) -> File { File { bytes: b.len(), sha256: casc.hex(casc.sha256(b)) } }
+fn File.failed(code: str) -> File { File { error: .Some(code.clone()) } }
+fn File.render(f: File) -> str {
+    if f.error is .Some(c) { "\"status\":\"error\",\"bytes\":null,\"sha256\":null,\"error_code\":\"$c\"" } else { "\"status\":\"complete\",\"bytes\":${f.bytes},\"sha256\":\"${f.sha256}\",\"error_code\":null" }
+}
+
+struct Discovery { records: u64, unique: u64, sha256: str }
+struct Camera { id: u32, file: File }
+pub struct Manifest { newer: bool, profile: Option<casc.acquisition.Profile>, build: u32, locale: casc.Locale, source: File, discovery: Option<Discovery>, cameras: Vec<Camera>, extractor_version: str }
+
+fn Manifest.complete(m: Manifest) -> bool {
+    for c in m.cameras { if c.file.error.is_some() { return false } }
+    m.discovery.is_some() && m.source.error.is_none()
+}
+
+fn source_path(l: casc.Locale) -> str { "dbc/${l.name()}/$SOURCE_NAME" }
+
+struct Inventory { files: u64, bytes: u64, sha256: str }
+
+fn Manifest.inventory(m: Manifest) -> Inventory {
+    let bytes: u64 = 0
+    let paths: Vec<(str, str)> = []
+    if m.source.error.is_none() {
+        bytes = m.source.bytes
+        paths.push((source_path(m.locale), m.source.sha256.clone()))
+    }
+    for c in m.cameras {
+        if c.file.error.is_some() { continue }
+        bytes += c.file.bytes
+        paths.push(("cameras/${file_name(c.id)}", c.file.sha256.clone()))
+    }
+    paths.sort_unstable()
+    let o = ""
+    for (path, hash) in paths { o.push("$hash  $path\n") }
+    Inventory { files: paths.len(), bytes, sha256: casc.hex(casc.sha256(std.bytes.of_str(o))) }
+}
+
+fn catalog_json() -> str {
+    let p = db2.catalog.Catalog.Build70338.provenance()
+    "{\"id\":\"${p.id}\",\"source_commit\":\"${p.source_commit}\",\"source_manifest_blob\":\"${p.source_blob}\",\"source_manifest_sha256\":\"${p.source_sha256}\",\"facts_sha256\":\"${p.facts_sha256}\",\"table_hash\":3268345337,\"layout_hash\":$SOURCE_LAYOUT,\"file_data_id\":$SOURCE_FILE_ID,\"physical_field\":$FILE_ID_FIELD,\"field_name\":\"FileDataID\",\"field_type\":\"u32\",\"file_field_count\":5,\"decoded_scalar_count\":7,\"external_id\":true,\"definition_path\":\"definitions/CinematicCamera.dbd\",\"definition_blob\":\"3676f4e583d5c53c4eda065db9c322f9d45921f0\",\"definition_sha256\":\"21f07cf5a2cdba30bec06895cb68e7467b58ab20cbee474f256473d2f70ca9d6\"}"
+}
+
+fn Manifest.render(m: Manifest) -> str {
+    let i = m.inventory()
+    let found = "\"direct_records\":null,\"unique_file_ids\":null,\"file_id_set_sha256\":null"
+    if m.discovery is .Some(d) { found = "\"direct_records\":${d.records},\"unique_file_ids\":${d.unique},\"file_id_set_sha256\":\"${d.sha256}\"" }
+    let rows: Vec<str> = []
+    for c in m.cameras { rows.push("{\"file_id\":${c.id},\"relative_path\":\"cameras/${file_name(c.id)}\",${c.file.render()}}") }
+    let schema = if m.newer { "\"schema_catalog\":${catalog_json()}" } else { "\"db2_metadata_sha256\":\"${db2.catalog.Catalog.Pinned.provenance().source_sha256}\"" }
+    let o = "{\"manifest_version\":1,\"scope\":\"complete_camera_files\",\"status\":\"${if m.complete() { "complete" } else { "partial" }}\",\"product\":\"wow_classic_beta\",\"build\":${m.build},\"locale\":\"${m.locale.name()}\",\"extractor\":\"forever-camera-extract\",\"extractor_version\":\"${m.extractor_version}\","
+    o.push("\"oracle_commit\":\"${casc.tables.ORACLE_COMMIT}\",$schema,\"discovery_policy\":\"direct_rows_u32_field3_v1\",\"max_source_bytes\":$MAX_FILE_BYTES,\"max_file_bytes\":$MAX_FILE_BYTES,\"max_files\":$MAX_FILES,\"max_total_bytes\":$MAX_TOTAL_BYTES,")
+    o.push("\"offline\":true,\"downloaded_bytes\":0,\"paths_redacted\":true,\"full_client_extraction\":false,\"m2_parsed\":false,\"waypoints_generated\":false,\"runtime_accepted\":false,")
+    o.push("\"source\":{\"name\":\"$SOURCE_NAME\",\"file_id\":$SOURCE_FILE_ID,\"relative_path\":\"${source_path(m.locale)}\",\"layout_hash\":$SOURCE_LAYOUT,${m.source.render()},$found},")
+    o.push("\"cameras\":[${std.text.join(rows, ",")}],\"integrity\":{\"file_count\":${i.files},\"total_bytes\":${i.bytes},\"inventory_sha256\":\"${i.sha256}\"}}\n")
+    casc.acquisition.versioned(o, "manifest_version", version(m.newer, m.profile), component(m.newer), m.profile)
+}
+
+fn component(newer: bool) -> Option<str> { if newer { .Some(PROFILE) } else { .None } }
+fn version(newer: bool, p: Option<casc.acquisition.Profile>) -> u32 { if newer { 3 } else if p.is_some() { 2 } else { 1 } }
+
+fn file(d: casc.json.Document, a: u64, max: u64) -> File fails { casc.json.Bad } {
+    let f = File { error: casc.gametables.entry_error(d, a)? }
+    if f.error.is_none() {
+        f.bytes = d.number(a, "bytes")?
+        f.sha256 = d.text(a, "sha256")?
+        if f.bytes > max || !casc.tables.valid_hex(f.sha256, 64) { fail casc.json.Bad {} }
+    }
+    f
+}
+
+/// Collects the facts of a manifest, then compares it with what they render to.
+fn decode(text: [u8]) -> Manifest fails { casc.json.Bad } {
+    if text.len() > MAX_MANIFEST_BYTES { fail casc.json.Bad {} }
+    let d = casc.json.parse(text, 8)?
+    let newer = d.number(0, "manifest_version")? == 3
+    let profile: Option<casc.acquisition.Profile> = .None
+    let cap = MAX_FILE_BYTES
+    if d.get(0, "acquisition") is .Some(at) {
+        let p = casc.acquisition.Profile.decode(d, at, MAX_FILE_BYTES.to_u32())?
+        profile = .Some(p)
+        cap = p.max_file_bytes.to_u64()
+    }
+    let build = d.number(0, "build")?
+    if build > u32.MAX.to_u64() || !casc.gametables.admits(newer, build.to_u32()) || (newer && profile.is_none()) { fail casc.json.Bad {} }
+    let .Some(locale) = casc.Locale.parse(d.text(0, "locale")?) else { fail casc.json.Bad {} }
+    let s = d.need(0, "source")?
+    let m = Manifest { newer, profile, build: build.to_u32(), locale, source: file(d, s, cap)?, discovery: .None, cameras: [], extractor_version: d.text(0, "extractor_version")? }
+    if !casc.gametables.valid_version(m.extractor_version) { fail casc.json.Bad {} }
+    let items = d.items(0, "cameras")?
+    let unique: u64 = 0
+    if m.source.error.is_none() {
+        let x = Discovery { records: d.number(s, "direct_records")?, unique: d.number(s, "unique_file_ids")?, sha256: d.text(s, "file_id_set_sha256")? }
+        unique = x.unique
+        if x.records > 100_000 || unique > MAX_FILES || unique > x.records { fail casc.json.Bad {} }
+        m.discovery = .Some(move x)
+    }
+    if items.len() != unique { fail casc.json.Bad {} }
+    let ids: Vec<u32> = []
+    for i in items {
+        let id = d.number(i, "file_id")?
+        if id > u32.MAX.to_u64() || (!ids.is_empty() && id <= ids[ids.len() - 1].to_u64()) { fail casc.json.Bad {} }
+        ids.push(id.to_u32())
+        m.cameras.push(Camera { id: id.to_u32(), file: file(d, i, cap)? })
+    }
+    if m.discovery is .Some(x) { if x.sha256 != ids_hash(ids) { fail casc.json.Bad {} } }
+    if m.inventory().bytes > MAX_TOTAL_BYTES { fail casc.json.Bad {} }
+    let expected = casc.json.parse(std.bytes.of_str(m.render()), 8)?
+    if !casc.json.same(d, 0, expected, 0) { fail casc.json.Bad {} }
+    m
+}
+
+pub struct Options { pub newer: bool, pub client: str, pub output: str, pub locale: casc.Locale, pub acquisition: casc.acquisition.Selection }
+
+pub fn options(args: [str]) -> Options fails { casc.acquisition.CliError } {
+    let shared = casc.acquisition.pairs(args, ["--client", "--output", "--locale", "--profile"])?
+    let locale = casc.acquisition.locale(args)?
+    let a = shared.finish(MAX_FILE_BYTES.to_u32())?
+    let newer = false
+    if casc.acquisition.option(args, "--profile") is .Some(p) {
+        if p != PROFILE || a.profile().is_none() { fail casc.acquisition.invalid() }
+        newer = true
+    }
+    let .Some(client) = casc.acquisition.option(args, "--client") else { fail casc.acquisition.invalid() }
+    let .Some(output) = casc.acquisition.option(args, "--output") else { fail casc.acquisition.invalid() }
+    Options { newer, client: move client, output: move output, locale, acquisition: a }
+}
+
+pub struct Report { pub complete: bool, pub json: str }
+
+pub fn extract(o: Options, mut session: casc.acquisition.Session) -> Report needs { std.os.Libc } fails { casc.output.Failed } {
+    let build = session.build
+    let cap: u64 = session.profile.max_file_bytes.to_u64()
+    if cap == 0 || cap > MAX_FILE_BYTES { fail bad("camera_policy_limit") }
+    if !casc.gametables.admits(o.newer, build) { fail bad("unsupported_client") }
+    casc.gametables.same_build(o.client, build)?
+    let before = casc.output.build_info(o.client)?
+    let dir = casc.output.create(o.client, o.output, true)?
+    casc.output.publish(dir, MARKER_NAME, b"{\"status\":\"incomplete\",\"scope\":\"complete_camera_files\"}\n", true)?
+    casc.output.folder("$dir/cameras")?
+    casc.output.folder("$dir/dbc")?
+    casc.output.folder("$dir/dbc/${o.locale.name()}")?
+    casc.output.sync("$dir/dbc")?
+    casc.output.sync(dir)?
+    casc.gametables.same_build(o.client, build)?
+    let m = Manifest { newer: o.newer, profile: .Some(session.profile), build, locale: o.locale, source: File {}, discovery: .None, cameras: [], extractor_version: casc.tables.VERSION }
+    let total: u64 = 0
+    let ids: Vec<u32> = []
+    match move (try session.read(SOURCE_FILE_ID, cap)) {
+        .Err(x) => {
+            if x.is_input_changed() { fail bad(x.code()) }
+            m.source = File.failed(x.code())
+        }
+        .Ok(b) => {
+            total = b.len()
+            match move (try discover(b, if o.newer { .Build70338 } else { .Pinned })) {
+                .Err(x) => m.source = File.failed(x.code)
+                .Ok(p) => {
+                    if (try casc.output.publish("$dir/dbc/${o.locale.name()}", SOURCE_NAME, b, true)) is .Err(x) { m.source = File.failed(x.code) }
+                    else {
+                        m.source = File.of(b)
+                        m.discovery = .Some(Discovery { records: p.direct_records.to_u64(), unique: p.ids.len(), sha256: ids_hash(p.ids) })
+                        ids = p.ids.clone()
+                    }
+                }
+            }
+        }
+    }
+    for id in ids {
+        casc.gametables.same_build(o.client, build)?
+        let budget = std.num.min(MAX_TOTAL_BYTES - total, cap)
+        m.cameras.push(Camera { id, file: one(dir, id, budget, mut total, mut session)? })
+    }
+    if casc.output.build_info(o.client)? != before { fail bad("client_metadata_changed") }
+    casc.gametables.same_build(o.client, build)?
+    let complete = m.complete()
+    let text = m.render()
+    if text.len() > MAX_MANIFEST_BYTES { fail bad("camera_policy_limit") }
+    casc.output.publish(dir, MANIFEST_NAME, std.bytes.of_str(text), true)?
+    if complete {
+        casc.output.remove("$dir/$MARKER_NAME")?
+        casc.output.sync(dir)?
+    }
+    let found: Option<u64> = if m.discovery.is_some() { .Some(ids.len()) } else { .None }
+    let json = "{\"report_version\":1,\"scope\":\"complete_camera_files\",\"status\":\"${if complete { "complete" } else { "partial" }}\",\"all_requested_files_complete\":$complete,\"build\":$build,\"locale\":\"${o.locale.name()}\",\"discovered_camera_files\":${casc.json.number_or_null(found)},\"files_published_including_source\":${m.inventory().files},\"offline\":true,\"paths_redacted\":true,\"full_client_extraction\":false,\"m2_parsed\":false,\"waypoints_generated\":false,\"runtime_accepted\":false}"
+    Report { complete, json: casc.acquisition.versioned(json, "report_version", version(o.newer, m.profile), component(o.newer), m.profile) }
+}
+
+fn one(dir: str, id: u32, budget: u64, mut total: u64, mut session: casc.acquisition.Session) -> File needs { std.os.Libc } fails { casc.output.Failed } {
+    if budget == 0 { return File.failed("camera_policy_limit") }
+    match move (try session.read(id, budget)) {
+        .Err(x) => {
+            if x.is_input_changed() { fail bad(x.code()) }
+            File.failed(x.code())
+        }
+        .Ok(b) => {
+            total += b.len()
+            if (try casc.output.publish("$dir/cameras", file_name(id), b, true)) is .Err(x) { File.failed(x.code) } else { File.of(b) }
+        }
+    }
+}
+
+/// The report of a run that failed before it could write a manifest.
+pub fn failure(o: Option<Options>, code: str) -> str {
+    let newer = false
+    let p: Option<casc.acquisition.Profile> = .None
+    if o is .Some(x) {
+        newer = x.newer
+        p = x.acquisition.profile()
+    }
+    casc.acquisition.versioned("{\"report_version\":1,\"scope\":\"complete_camera_files\",\"status\":\"error\",\"code\":\"$code\",\"offline\":true,\"paths_redacted\":true,\"full_client_extraction\":false,\"m2_parsed\":false,\"waypoints_generated\":false,\"runtime_accepted\":false}", "report_version", version(newer, p), component(newer), p)
+}
+
+@derive(Copy, Eq)
+pub enum Code { Verified, Invocation, Input, Manifest, Incomplete, UnsafePath, Inventory, Discovery }
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .Verified => "verified"
+        .Invocation => "invalid_invocation"
+        .Input => "input_io"
+        .Manifest => "CAMERA_MANIFEST_INVALID"
+        .Incomplete => "INCOMPLETE_RUN"
+        .UnsafePath => "UNSAFE_PATH"
+        .Inventory => "INVENTORY_MISMATCH"
+        .Discovery => "CAMERA_DISCOVERY_MISMATCH"
+    }
+}
+pub fn Code.exit(c: Code) -> u8 { match c { .Verified => 0, .Invocation | .Manifest => 2, .Input => 4, .Incomplete => 8, _ => 9 } }
+
+pub struct Verification { pub code: Code, manifest: Option<Manifest> = .None }
+
+pub fn Verification.json(v: Verification) -> str {
+    let newer = false
+    let build: Option<u64> = .None
+    let files: u64 = 0
+    let p: Option<casc.acquisition.Profile> = .None
+    if v.manifest is .Some(m) {
+        newer = m.newer
+        build = .Some(m.build.to_u64())
+        files = m.cameras.len()
+        p = m.profile
+    }
+    let text = "{\"report_version\":1,\"scope\":\"forever_camera_verification\",\"status\":\"${if v.code == Code.Verified { "verified" } else { "failed" }}\",\"code\":\"${v.code.name()}\",\"exit_code\":${v.code.exit()},\"build\":${casc.json.number_or_null(build)},\"cameras_verified\":$files,\"offline\":true,\"read_only\":true,\"paths_redacted\":true,\"full_client_extraction\":false,\"m2_parsed\":false,\"waypoints_generated\":false,\"runtime_accepted\":false}"
+    casc.acquisition.versioned(text, "report_version", version(newer, p), component(newer), p)
+}
+
+pub fn verify(root: str) -> Verification needs { std.os.Libc } {
+    match move (try check(root)) { .Ok(m) => Verification { code: .Verified, manifest: .Some(move m) }, .Err(code) => Verification { code } }
+}
+
+fn of(p: casc.output.Problem) -> Code { match p { .Input => .Input, .UnsafePath => .UnsafePath, .TooMany => .Inventory } }
+
+/// The names in a real folder, none of them half written.
+fn listing(path: str, limit: u64) -> Vec<str> needs { std.os.Libc } fails { Code } {
+    casc.output.check_folder(path) catch { p => fail of(p) }
+    let names = casc.output.names(path, limit) catch { p => fail of(p) }
+    if casc.output.any_pending(names) { fail .Incomplete }
+    names
+}
+
+fn matching(path: str, f: File) -> Vec<u8> needs { std.os.Libc } fails { Code } {
+    let b = casc.output.read_regular(path, MAX_FILE_BYTES) catch { p => fail of(p) }
+    if b.len() != f.bytes || casc.hex(casc.sha256(b)) != f.sha256 { fail .Inventory }
+    b
+}
+
+fn check(root: str) -> Manifest needs { std.os.Libc } fails { Code } {
+    if casc.output.has_dots(root) { fail .UnsafePath }
+    for a in casc.output.ancestors(root) {
+        let i = platform.files.look_path(a) catch { _ => fail .Input }
+        if i.is_link() { fail .UnsafePath }
+    }
+    let names = listing(root, 6)?
+    if casc.json.contains(names, MARKER_NAME) { fail .Incomplete }
+    let text = casc.output.read_regular("$root/$MANIFEST_NAME", MAX_MANIFEST_BYTES) catch { p => fail of(p) }
+    let m = decode(text) catch { _ => fail .Manifest }
+    if !m.complete() { fail .Incomplete }
+    if names.len() != 3 || names[0] != "cameras" || names[1] != "dbc" || names[2] != MANIFEST_NAME { fail .Inventory }
+    let locales = listing("$root/dbc", 3)?
+    if locales.len() != 1 || locales[0] != m.locale.name() { fail .Inventory }
+    let sources = listing("$root/dbc/${m.locale.name()}", 3)?
+    if sources.len() != 1 || sources[0] != SOURCE_NAME { fail .Inventory }
+    let source = matching("$root/${source_path(m.locale)}", m.source)?
+    let plan = discover(source, if m.newer { .Build70338 } else { .Pinned }) catch { _ => fail .Discovery }
+    let .Some(d) = m.discovery else { fail .Discovery }
+    if d.records != plan.direct_records.to_u64() || d.unique != plan.ids.len() || d.sha256 != ids_hash(plan.ids) { fail .Discovery }
+    let files = listing("$root/cameras", MAX_FILES + 2)?
+    if files.len() != plan.ids.len() { fail .Inventory }
+    for i in 0..files.len() { if files[i] != file_name(plan.ids[i]) { fail .Inventory } }
+    for c in m.cameras { let _ = matching("$root/cameras/${file_name(c.id)}", c.file)? }
+    m
+}

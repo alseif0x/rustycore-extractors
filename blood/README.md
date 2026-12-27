@@ -14,7 +14,7 @@ a new comparison run.
 | `forever-db2` | `forever-db2`, `db2-inspect` | ported; synthetic comparison identical |
 | `forever-platform` | `forever-platform` | Linux part ported and tested; Windows is deferred |
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
-| `forever-casc` | | pending |
+| `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras and packages ported, synthetic comparison identical; terrain and collision sources pending |
 | `forever-navigation` | | pending |
 | `forever-extractor` | | pending |
 

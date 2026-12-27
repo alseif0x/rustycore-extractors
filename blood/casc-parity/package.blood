@@ -3,7 +3,7 @@ Package {
     name: "casc-parity"
     src: "."
     entry: "casc_parity.main"
-    caps: [.Fs, .Env]
+    caps: [.Fs, .Env, .Clock]
     ffi: Ffi { symbols: [] }
-    deps: [Dep { name: "forever-casc", caps: [.Fs], allow_ffi: true }]
+    deps: [Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }]
 }

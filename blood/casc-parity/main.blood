@@ -215,6 +215,7 @@ fn run(mut o: std.bytes.Bytes, c: Case, base: str) needs { std.os.Libc, std.sys.
         5 => root(mut o, c)?
         6 => record(mut o, c)?
         8 => client(mut o, c, base)?
+        9 => package(mut o, c, base)
         _ => {
             for t in c.b {
                 match try casc.names.hash_name(t, c.n[0]) {

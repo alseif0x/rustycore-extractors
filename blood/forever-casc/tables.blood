@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (batch, manifest, verify).
+/// Extracts a list of DB2 tables into a new folder with a manifest, and checks
+/// such a folder again later.
+namespace casc.tables
+
+pub const VERSION: str = "0.1.0"
+pub const ORACLE_COMMIT: str = "02245dcd245e7433e524577656177723d3e4992e"
+pub const MAX_FILES: u64 = 256
+pub const MAX_FILE_BYTES: u32 = 16_777_216
+pub const MAX_BATCH_BYTES: u64 = 268_435_456
+const MAX_MANIFEST_BYTES: u64 = 4_194_304
+const MANIFEST_NAME: str = "forever-manifest.json"
+const MARKER_NAME: str = ".rustycore-forever-incomplete.json"
+
+pub struct Entry { pub name: str, pub id: u32 }
+
+pub struct Plan { pub entries: Vec<Entry>, explicit: bool, manifest_sha256: Option<str>, pub catalog: Option<db2.catalog.Catalog> }
+
+/// The two character tables, read when no list is given.
+pub fn Plan.character_tables() -> Plan {
+    let out = Plan { entries: [], explicit: false, manifest_sha256: .None, catalog: .None }
+    for name in ["ChrClasses", "ChrRaces"] {
+        if db2.catalog.reviewed(name) is .Some(t) { out.entries.push(Entry { name: name.clone(), id: t.file_data_id }) }
+    }
+    out
+}
+
+/// A letter, then letters, digits and underscores; at most 80.
+pub fn valid_name(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.is_empty() || b.len() > 80 || !is_letter(b[0]) { return false }
+    for c in b { if !is_letter(c) && !casc.is_digit(c) && c != '_' { return false } }
+    true
+}
+fn is_letter(b: u8) -> bool { casc.lower(b) >= 'a' && casc.lower(b) <= 'z' }
+
+/// Lines of a table name, a tab and a file number.
+pub fn Plan.parse(input: [u8], catalog: Option<db2.catalog.Catalog>) -> Plan fails { casc.output.Failed } {
+    if input.len() > 65_536 { fail bad("manifest_policy_limit") }
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    while Option.Some(input) != Option.None {
+        let .Some(line) = casc.next_line(input, mut at) else { break }
+        let tab: u64 = 0
+        while tab < line.len() && line[tab] != 9 { tab += 1 }
+        if tab == line.len() { fail bad("invalid_manifest") }
+        let name = std.bytes.to_str(line[0..tab]) ?? ""
+        let .Some(id) = casc.number(line[tab + 1..]) else { fail bad("invalid_manifest") }
+        if !valid_name(name) || id == 0 || id == u32.MAX { fail bad("invalid_manifest") }
+        for e in entries { if e.id == id || casc.same_ignoring_case(std.bytes.of_str(e.name), line[0..tab]) { fail bad("invalid_manifest") } }
+        if db2.catalog.reviewed(name) is .Some(t) { if t.file_data_id != id { fail bad("invalid_manifest") } }
+        entries.push(Entry { name: move name, id })
+        if entries.len() > MAX_FILES { fail bad("manifest_policy_limit") }
+    }
+    if entries.is_empty() { fail bad("invalid_manifest") }
+    if catalog is .Some(c) {
+        for e in entries {
+            let .Some(t) = db2.catalog.table(c, e.name) else { fail bad("invalid_manifest") }
+            if t.file_data_id != e.id { fail bad("invalid_manifest") }
+        }
+    }
+    Plan { entries: move entries, explicit: true, manifest_sha256: .Some(casc.hex(casc.sha256(input))), catalog }
+}
+
+pub fn bad(code: str) -> casc.output.Failed { casc.output.Failed { code: code.clone() } }
+
+fn schema(name: str, catalog: Option<db2.catalog.Catalog>) -> Option<db2.catalog.Table> {
+    if catalog is .Some(c) { db2.catalog.table(c, name) } else { db2.catalog.reviewed(name) }
+}
+
+/// What is known about one requested table. Without an error code it is complete.
+struct Fact {
+    name: str, id: u32, table_hash: u32 = 0, layout_hash: u32 = 0, meta_index_field: i32 = 0, field_count: u32 = 1
+    bytes: u64 = 0, sha256: str, declared_records: u32 = 0, schema_validated: bool = false, decoded_rows: Option<u64> = .None
+    /// The header was read, so its facts belong in the report even after an error.
+    known: bool = false
+    error: Option<str> = .None
+}
+
+fn Fact.report(f: Fact) -> str {
+    let start = "{\"name\":\"${f.name}\",\"file_id\":${f.id},\"status\":"
+    let facts = "\"bytes\":${f.bytes},\"declared_records\":${f.declared_records},\"table_schema_validated\":${f.schema_validated}"
+    if f.error is .Some(code) { return if f.known { "$start\"error\",\"code\":\"$code\",$facts}" } else { "$start\"error\",\"code\":\"$code\"}" } }
+    "$start\"complete\",$facts,\"record_data_decoded\":${f.decoded_rows.is_some()},\"decoded_rows\":${casc.json.number_or_null(f.decoded_rows)}}"
+}
+
+fn Fact.artifact(f: Fact) -> str {
+    let start = "{\"name\":\"${f.name}\",\"file_id\":${f.id},\"relative_path\":\"${f.name}.db2\",\"status\":"
+    let state = if f.error is .Some(code) { "\"error\",\"code\":\"$code\"" } else { "\"complete\"" }
+    "$start$state,\"bytes\":${f.bytes},\"sha256\":\"${f.sha256}\",\"declared_records\":${f.declared_records},\"table_schema_validated\":${f.schema_validated},\"record_data_decoded\":${f.decoded_rows.is_some()},\"decoded_rows\":${casc.json.number_or_null(f.decoded_rows)}}"
+}
+
+pub struct Report { pub complete: bool, pub json: str }
+
+/// Reads, checks and publishes every table. A table that fails is reported and
+/// the others go on; a client that changes ends the run.
+pub fn extract(plan: Plan, client: str, destination: str, locale: casc.Locale, mut session: casc.acquisition.Session) -> Report needs { std.os.Libc, std.sys.Clock } fails { casc.output.Failed } {
+    let build = session.build
+    if build != 70170 && build != 70205 && build != 70338 { fail bad("unsupported_client") }
+    if (plan.catalog == Option.Some(db2.catalog.Catalog.Build70205) && build != 70205) || (plan.catalog == Option.Some(db2.catalog.Catalog.Build70338) && build != 70338) { fail bad("unsupported_client") }
+    let profile = session.profile.render()
+    let max_file: u64 = session.profile.max_file_bytes.to_u64()
+    if max_file == 0 || max_file > MAX_FILE_BYTES.to_u64() { fail bad("read_policy_limit") }
+    let dir = casc.output.create(client, destination, false)?
+    casc.output.publish(dir, MARKER_NAME, std.bytes.of_str("{\"manifest_version\":4,\"status\":\"incomplete\",\"acquisition\":$profile,\"paths_redacted\":true}"), false)?
+    let started = now()
+    let total: u64 = 0
+    let facts: Vec<Fact> = []
+    let complete = true
+    for e in plan.entries {
+        let budget = std.num.min(MAX_BATCH_BYTES - total, max_file)
+        let f = one(dir, e, schema(e.name, plan.catalog), budget, mut total, mut session)?
+        if f.error.is_some() { complete = false }
+        facts.push(move f)
+    }
+    let selection = if plan.catalog.is_some() { "catalog" } else { "reviewed" }
+    let scope = if plan.catalog.is_some() { "explicit_db2_catalog_batch" } else { "explicit_db2_batch" }
+    let named = if plan.catalog is .Some(c) { ",\"schema_catalog\":\"${c.id()}\"" } else { "" }
+    let rows: Vec<str> = []
+    for f in facts { rows.push(f.report()) }
+    let json = "{\"report_version\":2,\"scope\":\"$scope\"$named,\"schema_selection\":\"$selection\",\"acquisition\":$profile,\"status\":\"${if complete { "success" } else { "incomplete" }}\",\"build\":$build,\"locale\":\"${locale.name()}\",\"offline\":true,\"paths_redacted\":true,\"all_requested_files_complete\":$complete,\"full_client_extraction\":false,\"files\":[${std.text.join(rows, ",")}]}"
+    let manifest = render(plan, facts, build, locale, session.profile, started, now())
+    casc.output.publish(dir, "report.json", std.bytes.of_str(json), false)?
+    casc.output.publish(dir, MANIFEST_NAME, std.bytes.of_str(manifest), false)?
+    if complete { casc.output.remove("$dir/$MARKER_NAME")? }
+    Report { complete, json: move json }
+}
+
+fn one(dir: str, e: Entry, table: Option<db2.catalog.Table>, budget: u64, mut total: u64, mut session: casc.acquisition.Session) -> Fact needs { std.os.Libc } fails { casc.output.Failed } {
+    let f = Fact { name: e.name.clone(), id: e.id, sha256: casc.hex(casc.sha256(b"")) }
+    if budget == 0 {
+        f.error = .Some("batch_policy_limit")
+        return f
+    }
+    let bytes: Vec<u8> = match move (try session.read(e.id, budget)) {
+        .Ok(b) => b
+        .Err(x) => {
+            if x.is_input_changed() { fail bad(x.code()) }
+            f.error = .Some(x.code())
+            return f
+        }
+    }
+    total += bytes.len()
+    let header: db2.Header = match move (try db2.Metadata.parse(bytes)) {
+        .Ok(m) => m.header
+        .Err(x) => {
+            f.error = .Some(x.code())
+            return f
+        }
+    }
+    f.table_hash = header.table_hash
+    f.layout_hash = header.layout_hash
+    f.field_count = header.field_count
+    if table is .Some(t) {
+        f.meta_index_field = t.index
+        match try db2.read(bytes, t) {
+            .Ok(d) => f.decoded_rows = .Some(d.rows.len())
+            .Err(x) => {
+                f.known = true
+                f.bytes = bytes.len()
+                f.declared_records = header.record_count
+                f.schema_validated = t.matches(header)
+                f.error = .Some(x.code())
+                return f
+            }
+        }
+        f.schema_validated = t.matches(header)
+    }
+    if (try casc.output.publish(dir, "${e.name}.db2", bytes, false)) is .Err(x) {
+        f.decoded_rows = .None
+        f.schema_validated = false
+        f.error = .Some(x.code.clone())
+        return f
+    }
+    f.known = true
+    f.bytes = bytes.len()
+    f.declared_records = header.record_count
+    f.sha256 = casc.hex(casc.sha256(bytes))
+    f
+}
+
+fn render(plan: Plan, facts: [Fact], build: u32, locale: casc.Locale, profile: casc.acquisition.Profile, started: str, completed: str) -> str {
+    let codes: Vec<str> = []
+    let tables: Vec<str> = []
+    let artifacts: Vec<str> = []
+    let lines: Vec<str> = []
+    let total: u64 = 0
+    for f in facts {
+        tables.push("{\"name\":\"${f.name}\",\"file_id\":${f.id},\"table_hash\":${f.table_hash},\"layout_hash\":${f.layout_hash},\"meta_index_field\":${f.meta_index_field},\"field_count\":${f.field_count}}")
+        artifacts.push(f.artifact())
+        if f.error is .Some(c) { codes.push(c.clone()) }
+        else {
+            total += f.bytes
+            lines.push("${f.sha256}  ${f.name}.db2")
+        }
+    }
+    let count = lines.len()
+    lines.sort_unstable()
+    let o = "{\"manifest_version\":4,\"status\":\"${if codes.is_empty() { "complete" } else { "failed" }}\""
+    if !codes.is_empty() { o.push(",\"reason\":\"${codes.len()} of ${facts.len()} requested tables failed: ${std.text.join(codes, ",")}\"") }
+    o.push(",\"compatibility\":{\"support\":\"admitted\",\"target_build\":$build},\"client\":{\"product\":\"wow_classic_beta\",\"version\":\"1.60.1.$build\",\"build\":$build,\"locale\":\"${locale.name()}\"}")
+    o.push(",\"extractor\":{\"name\":\"forever-db2-extract\",\"version\":\"$VERSION\",\"implementation\":\"rust\",\"compatibility_oracle_commit\":\"$ORACLE_COMMIT\"}")
+    let selector = ""
+    if plan.catalog is .Some(c) {
+        let p = c.provenance()
+        o.push(",\"scope\":\"explicit_db2_catalog_batch\",\"schema_catalog\":{\"id\":\"${p.id}\",\"source_commit\":\"${p.source_commit}\",\"source_blob\":\"${p.source_blob}\",\"source_sha256\":\"${p.source_sha256}\",\"facts_sha256\":\"${p.facts_sha256}\"},\"schema_selection\":\"catalog\"")
+        selector = ",\"schema_catalog\":\"${p.id}\""
+    } else { o.push(",\"scope\":\"explicit_db2_batch\",\"schema_selection\":\"reviewed\"") }
+    let hash = if plan.manifest_sha256 is .Some(h) { "\"$h\"" } else { "null" }
+    o.push(",\"acquisition\":${profile.render()},\"formats\":{\"db2\":{\"magic\":\"WDC5\",\"version\":5},\"tables\":[${std.text.join(tables, ",")}]}")
+    o.push(",\"options\":{\"locale\":\"${locale.name()}\",\"table_selection\":\"${if plan.explicit { "explicit_manifest" } else { "default_character_tables" }}\",\"manifest_sha256\":$hash,\"entry_count\":${plan.entries.len()},\"max_file_bytes\":${profile.max_file_bytes},\"max_batch_bytes\":$MAX_BATCH_BYTES$selector}")
+    o.push(",\"network\":{\"mode\":\"local\",\"allow_network\":false,\"remote_casc\":false,\"lock_sha256\":null,\"downloaded_bytes\":0}")
+    o.push(",\"outputs\":{\"root\":\".\",\"incomplete_marker_present\":${!codes.is_empty()},\"artifacts\":[${std.text.join(artifacts, ",")}],\"integrity\":{\"algorithm\":\"sha256\",\"file_count\":$count,\"total_bytes\":$total,\"inventory_sha256\":\"${casc.hex(casc.sha256(std.bytes.of_str(std.text.join(lines, "\n"))))}\"}}")
+    o.push(",\"timestamps\":{\"started_at\":\"$started\",\"completed_at\":\"$completed\"},\"privacy\":{\"paths_redacted\":true,\"client_data_embedded\":false}}")
+    o
+}
+
+fn digits(n: u64, width: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for _ in t.len()..std.num.max(width, t.len()) { out.push("0") }
+    "$out$t"
+}
+
+/// Seconds since 1970 as a UTC date and time.
+pub fn date_time(seconds: u64) -> str {
+    let d = std.time.civil_from_days((seconds / 86_400).to_i64())
+    let s = seconds % 86_400
+    "${digits(d.year.to_u64(), 4)}-${digits(d.month.to_u64(), 2)}-${digits(d.day.to_u64(), 2)}T${digits(s / 3600, 2)}:${digits(s % 3600 / 60, 2)}:${digits(s % 60, 2)}Z"
+}
+pub fn now() -> str needs { std.sys.Clock } { date_time((std.time.wall_ns() / 1_000_000_000).to_u64()) }
+
+@derive(Copy, Eq)
+pub enum Code { Verified, InvalidInvocation, UnsupportedClient, InputIo, IncompleteRun, UnsafePath, InventoryMismatch, TableIdentityMismatch, RowDecodeMismatch, ManifestSchemaInvalid }
+
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .Verified => "verified"
+        .InvalidInvocation => "invalid_invocation"
+        .UnsupportedClient => "unsupported_client"
+        .InputIo => "input_io"
+        .IncompleteRun => "INCOMPLETE_RUN"
+        .UnsafePath => "UNSAFE_PATH"
+        .InventoryMismatch => "INVENTORY_MISMATCH"
+        .TableIdentityMismatch => "TABLE_IDENTITY_MISMATCH"
+        .RowDecodeMismatch => "ROW_DECODE_MISMATCH"
+        .ManifestSchemaInvalid => "MANIFEST_SCHEMA_INVALID"
+    }
+}
+pub fn Code.exit(c: Code) -> u8 {
+    match c {
+        .Verified => 0
+        .InvalidInvocation | .ManifestSchemaInvalid => 2
+        .UnsupportedClient => 3
+        .InputIo => 4
+        .IncompleteRun => 8
+        _ => 9
+    }
+}
+
+@derive(Copy)
+pub struct Verification { pub code: Code, build: Option<u64> = .None, verified: u64 = 0 }
+
+pub fn Verification.json(v: Verification) -> str {
+    "{\"report_version\":1,\"scope\":\"forever_output_verification\",\"status\":\"${if v.code == Code.Verified { "verified" } else { "failed" }}\",\"code\":\"${v.code.name()}\",\"exit_code\":${v.code.exit()},\"offline\":true,\"read_only\":true,\"network\":\"local\",\"full_client_extraction\":false,\"paths_redacted\":true,\"build\":${casc.json.number_or_null(v.build)},\"artifacts_verified\":${v.verified}}"
+}
+
+pub fn verify(output: str) -> Verification needs { std.os.Libc } {
+    match try check(output) { .Ok(v) => v, .Err(code) => Verification { code } }
+}
+
+struct Artifact { name: str, id: u64, path: str, complete: bool, bytes: u64, sha256: str, decoded: bool, rows: Option<u64>, records: u64, validated: bool }
+struct Declared { name: str, id: u64, table_hash: u64, layout_hash: u64, field_count: u64, index: i64 }
+struct Manifest { complete: bool, build: u64, locale: str, artifacts: Vec<Artifact>, tables: Vec<Declared>, file_count: u64, total: u64, inventory: str, catalog: Option<db2.catalog.Catalog>, profile: Option<casc.acquisition.Profile>, max_file: u64 }
+
+fn check(output: str) -> Verification needs { std.os.Libc } fails { Code } {
+    let i = platform.files.look_path(output) catch { _ => fail .InputIo }
+    if i.is_link() { fail .UnsafePath }
+    if !i.is_dir() { fail .InputIo }
+    let path = "$output/$MANIFEST_NAME"
+    let m = platform.files.look_path(path) catch { _ => fail .InputIo }
+    if m.is_link() { fail .UnsafePath }
+    if !m.is_file() { fail .InputIo }
+    let read = casc.output.read_capped(path, MAX_MANIFEST_BYTES) catch { _ => fail .InputIo }
+    let .Some(text) = move read else { fail .InputIo }
+    let d = casc.json.parse(text, 64) catch { _ => fail .ManifestSchemaInvalid }
+    let manifest = decode(d) catch { _ => fail .ManifestSchemaInvalid }
+    let listing = try std.os.list_dir_lossless(output)
+    if !manifest.complete || (try platform.files.look_path("$output/$MARKER_NAME")) is .Ok(_) { fail .IncompleteRun }
+    if listing is .Ok(l) { if pending(l) { fail .IncompleteRun } }
+    for a in manifest.artifacts {
+        if (try platform.files.look_path("$output/${a.path}")) is .Ok(x) { if x.is_link() { fail .UnsafePath } }
+    }
+    let bounded = manifest.catalog.is_some() || manifest.profile.is_some()
+    let total: u64 = 0
+    let loaded: Vec<Vec<u8>> = []
+    let lines: Vec<str> = []
+    for a in manifest.artifacts {
+        let budget = if bounded { std.num.min(MAX_BATCH_BYTES - total, manifest.max_file) } else { manifest.max_file }
+        let got = casc.output.read_capped("$output/${a.path}", budget) catch { _ => fail .InventoryMismatch }
+        let .Some(b) = move got else { fail .InventoryMismatch }
+        total += b.len()
+        if b.len() != a.bytes || casc.hex(casc.sha256(b)) != a.sha256 { fail .InventoryMismatch }
+        lines.push("${a.sha256}  ${a.name}.db2")
+        loaded.push(move b)
+    }
+    lines.sort_unstable()
+    if manifest.file_count != lines.len() || manifest.total != total || casc.hex(casc.sha256(std.bytes.of_str(std.text.join(lines, "\n")))) != manifest.inventory { fail .InventoryMismatch }
+    let .Ok(names) = listing else { fail .InventoryMismatch }
+    if unlisted(names, manifest.artifacts) { fail .InventoryMismatch }
+    for k in 0..loaded.len() { if !identity(manifest, manifest.artifacts[k], loaded[k]) { fail .TableIdentityMismatch } }
+    for k in 0..loaded.len() { if !rows(manifest, manifest.artifacts[k], loaded[k]) { fail .RowDecodeMismatch } }
+    report_agrees(output, manifest) catch { _ => fail .ManifestSchemaInvalid }
+    Verification { code: .Verified, build: .Some(manifest.build), verified: loaded.len() }
+}
+
+fn ends(b: [u8], tail: [u8]) -> bool { b.len() >= tail.len() && b[b.len() - tail.len()..] == tail }
+
+fn pending(l: std.os.DirListing) -> bool {
+    for e in l.entries { if e.name.ends_with(".part") { return true } }
+    for b in l.invalid { if ends(b, b".part") { return true } }
+    false
+}
+
+/// A table file that the manifest does not list.
+fn unlisted(l: std.os.DirListing, artifacts: [Artifact]) -> bool {
+    for b in l.invalid { if ends(b, b".db2") { return true } }
+    for e in l.entries {
+        if !e.name.ends_with(".db2") { continue }
+        let found = false
+        for a in artifacts { if a.path == e.name { found = true } }
+        if !found { return true }
+    }
+    false
+}
+
+fn identity(m: Manifest, a: Artifact, b: [u8]) -> bool {
+    let .Ok(meta) = try db2.Metadata.parse(b) else { return false }
+    let h = meta.header
+    let known = schema(a.name, m.catalog)
+    for t in m.tables {
+        if t.name != a.name { continue }
+        if t.id != a.id || h.table_hash.to_u64() != t.table_hash || h.layout_hash.to_u64() != t.layout_hash || h.field_count.to_u64() != t.field_count || h.total_field_count != h.field_count { return false }
+        if known is .Some(k) {
+            if !k.matches(h) { return false }
+            if m.catalog.is_some() && (a.id != k.file_data_id.to_u64() || t.index != k.index.to_i64() || a.records != h.record_count.to_u64()) { return false }
+        } else if m.catalog.is_some() { return false }
+        return true
+    }
+    false
+}
+
+fn rows(m: Manifest, a: Artifact, b: [u8]) -> bool {
+    if !a.decoded { return true }
+    let .Some(t) = schema(a.name, m.catalog) else { return false }
+    let .Ok(d) = try db2.read(b, t) else { return false }
+    a.rows == Option.Some(d.rows.len())
+}
+
+/// The run report next to the manifest must tell the same story.
+fn report_agrees(output: str, m: Manifest) needs { std.os.Libc } fails { casc.json.Bad } {
+    let path = "$output/report.json"
+    if m.profile.is_some() {
+        let i = platform.files.look_path(path) catch { _ => fail casc.json.Bad {} }
+        if i.is_link() { fail casc.json.Bad {} }
+    }
+    let read = try casc.output.read_capped(path, MAX_MANIFEST_BYTES)
+    let is_file = platform.files.follows_to_file(path)
+    if !is_file { if m.profile.is_some() { fail casc.json.Bad {} } else { return } }
+    let .Ok(maybe) = move read else { fail casc.json.Bad {} }
+    let .Some(text) = move maybe else { fail casc.json.Bad {} }
+    let d = casc.json.parse(text, 64)?
+    let scope = if m.catalog.is_some() { "explicit_db2_catalog_batch" } else { "explicit_db2_batch" }
+    if m.profile is .Some(p) {
+        d.expect_number(0, "report_version", 2)?
+        d.expect_number(0, "build", m.build)?
+        d.expect_text(0, "locale", m.locale)?
+        d.expect_text(0, "status", "success")?
+        for k in ["offline", "paths_redacted", "all_requested_files_complete"] { d.expect_flag(0, k, true)? }
+        if casc.acquisition.Profile.decode(d, d.need(0, "acquisition")?, MAX_FILE_BYTES)? != p { fail casc.json.Bad {} }
+        d.expect_text(0, "schema_selection", if m.catalog.is_some() { "catalog" } else { "reviewed" })?
+        d.expect_text(0, "scope", scope)?
+        if m.catalog.is_none() && d.get(0, "schema_catalog").is_some() { fail casc.json.Bad {} }
+    }
+    if m.catalog is .Some(c) {
+        d.expect_text(0, "scope", scope)?
+        d.expect_text(0, "schema_catalog", c.id())?
+    }
+    if d.get(0, "full_client_extraction").is_some() || m.catalog.is_some() || m.profile.is_some() { d.expect_flag(0, "full_client_extraction", false)? }
+}
+
+fn one_of(t: str, list: [str]) fails { casc.json.Bad } { if !casc.json.contains(list, t) { fail casc.json.Bad {} } }
+fn ensure(ok: bool) fails { casc.json.Bad } { if !ok { fail casc.json.Bad {} } }
+
+pub fn valid_hex(t: str, length: u64) -> bool {
+    if t.len() != length { return false }
+    for b in std.bytes.of_str(t) { if !casc.is_digit(b) && !(b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+fn decode(d: casc.json.Document) -> Manifest fails { casc.json.Bad } {
+    let version = d.number(0, "manifest_version")?
+    ensure(version >= 2 && version <= 4)?
+    let acquired = version == 4
+    let by_catalog = version == 3
+    if acquired {
+        let s = d.text(0, "schema_selection")?
+        one_of(s, ["reviewed", "catalog"])?
+        by_catalog = s == "catalog"
+    }
+    let required: Vec<str> = ["manifest_version", "status", "compatibility", "client", "extractor", "scope", "formats", "options", "network", "outputs", "timestamps", "privacy"]
+    if acquired {
+        required.push("acquisition")
+        required.push("schema_selection")
+    }
+    if by_catalog { required.push("schema_catalog") }
+    d.members(0, required, ["run_id", "reason"])?
+    let profile: Option<casc.acquisition.Profile> = .None
+    let max_file = MAX_FILE_BYTES.to_u64()
+    if acquired {
+        let p = casc.acquisition.Profile.decode(d, d.need(0, "acquisition")?, MAX_FILE_BYTES)?
+        profile = .Some(p)
+        max_file = p.max_file_bytes.to_u64()
+    }
+    let catalog: Option<db2.catalog.Catalog> = .None
+    if by_catalog {
+        let c = d.need(0, "schema_catalog")?
+        d.members(c, ["id", "source_commit", "source_blob", "source_sha256", "facts_sha256"], [])?
+        catalog = db2.catalog.Catalog.from_id(d.text(c, "id")?)
+        let .Some(k) = catalog else { fail casc.json.Bad {} }
+        let p = k.provenance()
+        d.expect_text(c, "source_commit", p.source_commit)?
+        d.expect_text(c, "source_blob", p.source_blob)?
+        d.expect_text(c, "source_sha256", p.source_sha256)?
+        d.expect_text(c, "facts_sha256", p.facts_sha256)?
+    }
+    let strict = by_catalog || acquired
+    if d.get(0, "run_id").is_some() { ensure(valid_uuid(d.text(0, "run_id")?))? }
+    if d.get(0, "reason").is_some() { ensure(!d.text(0, "reason")?.is_empty())? }
+    let status = d.text(0, "status")?
+    one_of(status, ["complete", "incomplete", "failed"])?
+    let complete = status == "complete"
+
+    let c = d.need(0, "compatibility")?
+    d.members(c, ["support", "target_build"], ["reason"])?
+    let support = d.text(c, "support")?
+    one_of(support, ["admitted", "experimental"])?
+    let target = d.number(c, "target_build")?
+    ensure(target == 70170 || target == 70205 || target == 70338)?
+    if d.get(c, "reason").is_some() { ensure(!d.text(c, "reason")?.is_empty())? }
+    ensure((support == "experimental") == d.get(c, "reason").is_some())?
+
+    c = d.need(0, "client")?
+    d.members(c, ["product", "version", "build", "locale"], ["install_fingerprint_sha256"])?
+    d.expect_text(c, "product", "wow_classic_beta")?
+    let build = d.number(c, "build")?
+    ensure(build == 70170 || build == 70205 || build == 70338)?
+    ensure(!(catalog == Option.Some(db2.catalog.Catalog.Build70205) && build != 70205) && !(catalog == Option.Some(db2.catalog.Catalog.Build70338) && build != 70338))?
+    d.expect_text(c, "version", "1.60.1.$build")?
+    let locale = d.text(c, "locale")?
+    one_of(locale, ["enUS", "esES"])?
+    if d.get(c, "install_fingerprint_sha256").is_some() { ensure(valid_hex(d.text(c, "install_fingerprint_sha256")?, 64))? }
+
+    c = d.need(0, "extractor")?
+    d.members(c, ["name", "version", "implementation", "compatibility_oracle_commit"], ["commit"])?
+    d.expect_text(c, "name", "forever-db2-extract")?
+    ensure(valid_semver(d.text(c, "version")?))?
+    if d.get(c, "commit").is_some() { ensure(valid_hex(d.text(c, "commit")?, 40))? }
+    d.expect_text(c, "implementation", "rust")?
+    d.expect_text(c, "compatibility_oracle_commit", ORACLE_COMMIT)?
+    d.expect_text(0, "scope", if by_catalog { "explicit_db2_catalog_batch" } else { "explicit_db2_batch" })?
+
+    c = d.need(0, "formats")?
+    d.members(c, ["db2", "tables"], [])?
+    let format = d.need(c, "db2")?
+    d.members(format, ["magic", "version"], [])?
+    d.expect_text(format, "magic", "WDC5")?
+    d.expect_number(format, "version", 5)?
+    let tables: Vec<Declared> = []
+    for t in d.items(c, "tables")? {
+        d.members(t, ["name", "file_id", "table_hash", "layout_hash", "meta_index_field", "field_count"], [])?
+        let row = Declared { name: d.text(t, "name")?, id: d.number(t, "file_id")?, table_hash: d.number(t, "table_hash")?, layout_hash: d.number(t, "layout_hash")?, field_count: d.number(t, "field_count")?, index: d.signed(t, "meta_index_field")? }
+        ensure(valid_name(row.name) && row.id != 0 && row.field_count != 0)?
+        tables.push(move row)
+    }
+    ensure(!tables.is_empty() && (!strict || tables.len() <= MAX_FILES))?
+
+    c = d.need(0, "options")?
+    let names: Vec<str> = ["locale", "table_selection", "manifest_sha256", "entry_count", "max_file_bytes", "max_batch_bytes"]
+    if by_catalog { names.push("schema_catalog") }
+    d.members(c, names, [])?
+    one_of(d.text(c, "locale")?, ["enUS", "esES"])?
+    let selection = d.text(c, "table_selection")?
+    one_of(selection, ["default_character_tables", "explicit_manifest"])?
+    if catalog is .Some(k) {
+        d.expect_text(c, "schema_catalog", k.id())?
+        ensure(selection == "explicit_manifest")?
+    }
+    if strict { ensure(d.text(c, "locale")? == locale && target == build)? }
+    if selection == "default_character_tables" { ensure(d.is_null(c, "manifest_sha256")?)? }
+    else { ensure(valid_hex(d.text(c, "manifest_sha256")?, 64))? }
+    let count = d.number(c, "entry_count")?
+    ensure(count >= 1 && count <= 256)?
+    d.expect_number(c, "max_file_bytes", max_file)?
+    d.expect_number(c, "max_batch_bytes", MAX_BATCH_BYTES)?
+
+    c = d.need(0, "network")?
+    d.members(c, ["mode", "allow_network", "remote_casc", "lock_sha256", "downloaded_bytes"], [])?
+    d.expect_text(c, "mode", "local")?
+    d.expect_flag(c, "allow_network", false)?
+    d.expect_flag(c, "remote_casc", false)?
+    ensure(d.is_null(c, "lock_sha256")?)?
+    d.expect_number(c, "downloaded_bytes", 0)?
+
+    c = d.need(0, "timestamps")?
+    d.members(c, ["started_at", "completed_at"], [])?
+    ensure(valid_date_time(d.text(c, "started_at")?))?
+    let ended = !d.is_null(c, "completed_at")?
+    if ended { ensure(valid_date_time(d.text(c, "completed_at")?))? }
+
+    c = d.need(0, "privacy")?
+    d.members(c, ["paths_redacted", "client_data_embedded"], [])?
+    d.expect_flag(c, "paths_redacted", true)?
+    d.expect_flag(c, "client_data_embedded", false)?
+
+    c = d.need(0, "outputs")?
+    d.members(c, ["root", "incomplete_marker_present", "artifacts", "integrity"], [])?
+    d.expect_text(c, "root", ".")?
+    let marker = d.flag(c, "incomplete_marker_present")?
+    let artifacts: Vec<Artifact> = []
+    let all_complete = true
+    for a in d.items(c, "artifacts")? {
+        let x = artifact(d, a)?
+        if !x.complete { all_complete = false }
+        artifacts.push(move x)
+    }
+    ensure(!artifacts.is_empty() && (!strict || artifacts.len() <= MAX_FILES))?
+    let i = d.need(c, "integrity")?
+    d.members(i, ["algorithm", "file_count", "total_bytes", "inventory_sha256"], [])?
+    d.expect_text(i, "algorithm", "sha256")?
+    let m = Manifest { complete, build, locale: move locale, artifacts: move artifacts, tables: move tables, file_count: d.number(i, "file_count")?, total: d.number(i, "total_bytes")?, inventory: d.text(i, "inventory_sha256")?, catalog, profile, max_file }
+    ensure(valid_hex(m.inventory, 64))?
+    if strict { ensure(m.tables.len() == count && m.artifacts.len() == count && m.total <= MAX_BATCH_BYTES && consistent(m))? }
+    if complete { ensure(!marker && ended && all_complete)? } else { ensure(marker && d.get(0, "reason").is_some())? }
+    m
+}
+
+/// Tables and artifacts name the same files, each once.
+fn consistent(m: Manifest) -> bool {
+    for i in 0..m.tables.len() {
+        let t = m.tables[i]
+        let known = schema(t.name, m.catalog)
+        if known is .Some(k) { if t.id != k.file_data_id.to_u64() { return false } } else if m.catalog.is_some() { return false }
+        if t.id >= u32.MAX.to_u64() { return false }
+        for j in 0..i { if m.tables[j].id == t.id || casc.same_ignoring_case(std.bytes.of_str(m.tables[j].name), std.bytes.of_str(t.name)) { return false } }
+    }
+    for i in 0..m.artifacts.len() {
+        let a = m.artifacts[i]
+        for j in 0..i { if m.artifacts[j].name == a.name { return false } }
+        let found = false
+        for t in m.tables { if t.name == a.name && t.id == a.id { found = true } }
+        if !found || a.path != "${a.name}.db2" || a.bytes > m.max_file { return false }
+        if m.catalog.is_some() && a.complete && (!a.validated || !a.decoded || a.rows.is_none()) { return false }
+        if !a.complete && (a.decoded || a.rows.is_some()) { return false }
+    }
+    true
+}
+
+fn artifact(d: casc.json.Document, a: u64) -> Artifact fails { casc.json.Bad } {
+    d.members(a, ["name", "file_id", "relative_path", "status", "bytes", "sha256", "declared_records", "table_schema_validated", "record_data_decoded", "decoded_rows"], ["code"])?
+    let status = d.text(a, "status")?
+    one_of(status, ["complete", "error"])?
+    let rows: Option<u64> = .None
+    if !d.is_null(a, "decoded_rows")? { rows = .Some(d.number(a, "decoded_rows")?) }
+    let x = Artifact { name: d.text(a, "name")?, id: d.number(a, "file_id")?, path: d.text(a, "relative_path")?, complete: status == "complete", bytes: d.number(a, "bytes")?, sha256: d.text(a, "sha256")?, decoded: d.flag(a, "record_data_decoded")?, rows, records: d.number(a, "declared_records")?, validated: d.flag(a, "table_schema_validated")? }
+    ensure(valid_name(x.name) && x.id != 0 && x.path.ends_with(".db2") && valid_name(x.path[0..x.path.len() - std.num.min(4, x.path.len())]) && valid_hex(x.sha256, 64) && !(x.decoded && rows.is_none()))?
+    ensure(x.complete == d.get(a, "code").is_none())?
+    if !x.complete {
+        let code = std.bytes.of_str(d.text(a, "code")?)
+        ensure(!code.is_empty() && code[0] >= 'a' && code[0] <= 'z')?
+        for b in code { ensure((b >= 'a' && b <= 'z') || casc.is_digit(b) || b == '_')? }
+    }
+    x
+}
+
+fn valid_uuid(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.len() != 36 { return false }
+    for i in 0..36u64 {
+        if i == 8 || i == 13 || i == 18 || i == 23 { if b[i] != '-' { return false } }
+        else if !casc.is_digit(b[i]) && !(b[i] >= 'a' && b[i] <= 'z') { return false }
+    }
+    b[14] >= '1' && b[14] <= '5' && (b[19] == '8' || b[19] == '9' || b[19] == 'a' || b[19] == 'b')
+}
+
+fn valid_semver(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    let i: u64 = 0
+    for part in 0..3u64 {
+        if part > 0 {
+            if i >= b.len() || b[i] != '.' { return false }
+            i += 1
+        }
+        let start = i
+        while i < b.len() && casc.is_digit(b[i]) { i += 1 }
+        if i == start { return false }
+    }
+    if i == b.len() { return true }
+    if (b[i] != '-' && b[i] != '+') || i + 1 == b.len() { return false }
+    for c in b[i + 1..] { if !casc.is_digit(c) && !is_letter(c) && c != '.' && c != '-' { return false } }
+    true
+}
+
+fn two(b: [u8], at: u64) -> u32 { (b[at] - 48).to_u32() * 10 + (b[at + 1] - 48).to_u32() }
+
+fn valid_date_time(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.len() < 20 { return false }
+    let shape = b"0000-00-00T00:00:00"
+    for i in 0..19u64 { if (if shape[i] == '0' { !casc.is_digit(b[i]) } else { b[i] != shape[i] }) { return false } }
+    let month = two(b, 5)
+    let day = two(b, 8)
+    if month < 1 || month > 12 || day < 1 || day > 31 || two(b, 11) > 23 || two(b, 14) > 59 || two(b, 17) > 60 { return false }
+    let i: u64 = 19
+    if b[i] == '.' {
+        i += 1
+        while i < b.len() && casc.is_digit(b[i]) { i += 1 }
+        if i == 20 { return false }
+    }
+    let rest = b[i..]
+    if rest.len() == 1 { return rest[0] == 'Z' }
+    if rest.len() != 6 || (rest[0] != '+' && rest[0] != '-') || rest[3] != ':' { return false }
+    for k in [1u64, 2, 4, 5] { if !casc.is_digit(rest[k]) { return false } }
+    two(rest, 1) <= 23 && two(rest, 4) <= 59
+}

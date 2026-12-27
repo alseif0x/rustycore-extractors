@@ -23,6 +23,13 @@ pub fn Identity.of(s: std.sys.CStat) -> Identity {
 fn Identity.kind(i: Identity) -> i64 { i.words[3] & 0xF000 }
 pub fn Identity.is_dir(i: Identity) -> bool { i.kind() == 0x4000 }
 pub fn Identity.is_file(i: Identity) -> bool { i.kind() == 0x8000 }
+pub fn Identity.is_link(i: Identity) -> bool { i.kind() == 0xA000 }
+pub fn Identity.links(i: Identity) -> u64 { i.words[2].to_u64() }
+/// The same file or folder with the same mode and owner, whatever it holds now.
+pub fn Identity.same_place(a: Identity, b: Identity) -> bool {
+    for i in [0u64, 1, 3, 4] { if a.words[i] != b.words[i] { return false } }
+    true
+}
 pub fn Identity.size(i: Identity) -> u64 { i.words[5].to_u64() }
 
 /// A name under `dir`, without following a final link. None when it does not exist.
@@ -41,4 +48,12 @@ pub fn held(file: std.os.Fd) -> Identity needs { std.os.Libc } fails { std.os.Er
 pub fn open(dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let bytes = std.bytes.of_str(name)
     dir.open_at_bytes(bytes.view_of(), O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0)?
+}
+
+/// True if the path is a regular file or a link to one.
+pub fn follows_to_file(path: str) -> bool needs { std.os.Libc } {
+    let f = std.os.open(path, 0x20_0000 | O_CLOEXEC, 0) catch { _ => return false }
+    defer std.os.close(move f) catch { _ => {} }
+    let i = held(f) catch { _ => return false }
+    i.is_file()
 }

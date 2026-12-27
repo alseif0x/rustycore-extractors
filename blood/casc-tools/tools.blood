@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust binaries `forever-db2-extract`, `forever-db2-verify`, `forever-gt-extract`,
+// `forever-gt-verify`, `forever-camera-extract`, `forever-camera-verify` and `forever-package`; same arguments, output and exit codes.
+/// One entry point for each tool. Each prints one JSON report and answers with
+/// its exit code. The `main` of each program is in its own small file.
+namespace casc_tools
+
+const DB2_HELP: str = "Usage: forever-db2-extract --client <root> --locale <enUS|esES> --output <new-directory> [--manifest <name-tab-id.tsv>] [--schema-catalog pinned-metadata-v1|wowdbdefs-70205-v1|wowdbdefs-70338-v1] [--backend native|rust-local] [--index-layout contiguous|paged] [--root-layout headerless-18125|header-30080|header-50893-v1|header-50893-v2] [--max-file-bytes <1..16777216>]\nCatalog selection requires --manifest. Default selection: ChrClasses and ChrRaces.\nNative is the default. Rust-local requires both layouts and writes DB2 v4 provenance;\n--max-file-bytes only reduces its 16 MiB ceiling. Native rejects layout/limit options.\nOffline local CASC; no full-client extraction claim."
+const DB2_VERIFY_HELP: str = "Usage: forever-db2-verify --output <existing-directory>\nOffline read-only verification of a Forever v2/v3/v4 DB2 batch output directory.\nIt never opens the client or CASC, and never writes to the output directory."
+const GT_HELP: str = "Usage: forever-gt-extract --client <root> --locale <enUS|esES> --output <new-root> [--group <all|initial|spell-values|catalog>] [--profile gt-catalog-70338-v1] [--backend <native|rust-local>] [--index-layout <contiguous|paged>] [--root-layout <headerless-18125|header-30080|header-50893-v1|header-50893-v2>] [--max-file-bytes <1..4194304>]\nNative is default. Rust local requires both layouts; only Rust accepts a reduced file limit. Default all selects six files; catalog selects twenty. Build 70338 requires the explicit catalog profile and Rust local. Offline only; no typed-loader or full-extractor claim."
+const GT_VERIFY_HELP: str = "Usage: forever-gt-verify --output <existing-root>\nOffline read-only verification of the closed GT6/GT3 output contract."
+const CAMERA_HELP: str = "Usage: forever-camera-extract --client <root> --locale <enUS|esES> --output <new-root> [--profile camera-raw-70338-v1] [--backend <native|rust-local>] [--index-layout <contiguous|paged>] [--root-layout <headerless-18125|header-30080|header-50893-v1|header-50893-v2>] [--max-file-bytes <1..16777216>]\nNative is default. Rust local requires both layouts; only Rust accepts a reduced file limit. Build 70338 requires its explicit profile and Rust local. Offline complete DB2 discovery and raw camera files. No M2 parsing or runtime acceptance."
+const CAMERA_VERIFY_HELP: str = "Usage: forever-camera-verify --output <existing-root>\nRead-only verification of source DB2 discovery and complete raw camera files. No M2/runtime claim."
+
+/// What a tool prints and its exit code.
+struct Answer { text: str, exit: u8 }
+
+fn say(a: Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${a.text}\n")?
+    a.exit
+}
+
+fn is_help(args: [str]) -> bool { args.len() == 1 && args[0] == "--help" }
+fn batch_exit(code: str) -> u8 { if code == "unsupported_client" { 3 } else { 4 } }
+
+/// The folder of a verifier, or None if the arguments are wrong.
+fn output_of(args: [str]) -> Option<str> { if args.len() == 2 && args[0] == "--output" && !args[1].is_empty() { .Some(args[1].clone()) } else { .None } }
+
+struct Tables { client: str, output: str, locale: casc.Locale, manifest: Option<str>, catalog: Option<db2.catalog.Catalog>, acquisition: casc.acquisition.Selection }
+
+fn table_options(args: [str]) -> Tables fails { casc.acquisition.CliError } {
+    let shared = casc.acquisition.pairs(args, ["--client", "--locale", "--output", "--manifest", "--schema-catalog"])?
+    let .Some(client) = casc.acquisition.option(args, "--client") else { fail casc.acquisition.invalid() }
+    let .Some(output) = casc.acquisition.option(args, "--output") else { fail casc.acquisition.invalid() }
+    let locale = casc.acquisition.locale(args)?
+    let manifest = casc.acquisition.option(args, "--manifest")
+    let catalog: Option<db2.catalog.Catalog> = .None
+    if casc.acquisition.option(args, "--schema-catalog") is .Some(id) {
+        catalog = match id { "pinned-metadata-v1" => .Some(.Pinned), "wowdbdefs-70205-v1" => .Some(.Build70205), "wowdbdefs-70338-v1" => .Some(.Build70338), _ => .None }
+        if catalog.is_none() || manifest.is_none() { fail casc.acquisition.invalid() }
+    }
+    Tables { client: move client, output: move output, locale, manifest: move manifest, catalog, acquisition: shared.finish(casc.tables.MAX_FILE_BYTES)? }
+}
+
+fn extract_tables(o: Tables) -> Answer needs { std.os.Libc, std.sys.Clock } fails { casc.acquisition.CliError } {
+    o.acquisition.ensure_available()?
+    let plan = casc.tables.Plan.character_tables()
+    if o.manifest is .Some(path) {
+        let input = casc.output.read_prefix(path, 65_536) catch { _ => fail casc.acquisition.error("manifest_input_io", 4) }
+        if !casc.valid_text(input) { fail casc.acquisition.error("invalid_manifest", 2) }
+        plan = casc.tables.Plan.parse(input, o.catalog) catch { e => fail casc.acquisition.error(e.code, 2) }
+    }
+    let session = casc.acquisition.Session.open(o.client, o.locale, o.acquisition) catch { e => fail casc.acquisition.of(e) }
+    let r = casc.tables.extract(plan, o.client, o.output, o.locale, mut session) catch { e => fail casc.acquisition.error(e.code, batch_exit(e.code)) }
+    Answer { text: r.json, exit: if r.complete { 0 } else { 8 } }
+}
+
+fn table_failure(e: casc.acquisition.CliError, p: Option<casc.acquisition.Profile>) -> Answer {
+    let version = if p.is_some() { "2" } else { "1" }
+    let from = if p is .Some(x) { ",\"acquisition\":${x.render()}" } else { "" }
+    Answer { text: "{\"report_version\":$version,\"status\":\"error\",\"code\":\"${e.code}\",\"paths_redacted\":true$from}", exit: e.exit }
+}
+
+pub fn run_db2_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: DB2_HELP, exit: 0 })? }
+    let o: Tables = match move (try table_options(args)) { .Ok(o) => o, .Err(e) => return say(table_failure(e, .None))? }
+    match move (try extract_tables(o)) { .Ok(a) => say(a)?, .Err(e) => say(table_failure(e, o.acquisition.profile()))? }
+}
+
+pub fn run_db2_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: DB2_VERIFY_HELP, exit: 0 })? }
+    let r = if output_of(args) is .Some(path) { casc.tables.verify(path) } else { casc.tables.Verification { code: .InvalidInvocation } }
+    say(Answer { text: r.json(), exit: r.code.exit() })?
+}
+
+/// Opens the client after checking that its build is the one the tool handles.
+fn session(client: str, locale: casc.Locale, a: casc.acquisition.Selection, newer: bool) -> casc.acquisition.Session needs { std.os.Libc } fails { casc.acquisition.CliError } {
+    a.ensure_available()?
+    let build = casc.admission.admit(client, .Legacy) catch { e => fail casc.acquisition.of(e) }
+    if !casc.gametables.admits(newer, build) { fail casc.acquisition.error("unsupported_client", 3) }
+    let s = casc.acquisition.Session.open(client, locale, a) catch { e => fail casc.acquisition.of(e) }
+    if s.build != build { fail casc.acquisition.error("client_build_changed", 4) }
+    s
+}
+
+fn extract_gametables(o: casc.gametables.Options) -> Answer needs { std.os.Libc } fails { casc.acquisition.CliError } {
+    let s = session(o.client, o.locale, o.acquisition, o.newer)?
+    let r = casc.gametables.extract(o, mut s) catch { e => fail casc.acquisition.error(e.code, batch_exit(e.code)) }
+    Answer { text: r.json, exit: if r.complete { 0 } else { 8 } }
+}
+
+pub fn run_gt_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: GT_HELP, exit: 0 })? }
+    let o: casc.gametables.Options = match move (try casc.gametables.options(args)) { .Ok(o) => o, .Err(e) => return say(Answer { text: casc.gametables.failure(.None, e.code), exit: e.exit })? }
+    match move (try extract_gametables(o)) { .Ok(a) => say(a)?, .Err(e) => say(Answer { text: casc.gametables.failure(.Some(o), e.code), exit: e.exit })? }
+}
+
+pub fn run_gt_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: GT_VERIFY_HELP, exit: 0 })? }
+    let r = if output_of(args) is .Some(path) { casc.gametables.verify(path) } else { casc.gametables.Verification { code: .Invocation } }
+    say(Answer { text: r.json(), exit: r.code.exit() })?
+}
+
+fn extract_cameras(o: casc.cameras.Options) -> Answer needs { std.os.Libc } fails { casc.acquisition.CliError } {
+    let s = session(o.client, o.locale, o.acquisition, o.newer)?
+    let r = casc.cameras.extract(o, mut s) catch { e => fail casc.acquisition.error(e.code, batch_exit(e.code)) }
+    Answer { text: r.json, exit: if r.complete { 0 } else { 8 } }
+}
+
+pub fn run_camera_extract() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: CAMERA_HELP, exit: 0 })? }
+    let o: casc.cameras.Options = match move (try casc.cameras.options(args)) { .Ok(o) => o, .Err(e) => return say(Answer { text: casc.cameras.failure(.None, e.code), exit: e.exit })? }
+    match move (try extract_cameras(o)) { .Ok(a) => say(a)?, .Err(e) => say(Answer { text: casc.cameras.failure(.Some(o), e.code), exit: e.exit })? }
+}
+
+pub fn run_camera_verify() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: CAMERA_VERIFY_HELP, exit: 0 })? }
+    let r = if output_of(args) is .Some(path) { casc.cameras.verify(path) } else { casc.cameras.Verification { code: .Invocation } }
+    say(Answer { text: r.json(), exit: r.code.exit() })?
+}
+
+const PACKAGE_HELP: str = "Usage: forever-package verify --output <absolute-directory> [--expect-context <canonical-context.json>]\nOffline package integrity verification. Producer declarations and hashes do not establish format or runtime compatibility. The disk profile currently requires Linux."
+
+fn verify_package(output: str, expected: Option<str>) -> casc.package.Summary needs { std.os.Libc } fails { casc.package.Error } {
+    let context: Option<casc.package.Context> = .None
+    if expected is .Some(path) {
+        let b = casc.output.read_prefix(path, 1024) catch { _ => fail .Io }
+        if !casc.valid_text(b) { fail .Schema }
+        context = .Some(casc.package.Context.parse(b)?)
+    }
+    let integrity = casc.package.IntegrityOnly {}
+    casc.package.verify(output, context, casc.package.Limits {}, mut integrity)?
+}
+
+fn package_failure(code: str, exit: u8) -> Answer { Answer { text: "{\"report_version\":1,\"scope\":\"artifact_integrity\",\"status\":\"failed\",\"code\":\"$code\"}", exit } }
+
+pub fn run_package() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if is_help(args) { return say(Answer { text: PACKAGE_HELP, exit: 0 })? }
+    let shaped = (args.len() == 3 || (args.len() == 5 && args[3] == "--expect-context" && !args[4].is_empty())) && args[0] == "verify" && args[1] == "--output" && !args[2].is_empty()
+    if !shaped { return say(package_failure("invalid_invocation", 2))? }
+    match try verify_package(args[2], if args.len() == 5 { .Some(args[4].clone()) } else { .None }) {
+        .Ok(s) => say(Answer { text: s.json(), exit: 0 })?
+        .Err(e) => say(package_failure(e.code(), match e { .Incomplete => 8, .Io => 4, .Unsupported => 2, _ => 9 }))?
+    }
+}

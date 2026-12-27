@@ -13,6 +13,7 @@ fn key(o: &mut Out, v: Option<[u8; 16]>) { p(o, v.is_some() as u64); o.extend_fr
 fn word(d: &[u8], at: usize) -> usize { u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize }
 fn put_code(o: &mut Out, r: Result<(), &'static str>) { o.extend_from_slice(r.err().unwrap_or("ok").as_bytes()); o.push(b'\n') }
 mod clients;
+mod packages;
 struct Case<'a> { op: usize, n: Vec<u64>, b: Vec<&'a [u8]> }
 impl Case<'_> {
     fn u(&self, i: usize) -> usize { self.n[i] as usize }
@@ -111,6 +112,7 @@ fn run(o: &mut Out, c: &Case, base: &std::path::Path) -> Result<(), &'static str
             Ok(())
         }
         8 => clients::run(o, c, base),
+        9 => packages::run(o, c, base),
         _ => { for t in &c.b { let r = name::hash_name(t, c.u(0)); code!(o, r.map(|h| p(o, h)).map_err(|e| e.code())) } Ok(()) }
     }
 }

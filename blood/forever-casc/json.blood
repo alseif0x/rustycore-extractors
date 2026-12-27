@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (verify::json).
+/// A strict reader for this project's own reports: whole numbers only, no
+/// repeated names, and limited depth.
+namespace casc.json
+
+@derive(Copy, Eq)
+pub struct Bad {}
+
+@derive(Copy, Eq)
+pub enum Kind { Null, False, True, Number, Text, List, Object }
+
+/// Values lie in reading order: the children of value i start at i + 1, and
+/// `end` is the first value after all of them.
+struct Value { kind: Kind, name: str, text: str, number: i64, end: u64 }
+
+pub struct Document { values: Vec<Value> }
+
+struct Reader { at: u64, depth: u64, values: Vec<Value> }
+
+pub fn parse(t: [u8], max_depth: u64) -> Document fails { Bad } {
+    if !casc.valid_text(t) { fail Bad {} }
+    let r = Reader { at: 0, depth: max_depth, values: [] }
+    r.value(t, "")?
+    r.space(t)
+    if r.at != t.len() { fail Bad {} }
+    let Reader { at: _, depth: _, values } = r
+    Document { values: move values }
+}
+
+fn Reader.space(mut r: Reader, t: [u8]) { while r.at < t.len() && (t[r.at] == 32 || t[r.at] == 10 || t[r.at] == 13 || t[r.at] == 9) { r.at += 1 } }
+fn Reader.next(r: Reader, t: [u8]) -> u8 { if r.at < t.len() { t[r.at] } else { 0 } }
+
+/// Skips space, then takes `b` if it comes next.
+fn Reader.take(mut r: Reader, t: [u8], b: u8) -> bool {
+    r.space(t)
+    if r.next(t) != b { return false }
+    r.at += 1
+    true
+}
+
+fn Reader.word(mut r: Reader, t: [u8], w: [u8]) fails { Bad } {
+    if t.len() - r.at < w.len() || t[r.at..r.at + w.len()] != w { fail Bad {} }
+    r.at += w.len()
+}
+
+fn Reader.value(mut r: Reader, t: [u8], name: str) fails { Bad } {
+    r.space(t)
+    let i = r.values.len()
+    r.values.push(Value { kind: .Null, name: name.clone(), text: "", number: 0, end: 0 })
+    match r.next(t) {
+        '{' => {
+            r.values[i].kind = .Object
+            r.children(t, i, '}')?
+        }
+        '[' => {
+            r.values[i].kind = .List
+            r.children(t, i, ']')?
+        }
+        '"' => {
+            let s = r.text(t)?
+            r.values[i].kind = .Text
+            r.values[i].text = move s
+        }
+        't' => {
+            r.word(t, b"true")?
+            r.values[i].kind = .True
+        }
+        'f' => {
+            r.word(t, b"false")?
+            r.values[i].kind = .False
+        }
+        'n' => r.word(t, b"null")?
+        _ => {
+            let n = r.number(t)?
+            r.values[i].kind = .Number
+            r.values[i].number = n
+        }
+    }
+    r.values[i].end = r.values.len()
+}
+
+fn Reader.children(mut r: Reader, t: [u8], parent: u64, close: u8) fails { Bad } {
+    if r.depth == 0 { fail Bad {} }
+    r.depth -= 1
+    r.at += 1
+    if !r.take(t, close) {
+        while true {
+            let name = ""
+            if close == '}' {
+                r.space(t)
+                if r.next(t) != '"' { fail Bad {} }
+                name = r.text(t)?
+                let i = parent + 1
+                while i < r.values.len() {
+                    if r.values[i].name == name { fail Bad {} }
+                    i = r.values[i].end
+                }
+                if !r.take(t, ':') { fail Bad {} }
+            }
+            r.value(t, name)?
+            if r.take(t, close) { break }
+            if !r.take(t, ',') { fail Bad {} }
+        }
+    }
+    r.depth += 1
+}
+
+fn Reader.number(mut r: Reader, t: [u8]) -> i64 fails { Bad } {
+    let minus = r.next(t) == '-'
+    if minus { r.at += 1 }
+    let start = r.at
+    let n: u64 = 0
+    while r.at < t.len() && casc.is_digit(t[r.at]) {
+        let d = (t[r.at] - 48).to_u64()
+        if n > (9_223_372_036_854_775_808 - d) / 10 { fail Bad {} }
+        n = n * 10 + d
+        r.at += 1
+    }
+    let digits = r.at - start
+    if digits == 0 || (digits > 1 && t[start] == 48) || (!minus && n == 9_223_372_036_854_775_808) { fail Bad {} }
+    if !minus { return n.to_i64() }
+    if n == 0 { 0 } else { -((n - 1).to_i64()) - 1 }
+}
+
+fn Reader.hex4(mut r: Reader, t: [u8]) -> u32 fails { Bad } {
+    if t.len() - r.at < 4 { fail Bad {} }
+    let v: u32 = 0
+    for i in 0..4u64 {
+        let b = t[r.at + i]
+        // The Rust number parser accepts a leading plus sign.
+        if i == 0 && b == '+' { continue }
+        let .Some(d) = casc.nibble(b) else { fail Bad {} }
+        v = v * 16 + d.to_u32()
+    }
+    r.at += 4
+    v
+}
+
+fn Reader.text(mut r: Reader, t: [u8]) -> str fails { Bad } {
+    r.at += 1
+    let o = std.bytes.Bytes.new()
+    while true {
+        if r.at >= t.len() { fail Bad {} }
+        let b = t[r.at]
+        r.at += 1
+        if b == '"' { break }
+        if b < 32 { fail Bad {} }
+        if b != 92 {
+            o.push_byte(b)
+            continue
+        }
+        let e = r.next(t)
+        r.at += 1
+        match e {
+            34 | 92 | 47 => o.push_byte(e)
+            'b' => o.push_byte(8)
+            'f' => o.push_byte(12)
+            'n' => o.push_byte(10)
+            'r' => o.push_byte(13)
+            't' => o.push_byte(9)
+            'u' => {
+                let c = r.hex4(t)?
+                if c >= 0xD800 && c <= 0xDBFF {
+                    if t.len() - r.at < 2 || t[r.at] != 92 || t[r.at + 1] != 'u' { fail Bad {} }
+                    r.at += 2
+                    let low = r.hex4(t)?
+                    if low < 0xDC00 || low > 0xDFFF { fail Bad {} }
+                    c = 0x1_0000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                } else if c >= 0xDC00 && c <= 0xDFFF { fail Bad {} }
+                push_code(mut o, c)
+            }
+            _ => fail Bad {}
+        }
+    }
+    o.to_str() ?? ""
+}
+
+fn push_code(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { o.push_byte(c.to_u8()) }
+    else if c < 0x800 {
+        o.push_byte((0xC0 | (c >> 6)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        if c < 0x1_0000 { o.push_byte((0xE0 | (c >> 12)).to_u8()) }
+        else {
+            o.push_byte((0xF0 | (c >> 18)).to_u8())
+            o.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Values are named by number; the outermost one is 0.
+pub fn Document.get(d: Document, of: u64, name: str) -> Option<u64> {
+    if d.values[of].kind != Kind.Object { return .None }
+    let i = of + 1
+    while i < d.values[of].end {
+        if d.values[i].name == name { return .Some(i) }
+        i = d.values[i].end
+    }
+    .None
+}
+pub fn Document.need(d: Document, of: u64, name: str) -> u64 fails { Bad } {
+    let .Some(i) = d.get(of, name) else { fail Bad {} }
+    i
+}
+
+/// The direct children of a list or object.
+pub fn Document.children(d: Document, of: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = of + 1
+    while i < d.values[of].end {
+        out.push(i)
+        i = d.values[i].end
+    }
+    out
+}
+pub fn Document.items(d: Document, of: u64, name: str) -> Vec<u64> fails { Bad } {
+    let i = d.need(of, name)?
+    if d.values[i].kind != Kind.List { fail Bad {} }
+    d.children(i)
+}
+pub fn Document.kind(d: Document, i: u64) -> Kind { d.values[i].kind }
+pub fn Document.name(d: Document, i: u64) -> str { d.values[i].name.clone() }
+
+pub fn Document.text(d: Document, of: u64, name: str) -> str fails { Bad } {
+    let i = d.need(of, name)?
+    if d.values[i].kind != Kind.Text { fail Bad {} }
+    d.values[i].text.clone()
+}
+pub fn Document.signed(d: Document, of: u64, name: str) -> i64 fails { Bad } {
+    let i = d.need(of, name)?
+    if d.values[i].kind != Kind.Number { fail Bad {} }
+    d.values[i].number
+}
+pub fn Document.number(d: Document, of: u64, name: str) -> u64 fails { Bad } {
+    let n = d.signed(of, name)?
+    if n < 0 { fail Bad {} }
+    n.to_u64()
+}
+pub fn Document.flag(d: Document, of: u64, name: str) -> bool fails { Bad } {
+    match d.values[d.need(of, name)?].kind { .True => true, .False => false, _ => fail Bad {} }
+}
+pub fn Document.is_null(d: Document, of: u64, name: str) -> bool fails { Bad } { d.values[d.need(of, name)?].kind == Kind.Null }
+
+pub fn Document.expect_text(d: Document, of: u64, name: str, want: str) fails { Bad } { if d.text(of, name)? != want { fail Bad {} } }
+pub fn Document.expect_number(d: Document, of: u64, name: str, want: u64) fails { Bad } { if d.number(of, name)? != want { fail Bad {} } }
+pub fn Document.expect_flag(d: Document, of: u64, name: str, want: bool) fails { Bad } { if d.flag(of, name)? != want { fail Bad {} } }
+
+/// An object with every name in `required` and no other than those in `optional`.
+pub fn Document.members(d: Document, of: u64, required: [str], optional: [str]) fails { Bad } {
+    if d.values[of].kind != Kind.Object { fail Bad {} }
+    let found: u64 = 0
+    for i in d.children(of) {
+        if contains(required, d.values[i].name) { found += 1 }
+        else if !contains(optional, d.values[i].name) { fail Bad {} }
+    }
+    if found != required.len() { fail Bad {} }
+}
+
+pub fn contains(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// The same value; the order of names in an object does not matter.
+pub fn same(a: Document, i: u64, b: Document, j: u64) -> bool {
+    if a.values[i].kind != b.values[j].kind || a.values[i].number != b.values[j].number || a.values[i].text != b.values[j].text { return false }
+    let x = a.children(i)
+    let y = b.children(j)
+    if x.len() != y.len() { return false }
+    for k in 0..x.len() {
+        let other = y[k]
+        if a.values[i].kind == Kind.Object {
+            let .Some(o) = b.get(j, a.values[x[k]].name) else { return false }
+            other = o
+        }
+        if !same(a, x[k], b, other) { return false }
+    }
+    true
+}
+
+pub fn number_or_null(v: Option<u64>) -> str { if v is .Some(n) { "$n" } else { "null" } }
+
+/// Escapes text for a JSON string.
+pub fn escape(t: str) -> str {
+    let o = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(t)
+    let i: u64 = 0
+    while i < b.len() {
+        match b[i] {
+            34 => o.push_str("\\\"")
+            92 => o.push_str("\\\\")
+            10 => o.push_str("\\n")
+            13 => o.push_str("\\r")
+            9 => o.push_str("\\t")
+            0xC2 => {
+                // U+0080 to U+009F are control characters too.
+                if b[i + 1] < 0xA0 { o.push_str("\\u00${casc.hex([b[i + 1]])}") }
+                else { o.push_bytes([b[i], b[i + 1]]) }
+                i += 1
+            }
+            c => { if c < 32 || c == 127 { o.push_str("\\u00${casc.hex([c])}") } else { o.push_byte(c) } }
+        }
+        i += 1
+    }
+    o.to_str() ?? ""
+}

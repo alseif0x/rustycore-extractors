@@ -1,0 +1,9 @@
+/// The older component tools: DB2 tables, game tables and cameras, each with its verifier.
+Package {
+    name: "casc-tools"
+    src: "."
+    entry: "casc_tools.db2_extract.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "forever-casc", caps: [.Fs, .Clock], allow_ffi: true }, Dep { name: "forever-db2", caps: [] }]
+}

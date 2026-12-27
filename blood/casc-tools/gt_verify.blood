@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// The program `forever-gt-verify`.
+namespace casc_tools.gt_verify
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } { casc_tools.run_gt_verify()? }

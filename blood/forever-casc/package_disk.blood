@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 from the Rust crate `forever-casc` (package::disk).
+/// An output package on disk: written file by file with a receipt for each,
+/// sealed by component, closed with a manifest, and verified as a whole.
+/// Folders are reached through open handles, so that nobody can swap a parent.
+namespace casc.package
+
+const LOCK: str = ".state/lock"
+const CONTEXT: str = ".state/context.json"
+const PROTOCOL: str = ".state/protocol.json"
+const TRANSACTION: str = ".state/transaction.json"
+const PENDING_MANIFEST: str = ".state/package.part"
+const HANDLE: i32 = 0x20_0000
+const ENOENT: i32 = 2
+const EEXIST: i32 = 17
+
+/// The path by which an open handle stays reachable.
+fn anchor(raw: i32) -> str { "/proc/self/fd/$raw" }
+fn shut(raw: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(raw)) catch { _ => {} } }
+
+fn open_at(path: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { std.os.open(path, flags | platform.files.O_NOFOLLOW | platform.files.O_NONBLOCK | platform.files.O_CLOEXEC, 0o600)? }
+fn open_dir(path: str) -> std.os.Fd needs { std.os.Libc } fails { Error } { open_at(path, platform.files.O_DIRECTORY) catch { _ => fail .Path } }
+fn sync(folder: str) needs { std.os.Libc } fails { Error } { std.os.sync_dir(folder) catch { _ => fail .Io } }
+fn make_dir(path: str) needs { std.os.Libc } fails { Error } { std.os.mkdir(path, 0o700) catch { e => if e.code == EEXIST { fail .Exists } else { fail .Io } } }
+fn unlink(path: str) needs { std.os.Libc } fails { Error } { std.os.unlink(path) catch { _ => fail .Io } }
+
+/// None if there is nothing with this name.
+fn look(path: str) -> Option<platform.files.Identity> needs { std.os.Libc } fails { Error } {
+    match try platform.files.look_path(path) {
+        .Ok(i) => .Some(i)
+        .Err(e) => if e.code == ENOENT { .None } else { fail .Io }
+    }
+}
+fn missing(path: str) -> bool needs { std.os.Libc } { match try platform.files.look_path(path) { .Ok(_) => false, .Err(e) => e.code == ENOENT } }
+fn held(f: std.os.Fd, e: Error) -> platform.files.Identity needs { std.os.Libc } fails { Error } { platform.files.held(f) catch { _ => fail e } }
+
+/// What stands behind a handle that is kept as a number.
+fn behind(raw: i32) -> platform.files.Identity needs { std.os.Libc } fails { Error } {
+    let f = std.os.open(anchor(raw), HANDLE | platform.files.O_CLOEXEC, 0) catch { _ => fail .Changed }
+    defer std.os.close(move f) catch { _ => {} }
+    held(f, .Changed)?
+}
+
+/// An absolute path without dots, of real folders only.
+fn safe(path: str) needs { std.os.Libc } fails { Error } {
+    if !path.starts_with("/") || path.len() > 4096 { fail .Path }
+    for p in path.split("/") { if p == "." || p == ".." { fail .Path } }
+    for a in casc.output.ancestors(path) {
+        let i = platform.files.look_path(a) catch { _ => fail .Path }
+        if !i.is_dir() { fail .Path }
+    }
+}
+
+/// The package's folder, held open.
+struct Root { handle: i32, named: str, place: platform.files.Identity }
+
+fn Root.open(path: str) -> Root needs { std.os.Libc } fails { Error } {
+    safe(path)?
+    let named = casc.output.canonical(path) catch { _ => fail .Path }
+    let f = open_dir(named)?
+    let raw = std.os.into_raw(move f)
+    let place: platform.files.Identity = match try behind(raw) {
+        .Ok(i) => i
+        .Err(_) => {
+            shut(raw)
+            fail .Io
+        }
+    }
+    let r = Root { handle: raw, named: move named, place }
+    if (try r.guard()) is .Err(e) {
+        shut(r.handle)
+        fail e
+    }
+    r
+}
+
+/// The folder still has its name, mode and owner.
+fn Root.guard(r: Root) needs { std.os.Libc } fails { Error } {
+    safe(r.named) catch { _ => fail .Changed }
+    let now = platform.files.look_path(r.named) catch { _ => fail .Changed }
+    if !behind(r.handle)?.same_place(r.place) || !now.same_place(r.place) { fail .Changed }
+}
+
+/// The part of a path before its last name, and that name.
+fn split(name: str) -> (str, str) {
+    let cut = name.rfind("/") ?? return ("", name.clone())
+    (name[0..cut].clone(), name[cut + 1..].clone())
+}
+
+/// Opens the folder that holds `name`. With `dirs`, it creates missing folders and counts them.
+fn Root.parent(r: Root, name: str, create: bool, mut dirs: u64, l: Limits) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    r.guard()?
+    let (folders, leaf) = split(name)
+    if leaf.is_empty() || leaf == "." || leaf == ".." { fail .Path }
+    let at = open_dir("${anchor(r.handle)}/.")?
+    let depth: u64 = 0
+    if folders.is_empty() { return at }
+    for p in folders.split("/") {
+        let next: Result<std.os.Fd, Error> = try enter(at.borrow().raw_fd(), p, create, mut dirs, mut depth, l)
+        std.os.close(move at) catch { _ => {} }
+        at = next?
+    }
+    at
+}
+
+fn enter(at: i32, name: str, create: bool, mut dirs: u64, mut depth: u64, l: Limits) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    if name.is_empty() || name == "." || name == ".." { fail .Path }
+    depth += 1
+    if depth > 16 { fail .Limit }
+    let path = "${anchor(at)}/$name"
+    if create && missing(path) {
+        if dirs >= l.directories { fail .Limit }
+        make_dir(path)?
+        dirs += 1
+        sync(anchor(at))?
+    }
+    open_dir(path)?
+}
+
+fn Root.open_file(r: Root, name: str, l: Limits) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    let p = r.parent(name, false, mut 0u64, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    open_at("${anchor(p.borrow().raw_fd())}/${split(name).1}", 0) catch { _ => fail .Io }
+}
+
+/// `name` still leads to the same unchanged file.
+fn Root.same_file(r: Root, name: str, now: platform.files.Identity, l: Limits) needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(name, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    if held(f, .Changed)? != now { fail .Changed }
+    r.guard()?
+}
+
+/// Reads a record of at most one kilobyte that has exactly `links` names.
+fn Root.small(r: Root, name: str, l: Limits, links: u64 = 1) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(name, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    let i = held(f, .Changed)?
+    r.same_file(name, i, l)?
+    if !i.is_file() || i.links() != links { fail .Path }
+    if i.size() > LINE { fail .Limit }
+    let b = Vec.filled<u8>(LINE + 1, 0)
+    let n = casc.store.fill(f, 0, mut b) catch { _ => fail .Io }
+    if n > LINE { fail .Limit }
+    b.truncate(n)
+    if held(f, .Changed)? != i { fail .Changed }
+    r.same_file(name, i, l)?
+    b
+}
+
+fn Root.has(r: Root, name: str, l: Limits) -> bool needs { std.os.Libc } fails { Error } {
+    let p = r.parent(name, false, mut 0u64, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    look("${anchor(p.borrow().raw_fd())}/${split(name).1}")?.is_some()
+}
+
+fn Root.publish(r: Root, name: str, bytes: [u8], mut dirs: u64, l: Limits) needs { std.os.Libc } fails { Error } {
+    let p = r.parent(name, true, mut dirs, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    let folder = anchor(p.borrow().raw_fd())
+    let leaf = split(name).1
+    if casc.output.exists("$folder/$leaf") { fail .Exists }
+    let pending = "$folder/.$leaf.part"
+    create(pending, bytes)?
+    std.os.link(pending, "$folder/$leaf") catch { _ => fail .Exists }
+    unlink(pending)?
+    sync(folder)?
+    r.guard()?
+}
+
+/// A new file with these bytes, on disk when this returns.
+fn create(path: str, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    let f = open_at(path, 0xC1) catch { _ => fail .Exists }
+    defer std.os.close(move f) catch { _ => {} }
+    let at: u64 = 0
+    while at < bytes.len() { at += f.pwrite(bytes[at..], at) catch { _ => fail .Io } }
+    std.os.sync(f) catch { _ => fail .Io }
+}
+
+/// The file has the size and hash of its receipt.
+fn Root.check(r: Root, a: Artifact, l: Limits, links: u64 = 1) needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(a.path, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    let i = held(f, .Changed)?
+    r.same_file(a.path, i, l)?
+    if !i.is_file() || i.links() != links { fail .Path }
+    if i.size() != a.bytes { fail .Digest }
+    if i.size() > l.file_bytes { fail .Limit }
+    let h = std.crypto.Sha256.new()
+    let part = Vec.filled<u8>(262_144, 0)
+    let count: u64 = 0
+    while true {
+        let n = f.read(mut part) catch { _ => fail .Io }
+        if n == 0 { break }
+        count += n
+        if count > a.bytes { fail .Changed }
+        h.update(part[0..n])
+    }
+    if count != a.bytes || h.finish() != a.sha256 { fail .Digest }
+    if held(f, .Changed)? != i { fail .Changed }
+    r.same_file(a.path, i, l)?
+}
+
+/// Takes the package's lock. The handle must be shut by the caller.
+fn Root.lock(r: Root, write: bool, l: Limits) -> i32 needs { std.os.Libc } fails { Error } {
+    let p = r.parent(LOCK, false, mut 0u64, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    let f = open_at("${anchor(p.borrow().raw_fd())}/lock", if write { 2 } else { 0 }) catch { _ => fail .Io }
+    let done = try take_lock(f, write)
+    let raw = std.os.into_raw(move f)
+    if done is .Err(e) {
+        shut(raw)
+        fail e
+    }
+    raw
+}
+
+fn take_lock(f: std.os.Fd, write: bool) needs { std.os.Libc } fails { Error } {
+    let i = held(f, .Io)?
+    if !i.is_file() || i.size() != 0 || i.links() != 1 { fail .Path }
+    std.os.flock(f, if write { .ExclusiveNonBlocking } else { .SharedNonBlocking }) catch { _ => fail .Busy }
+}
+
+fn Root.still_locked(r: Root, lock: i32, l: Limits) needs { std.os.Libc } fails { Error } { r.same_file(LOCK, behind(lock)?, l)? }
+
+fn Root.context(r: Root, l: Limits) -> Context needs { std.os.Libc } fails { Error } { Context.parse(r.small(CONTEXT, l)?)? }
+
+fn protocol_json(c: Context) -> str { "{\"state_version\":2,\"context_sha256\":\"${c.hash()}\"}" }
+
+fn Root.check_protocol(r: Root, c: Context, l: Limits) needs { std.os.Libc } fails { Error } {
+    let b = r.small(PROTOCOL, l)?
+    let d = record(b)?
+    if number(d, 0, "state_version")? != 2 { fail .StateVersion }
+    if text(d, 0, "context_sha256")? != c.hash() { fail .Context }
+    if b != std.bytes.of_str(protocol_json(c)) { fail .Schema }
+}
+
+/// The names in a folder under the package, in no order.
+fn Root.names(r: Root, folder: str) -> Vec<str> needs { std.os.Libc } fails { Error } {
+    let f = open_dir("${anchor(r.handle)}/$folder")?
+    defer std.os.close(move f) catch { _ => {} }
+    names(anchor(f.borrow().raw_fd()))?
+}
+fn names(path: str) -> Vec<str> needs { std.os.Libc } fails { Error } {
+    let listed = std.os.list_dir_lossless(path) catch { _ => fail .Io }
+    if !listed.invalid.is_empty() { fail .Path }
+    let out: Vec<str> = []
+    for e in listed.entries { out.push(e.name.clone()) }
+    out
+}
+
+/// Every receipt. `special` names receipts that a stopped run left with a second name.
+fn Root.collect(r: Root, c: Context, l: Limits, special: [Special]) -> Inventory needs { std.os.Libc } fails { Error } {
+    let folder = "${anchor(r.handle)}/.state/files"
+    let f = open_dir(folder)?
+    defer std.os.close(move f) catch { _ => {} }
+    let before = held(f, .Io)?
+    let v = Inventory.new(l)
+    for leaf in names(folder)? {
+        let name = ".state/files/$leaf"
+        let twice = is_special(special, name)
+        if twice && leaf.starts_with(".") { continue }
+        if leaf.len() != 69 || !leaf.ends_with(".json") { fail .Inventory }
+        let a = Artifact.parse(r.small(name, l, if twice { 2 } else { 1 })?, c, l)?
+        if receipt_name(a) != name { fail .Inventory }
+        v.push(move a)?
+    }
+    if held(f, .Changed)? != before { fail .Changed }
+    v.sort()?
+    v
+}
+
+/// The components that are sealed, each with the seal that its receipts give.
+fn Root.seals(r: Root, c: Context, v: Inventory, l: Limits) -> u8 needs { std.os.Libc } fails { Error } {
+    let mask: u8 = 0
+    for name in r.names(".state/sealed")? {
+        let k = Component.named(name)?
+        if !c.contains(k) { fail .Component }
+        mask |= k.bit()
+        if r.small(".state/sealed/$name", l)? != std.bytes.of_str(seal(c, k, v)) { fail .Inventory }
+    }
+    mask
+}
+
+fn Root.all_sealed(r: Root, c: Context, v: Inventory, l: Limits) needs { std.os.Libc } fails { Error } { if r.seals(c, v, l)? != c.components { fail .Incomplete } }
+
+/// Compares the manifest that is there, or writes a new one.
+fn Root.write_manifest(r: Root, text: [u8], mut dirs: u64, l: Limits) needs { std.os.Libc } fails { Error } {
+    if r.has(MANIFEST, l)? { return r.check(manifest_fact(text), manifest_limits(l))? }
+    let p = r.parent(PENDING_MANIFEST, false, mut dirs, l)?
+    defer std.os.close(move p) catch { _ => {} }
+    let pending = "${anchor(p.borrow().raw_fd())}/package.part"
+    if text.len() > l.manifest_bytes {
+        // Like the Rust code, which writes line by line, this leaves the lines that fit.
+        let size = l.manifest_bytes
+        while size > 0 && text[size - 1] != 10 { size -= 1 }
+        create(pending, text[0..size])?
+        fail .Limit
+    }
+    create(pending, text)?
+    std.os.link(pending, "${anchor(r.handle)}/$MANIFEST") catch { _ => fail .Exists }
+    unlink(pending)?
+    sync(anchor(r.handle))?
+}
+fn manifest_limits(l: Limits) -> Limits { Limits { file_bytes: l.manifest_bytes, ..l } }
+
+/// A run that writes a package. Call `close` when it ends before `finish`.
+pub struct Run {
+    root: Root, lock: i32, context: Context, limits: Limits, dirs: u64, files: u64 = 0, bytes: u64 = 0, failed: bool = false
+    /// Files from before a restart that this run must produce again.
+    replay: Vec<Replay> = []
+    sections: Option<Vec<EncryptedSection>> = .None, tables: Vec<EncryptedTable> = []
+}
+
+struct Replay { hash: str, component: Component, seen: bool }
+
+@derive(Copy, Eq)
+pub enum Put { Written, AlreadyPresent }
+
+pub fn Run.close(r: Run) needs { std.os.Libc } {
+    shut(r.lock)
+    shut(r.root.handle)
+}
+
+const REPLAY_BYTES: u64 = 34
+
+fn Run.inventory(r: Run) -> Inventory needs { std.os.Libc } fails { Error } {
+    r.root.collect(r.context, Limits { metadata_bytes: r.limits.metadata_bytes - r.replay.len() * REPLAY_BYTES, ..r.limits }, [])?
+}
+
+fn path_hash(path: str) -> str { casc.hex(casc.sha256(std.bytes.of_str(path.lower()))) }
+
+fn Run.acknowledge(mut r: Run, path: str) {
+    if r.replay.is_empty() { return }
+    let hash = path_hash(path)
+    let low: u64 = 0
+    let high = r.replay.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if r.replay[mid].hash < hash { low = mid + 1 } else { high = mid }
+    }
+    if low == r.replay.len() || r.replay[low].hash != hash { return }
+    r.replay[low].seen = true
+    for x in r.replay { if !x.seen { return } }
+    r.replay = []
+}
+
+fn Run.check_state(r: Run) needs { std.os.Libc } fails { Error } {
+    if r.failed { fail .Incomplete }
+    r.check_disk()?
+}
+fn Run.check_disk(r: Run) needs { std.os.Libc } fails { Error } {
+    if r.root.context(r.limits)? != r.context { fail .Context }
+    r.root.check_protocol(r.context, r.limits)?
+    r.root.still_locked(r.lock, r.limits)?
+}
+
+/// Where a package may be made: outside Git and apart from every protected folder.
+fn target(output: str, protected: [str]) -> str needs { std.os.Libc } fails { Error } {
+    let all = casc.output.ancestors(output)
+    if all.len() < 2 { fail .Path }
+    safe(all[all.len() - 2])?
+    for p in output.split("/") { if p == "." || p == ".." { fail .Path } }
+    let parent = casc.output.canonical(all[all.len() - 2]) catch { _ => fail .Path }
+    for a in casc.output.ancestors(parent) { if casc.output.exists("$a/.git") { fail .Path } }
+    let last = all[all.len() - 1]
+    let out = "${if parent == "/" { "" } else { parent }}/${split(last).1}"
+    for p in protected {
+        let source = casc.output.canonical(p) catch { _ => fail .Path }
+        if casc.output.within(out, source) || casc.output.within(source, out) { fail .Path }
+    }
+    out
+}
+
+pub fn Run.create(output: str, c: Context, protected: [str], l: Limits) -> Run needs { std.os.Libc } fails { Error } {
+    c.validate()?
+    l.validate()?
+    let out = target(output, protected)?
+    if l.directories < 3 { fail .Limit }
+    make_dir(out)?
+    let above = split(out).0
+    sync(if above.is_empty() { "/" } else { above })?
+    let root = Root.open(out)?
+    let dirs: u64 = 0
+    match try prepare(root, c, mut dirs, l) {
+        .Ok(lock) => Run { root: move root, lock, context: c, limits: l, dirs }
+        .Err(e) => {
+            shut(root.handle)
+            fail e
+        }
+    }
+}
+
+fn prepare(root: Root, c: Context, mut dirs: u64, l: Limits) -> i32 needs { std.os.Libc } fails { Error } {
+    root.publish(INCOMPLETE, b"incomplete\n", mut dirs, l)?
+    root.publish(LOCK, b"", mut dirs, l)?
+    let lock = root.lock(true, l)?
+    if (try prepare_state(root, c, mut dirs, l)) is .Err(e) {
+        shut(lock)
+        fail e
+    }
+    lock
+}
+fn prepare_state(root: Root, c: Context, mut dirs: u64, l: Limits) needs { std.os.Libc } fails { Error } {
+    root.publish(CONTEXT, std.bytes.of_str(c.json()), mut dirs, l)?
+    let state = "${anchor(root.handle)}/.state"
+    make_dir("$state/files")?
+    make_dir("$state/sealed")?
+    dirs += 2
+    sync(state)?
+    root.publish(PROTOCOL, std.bytes.of_str(protocol_json(c)), mut dirs, l)?
+}
+
+/// The components that are already sealed, as a set of bits.
+pub fn Run.completed(r: Run) -> u8 needs { std.os.Libc } fails { Error } {
+    r.check_disk()?
+    r.root.seals(r.context, r.inventory()?, r.limits)?
+}
+
+/// Declares encrypted parts for the package as a whole.
+pub fn Run.set_sections(mut r: Run, list: [EncryptedSection]) needs { std.os.Libc } fails { Error } {
+    let done = try add_sections(mut r, list)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn add_sections(mut r: Run, list: [EncryptedSection]) needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    if r.context.build != 70450 || r.context.components != 9 { fail .Component }
+    check_sections(list, MAX_SECTIONS)?
+    if r.sections is .Some(old) { return if old != list { fail .Inventory } }
+    r.sections = .Some(copy_sections(list))
+}
+
+/// Declares the encrypted parts of one table.
+pub fn Run.set_table(mut r: Run, path: str, list: [EncryptedSection]) needs { std.os.Libc } fails { Error } {
+    let done = try add_table(mut r, path, list)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn add_table(mut r: Run, path: str, list: [EncryptedSection]) needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    let c = r.context.components
+    let fits = match r.context.build {
+        70450 => c == 1 || c == 9 || c == 17 || c == 25
+        70862 => c == 1
+        _ => casc.admission.is_schema_bound_build(r.context.build) && c & 1 != 0 && casc.admission.is_schema_bound_components(c)
+    }
+    if !fits { fail .Component }
+    check_table(path, list)?
+    let total = list.len()
+    let place = r.tables.len()
+    for i in 0..r.tables.len() {
+        if r.tables[i].path == path { return if r.tables[i].sections != list { fail .Inventory } }
+        total += r.tables[i].sections.len()
+        if place == r.tables.len() && r.tables[i].path > path { place = i }
+    }
+    if r.tables.len() >= MAX_TABLES || total > MAX_TABLE_SECTIONS { fail .Limit }
+    r.tables.insert(place, EncryptedTable { path: path.clone(), sections: copy_sections(list) }) catch { _ => fail .Limit }
+}
+
+/// Checks what a restart brought back: only these tables may have encrypted parts.
+pub fn Run.admit_encrypted(mut r: Run, global: bool, paths: [str]) needs { std.os.Libc } fails { Error } {
+    let done = try check_encrypted(r, global, paths)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn check_encrypted(r: Run, global: bool, paths: [str]) needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    if r.sections is .Some(s) { if !global && !s.is_empty() { fail .Inventory } }
+    for t in r.tables { if !casc.json.contains(paths, t.path) { fail .Inventory } }
+}
+
+/// A file of a sealed component is still exactly this one.
+pub fn Run.check_sealed(mut r: Run, a: Artifact) needs { std.os.Libc } fails { Error } {
+    let done = try sealed_file(r, a)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn sealed_file(r: Run, a: Artifact) needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    a.validate(r.context, r.limits)?
+    if r.completed()? & a.component.bit() == 0 { fail .Incomplete }
+    let seal_name = ".state/sealed/${a.component.name()}"
+    let sealed = r.root.small(seal_name, r.limits)?
+    let name = receipt_name(a)
+    let exact = std.bytes.of_str(a.json())
+    if r.root.small(name, r.limits)? != exact { fail .Inventory }
+    r.root.check(a, r.limits)?
+    if r.root.small(name, r.limits)? != exact || r.root.small(seal_name, r.limits)? != sealed || r.completed()? & a.component.bit() == 0 { fail .Inventory }
+    r.check_disk()?
+}
+
+/// Writes one file, or finds that an earlier run already wrote the same one.
+pub fn Run.put(mut r: Run, k: Component, path: str, bytes: [u8]) -> Put needs { std.os.Libc } fails { Error } {
+    let done = try put_file(mut r, k, path, bytes)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn put_file(mut r: Run, k: Component, path: str, bytes: [u8]) -> Put needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    let l = r.limits
+    if bytes.len() > l.file_bytes { fail .Limit }
+    let a = Artifact { component: k, path: path.clone(), bytes: bytes.len(), sha256: casc.sha256(bytes) }
+    a.validate(r.context, l)?
+    let name = receipt_name(a)
+    if r.root.has(name, l)? {
+        if r.root.small(name, l)? != std.bytes.of_str(a.json()) { fail .Inventory }
+        r.root.check(a, l)?
+        r.acknowledge(path)
+        return .AlreadyPresent
+    }
+    if r.root.has(".state/sealed/${k.name()}", l)? { fail .Sealed }
+    if r.files >= l.files || r.bytes + a.bytes > l.total_bytes { fail .Limit }
+    let intent = transaction(r.context, a)
+    if r.root.has(TRANSACTION, l)? {
+        if r.root.small(TRANSACTION, l)? != std.bytes.of_str(intent) { fail .Inventory }
+    } else { r.root.publish(TRANSACTION, std.bytes.of_str(intent), mut r.dirs, l)? }
+    r.root.publish(path, bytes, mut r.dirs, l)?
+    r.root.publish(name, std.bytes.of_str(a.json()), mut r.dirs, l)?
+    r.root.remove(TRANSACTION, l)?
+    r.files += 1
+    r.bytes += a.bytes
+    r.acknowledge(path)
+    .Written
+}
+
+/// Seals a component: nothing may be added to it any more.
+pub fn Run.finish_component(mut r: Run, k: Component) needs { std.os.Libc } fails { Error } {
+    let done = try seal_component(mut r, k)
+    if done.is_err() { r.failed = true }
+    done?
+}
+fn seal_component(mut r: Run, k: Component) needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    if !r.context.contains(k) { fail .Component }
+    for x in r.replay { if x.component == k && !x.seen { fail .Incomplete } }
+    if r.root.has(TRANSACTION, r.limits)? { fail .Incomplete }
+    let v = r.inventory()?
+    for a in v.facts { if a.component == k { r.root.check(a, r.limits)? } }
+    let name = ".state/sealed/${k.name()}"
+    let exact = seal(r.context, k, v)
+    if r.root.has(name, r.limits)? { return if r.root.small(name, r.limits)? != std.bytes.of_str(exact) { fail .Inventory } }
+    r.root.publish(name, std.bytes.of_str(exact), mut r.dirs, r.limits)?
+}
+
+/// Checks everything again, writes the manifest and ends the run.
+pub fn Run.finish(move r: Run) -> Summary needs { std.os.Libc } fails { Error } {
+    let done = try complete(mut r)
+    r.close()
+    done?
+}
+fn complete(mut r: Run) -> Summary needs { std.os.Libc } fails { Error } {
+    r.check_state()?
+    let l = r.limits
+    if !r.replay.is_empty() || r.root.has(TRANSACTION, l)? { fail .Incomplete }
+    let v = r.inventory()?
+    r.root.all_sealed(r.context, v, l)?
+    for a in v.facts { r.root.check(a, l)? }
+    let global: Vec<EncryptedSection> = if r.sections is .Some(s) { copy_sections(s) } else { [] }
+    let published = r.root.has(MANIFEST, l)?
+    let manifest = manifest_text(r.context, v, global, r.tables)?
+    if published { r.root.check(manifest_fact(manifest.view_of()), manifest_limits(l))? }
+    let _ = r.root.scan(v, r.context, l, false, published, [], v.facts.len(), v.facts.len())?
+    r.check_disk()?
+    r.root.write_manifest(manifest.view_of(), mut r.dirs, l)?
+    unlink("${anchor(r.root.handle)}/$INCOMPLETE")?
+    sync(anchor(r.root.handle))?
+    r.root.guard()?
+    v.summary(r.context)
+}
+
+/// A file that a stopped run left behind, and what it was when first seen.
+struct Special { name: str, was: platform.files.Identity }
+fn is_special(list: [Special], name: str) -> bool {
+    for s in list { if s.name == name { return true } }
+    false
+}
+
+/// What a whole package may contain, and how much of it was found.
+struct Walk { complete: bool, manifest: bool, dirs: u64 = 0, files: u64 = 0, receipts: u64 = 0, payloads: u64 = 0 }
+
+/// Walks the package: every file and folder must be known. Returns the number of folders.
+fn Root.scan(r: Root, v: Inventory, c: Context, l: Limits, complete: bool, manifest: bool, special: [Special], receipts: u64, payloads: u64) -> u64 needs { std.os.Libc } fails { Error } {
+    let w = Walk { complete, manifest }
+    r.walk(mut w, anchor(r.handle), "", 0, v, c, l, special)?
+    for s in special {
+        if s.name.starts_with(".state/files/") && !split(s.name).1.starts_with(".") { w.receipts += 1 }
+        if v.has(s.name) { w.payloads += 1 }
+    }
+    if w.receipts != receipts || w.payloads != payloads { fail .Inventory }
+    w.dirs
+}
+
+fn known_folder(name: str, v: Inventory, c: Context) -> bool {
+    if name == ".state" || name == ".state/files" || name == ".state/sealed" { return true }
+    for k in COMPONENTS { if c.contains(k) && name == (if k == Component.Db2 { "dbc" } else { k.name() }) { return true } }
+    let i = v.lower_bound("$name/")
+    i < v.facts.len() && v.facts[i].path.starts_with("$name/")
+}
+
+fn Root.walk(r: Root, mut w: Walk, folder: str, prefix: str, depth: u64, v: Inventory, c: Context, l: Limits, special: [Special]) needs { std.os.Libc } fails { Error } {
+    if depth > 16 { fail .Limit }
+    let before = platform.files.look_path("$folder/.") catch { _ => fail .Io }
+    for leaf in names("$folder/.")? {
+        let name = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+        let path = "$folder/$leaf"
+        let i = platform.files.look_path(path) catch { _ => fail .Changed }
+        let left = false
+        for s in special { if s.name == name && s.was == i { left = true } }
+        if left {
+            if !i.is_file() { fail .Path }
+            continue
+        }
+        if i.is_dir() {
+            w.dirs += 1
+            if w.dirs > l.directories { fail .Limit }
+            if !known_folder(name, v, c) { fail .Inventory }
+            let next = open_dir(path)?
+            defer std.os.close(move next) catch { _ => {} }
+            if held(next, .Changed)? != i { fail .Changed }
+            r.walk(mut w, anchor(next.borrow().raw_fd()), name, depth + 1, v, c, l, special)?
+            let after = platform.files.look_path(path) catch { _ => fail .Changed }
+            if after != i { fail .Changed }
+        } else if i.is_file() && i.links() == 1 {
+            w.files += 1
+            if w.files > l.files * 2 + 16 { fail .Limit }
+            if !allowed(mut w, name, prefix, leaf, i, v, c) { fail .Inventory }
+        } else { fail .Path }
+    }
+    let after = platform.files.look_path("$folder/.") catch { _ => fail .Changed }
+    if after != before { fail .Changed }
+    r.guard()?
+}
+
+fn allowed(mut w: Walk, name: str, prefix: str, leaf: str, i: platform.files.Identity, v: Inventory, c: Context) -> bool {
+    if name == MANIFEST { return w.manifest }
+    if name == INCOMPLETE { return !w.complete }
+    if name == LOCK { return i.size() == 0 }
+    if name == CONTEXT || name == PROTOCOL { return true }
+    if prefix == ".state/sealed" { return match try Component.named(leaf) { .Ok(k) => c.contains(k), .Err(_) => false } }
+    if prefix == ".state/files" {
+        w.receipts += 1
+        return leaf.ends_with(".json") && (try unhex(leaf[0..leaf.len() - 5])).is_ok()
+    }
+    if !v.has(name) { return false }
+    w.payloads += 1
+    true
+}
+
+/// Looks into a package while it is being verified. Every function may refuse it.
+pub trait Inspector {
+    /// All files, before any of them is read. `sections` and `tables` are its encrypted parts.
+    fn admit(mut s: Self, files: [Artifact], sections: [EncryptedSection], tables: [EncryptedTable]) fails { Error }
+    /// False if only the files' hashes matter.
+    fn reads(s: Self) -> bool
+    fn inspect(mut s: Self, a: Artifact, bytes: [u8]) fails { Error }
+}
+
+/// Checks no more than the package itself.
+pub struct IntegrityOnly {}
+impl Inspector for IntegrityOnly {
+    fn admit(mut s: Self, _files: [Artifact], _sections: [EncryptedSection], _tables: [EncryptedTable]) fails { Error } {}
+    fn reads(s: Self) -> bool { false }
+    fn inspect(mut s: Self, _a: Artifact, _bytes: [u8]) fails { Error } {}
+}
+
+/// Verifies a finished package without changing it.
+pub fn verify<I: Inspector>(output: str, expected: Option<Context>, l: Limits, mut inspector: I) -> Summary needs { std.os.Libc } fails { Error } {
+    l.validate()?
+    let r = Root.open(output)?
+    defer shut(r.handle)
+    let lock = r.lock(false, l)?
+    defer shut(lock)
+    let before = behind(r.handle)?
+    if r.has(INCOMPLETE, l)? { fail .Incomplete }
+    let c = r.context(l)?
+    if r.has(PROTOCOL, l)? { r.check_protocol(c, l)? }
+    if r.has(TRANSACTION, l)? { fail .Incomplete }
+    if expected is .Some(e) { if e != c { fail .Context } }
+    let text = r.read_manifest(l)?
+    let v = Inventory.new(l)
+    let declared = parse_manifest(text, c, l, mut v)?
+    let exact = manifest_text(c, v, declared.sections, declared.tables)?
+    let fact = manifest_fact(exact.view_of())
+    fact.bytes = text.len()
+    r.check(fact, manifest_limits(l))?
+    r.check_receipts(v, l)?
+    r.all_sealed(c, v, l)?
+    inspector.admit(v.facts, declared.sections, declared.tables)?
+    for a in v.facts { r.check(a, l)? }
+    let _ = r.scan(v, c, l, true, true, [], v.facts.len(), v.facts.len())?
+    if inspector.reads() {
+        for a in v.facts {
+            r.inspect(a, l, mut inspector)?
+            r.check(a, l)?
+        }
+        r.check_receipts(v, l)?
+        r.all_sealed(c, v, l)?
+        r.check(fact, manifest_limits(l))?
+        let _ = r.scan(v, c, l, true, true, [], v.facts.len(), v.facts.len())?
+    }
+    if r.context(l)? != c { fail .Context }
+    r.still_locked(lock, l)?
+    if behind(r.handle)? != before { fail .Changed }
+    v.summary(c)
+}
+
+fn Root.check_receipts(r: Root, v: Inventory, l: Limits) needs { std.os.Libc } fails { Error } {
+    for a in v.facts { if r.small(receipt_name(a), l)? != std.bytes.of_str(a.json()) { fail .Inventory } }
+}
+
+fn Root.inspect<I: Inspector>(r: Root, a: Artifact, l: Limits, mut inspector: I) needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(a.path, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    let before = held(f, .Io)?
+    let b = Vec.filled<u8>(a.bytes + 1, 0)
+    let n = casc.store.fill(f, 0, mut b) catch { _ => fail .Io }
+    if n != a.bytes { fail .Io }
+    b.truncate(n)
+    if casc.sha256(b) != a.sha256 { fail .Digest }
+    inspector.inspect(a, b)?
+    if held(f, .Changed)? != before { fail .Changed }
+}
+
+fn Root.read_manifest(r: Root, l: Limits) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let f = r.open_file(MANIFEST, l)?
+    defer std.os.close(move f) catch { _ => {} }
+    let i = held(f, .Io)?
+    if !i.is_file() || i.links() != 1 { fail .Path }
+    if i.size() > l.manifest_bytes { fail .Limit }
+    let b = Vec.filled<u8>(i.size(), 0)
+    let n = casc.store.fill(f, 0, mut b) catch { _ => fail .Io }
+    if n != i.size() { fail .Digest }
+    b
+}
+
+/// The position of the end of the line at `at`, which has at most `max` bytes with its end.
+fn line_end(b: [u8], at: u64, max: u64) -> u64 fails { Error } {
+    let i = std.bytes.find_byte(b, at, b.len(), 10)
+    if std.num.min(i + 1, b.len()) - at > max { fail .Limit }
+    if i >= b.len() { fail .Schema }
+    i
+}
+
+fn parse_manifest(b: [u8], c: Context, l: Limits, mut v: Inventory) -> Declared fails { Error } {
+    let end = line_end(b, 0, MAX_HEADER_BYTES)?
+    let out = parse_header(b[0..end], c)?
+    while true {
+        let at = end + 1
+        end = line_end(b, at, LINE)?
+        if b[at] == ']' {
+            if b[at..end + 1] != std.bytes.of_str(footer(v.summary(c))) { fail .Inventory }
+            if end + 1 != b.len() { fail .Schema }
+            break
+        }
+        let stop = if end > at && b[end - 1] == ',' { end - 1 } else { end }
+        let a = Artifact.parse(b[at..stop], c, l)?
+        if !v.facts.is_empty() && !ordered(v.facts[v.facts.len() - 1].path, a.path) { fail .Inventory }
+        v.push(move a)?
+    }
+    out
+}
