@@ -9,9 +9,6 @@ pub struct Answer { pub text: str, pub exit: u8 }
 const PAIRS: [str; 4] = ["--terrain-package", "--terrain-plan", "--vmap-package", "--vmap-plan"]
 const COMMANDS: [str; 9] = ["inspect", "extract", "resume", "verify", "verify-links", "verify-trinity-compat", "probe-encoding", "census-db2", "inspect-db2"]
 
-/// The code of a command that this port does not have yet.
-pub const PENDING: str = "blood_port_pending"
-
 fn no(code: str) -> extractor.Error { extractor.failure(code) }
 
 fn is_one_of(t: str, list: [str]) -> bool {
@@ -156,8 +153,8 @@ fn run(args: [str], report: Option<str>, mut contract: str) -> str needs { std.o
         } else { extractor.verify.package(p, output, expected, links)? }
         return extractor.report.verified(p, links, summary)
     }
-    if studies(command) { fail no(PENDING) }
     let from = o.need("--client", "product_usage")?
+    if studies(command) { return study(command, p, from, o.need("--output", "product_usage")?, o.ids)? }
     let producer = extractor.input.program()?
     if v == 23 {
         let summary = extractor.verify.make_selected_navigation(p, from, o.need("--output", "product_usage")?, producer, command == "resume", pair_of(o)?)?
@@ -177,6 +174,18 @@ fn run(args: [str], report: Option<str>, mut contract: str) -> str needs { std.o
 fn pair_of(o: Options) -> extractor.verify.SelectedInputs fails { extractor.Error } {
     let bad = "product_usage"
     extractor.verify.SelectedInputs { terrain_package: o.need("--terrain-package", bad)?, terrain_plan: o.need("--terrain-plan", bad)?, vmap_package: o.need("--vmap-package", bad)?, vmap_plan: o.need("--vmap-plan", bad)? }
+}
+
+/// The commands that only look at the client and write what they see, without keys.
+fn study(command: str, p: extractor.plan.Plan, client: str, output: str, ids: [u32]) -> str needs { std.os.Libc } fails { extractor.Error } {
+    match command {
+        "probe-encoding" => {
+            let trace = extractor.study.encodings(p, client, output, ids)?
+            "{\"contract\":\"${p.contract()}\",\"status\":\"probe_complete\",\"file_data_ids\":${ids.len()},\"trace_sha256\":\"${casc.hex(trace)}\",\"offline\":true,\"full_extractor_complete\":false}"
+        }
+        "census-db2" => "{\"contract\":\"forever-db2-census-contract-v1\",\"status\":\"census_written\",\"catalogue\":\"wowdbdefs-70450-v1\",\"declarations\":${extractor.study.census(p, client, output)?},\"keyless\":true,\"complete_extraction_claim\":false}"
+        _ => "{\"contract\":\"forever-db2-inspection-contract-v1\",\"status\":\"inspection_written\",\"build\":70450,\"declarations\":${extractor.study.tables(p, client, output, ids)?},\"keyless\":true,\"extracts_nothing\":true}"
+    }
 }
 
 fn exit_of(code: str) -> u8 {

@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/probe_encoding.rs, driver/census_db2.rs, driver/inspect_db2.rs).
+/// Looks at a client without keys and writes one report: how chosen files are
+/// stored, which tables can be read, and what the header of a table says. The
+/// reports have no content, keys or places of the client.
+namespace extractor.study
+
+const BUILD: u32 = 70450
+const MIB: u64 = 1_048_576
+const MAX_FILE_BYTES: u64 = 16 * MIB
+const MAX_CENSUS_TABLES: u64 = 2048
+const MAX_CENSUS_BYTES: u64 = 32 * MIB
+const MAX_CENSUS_READ: u64 = 2048 * MIB
+const MAX_INSPECTION_BYTES: u64 = 4 * MIB
+const BAD_PATH: str = "product_diagnostic_path"
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+
+fn names_of(path: str) -> Vec<str> fails { extractor.Error } {
+    let out: Vec<str> = []
+    if !path.starts_with("/") || path.len() > 4096 { fail no(BAD_PATH) }
+    for n in path.split("/") {
+        if n == "." || n == ".." || n == ".git" { fail no(BAD_PATH) }
+        if !n.is_empty() { out.push(n.clone()) }
+    }
+    // The root counts too.
+    if out.len() > 31 { fail no(BAD_PATH) }
+    out
+}
+
+fn is_free(path: str) needs { std.os.Libc } fails { extractor.Error } {
+    match try platform.files.look_path(path) {
+        .Ok(_) => fail no(BAD_PATH)
+        .Err(e) => if e.code != 2 { fail no(BAD_PATH) }
+    }
+}
+
+/// Every step must be a folder and no link. For a report, none may be a Git checkout.
+fn folder(names: [str], for_report: bool) -> str needs { std.os.Libc } fails { extractor.Error } {
+    if for_report { is_free("/.git")? }
+    let at = ""
+    for n in names {
+        at = "$at/$n"
+        let i = platform.files.look_path(at) catch { _ => fail no(BAD_PATH) }
+        if !i.is_dir() { fail no(BAD_PATH) }
+        if for_report { is_free("$at/.git")? }
+    }
+    if at.is_empty() { "/" } else { at }
+}
+
+/// Where the report goes: a new file, outside the client.
+struct Place { folder: str, path: str }
+
+fn place_of(client: str, output: str) -> Place needs { std.os.Libc } fails { extractor.Error } {
+    let names = names_of(output)?
+    let leaf = names.pop() catch { _ => fail no(BAD_PATH) }
+    let from = folder(names_of(client)?, false)?
+    let to = folder(names, true)?
+    let path = casc.store.join(to, leaf)
+    if casc.output.within(path, from) { fail no(BAD_PATH) }
+    is_free(path)?
+    Place { folder: to, path }
+}
+
+fn open_client(p: extractor.plan.Plan, client: str) -> casc.store.LocalStore needs { std.os.Libc } fails { extractor.Error } {
+    extractor.make.admit(client, .Exact(BUILD), BUILD)?
+    let options = casc.store.Options { locale: p.locale, index_layouts: [p.index; 16], root_layout: p.root, limits: casc.store.Limits.standard() }
+    let s = casc.store.LocalStore.open(client, options, .None, .Exact(BUILD)) catch { e => fail no(e.code()) }
+    if s.build.build != BUILD { fail no("product_build_mismatch") }
+    s
+}
+
+fn write_new(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.open(path, 0x1 | 0x40 | 0x80 | platform.files.O_CLOEXEC, 0o600)?
+    let done = try write_all(f, std.bytes.of_str(text))
+    std.os.close(move f) catch { _ => {} }
+    if done is .Err(_) { std.os.unlink_quiet(path) }
+    done?
+}
+fn write_all(f: std.os.Fd, b: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < b.len() { at += f.pwrite(b[at..], at)? }
+    std.os.sync(f)?
+}
+
+/// Readers see the whole report or none.
+fn publish(client: str, output: str, kind: str, bad: str, text: str) needs { std.os.Libc } fails { extractor.Error } {
+    let p = place_of(client, output)?
+    let made = ""
+    for i in 0..32u64 {
+        let path = casc.store.join(p.folder, ".forever-db2-$kind-${std.os.current_pid()}-$i.tmp")
+        match try write_new(path, text) {
+            .Ok(_) => { made = path }
+            .Err(e) => {
+                if e.code == 17 { continue }
+                fail no(bad)
+            }
+        }
+        break
+    }
+    if made.is_empty() { fail no(bad) }
+    let again = place_of(client, p.path) catch { e => {
+        std.os.unlink_quiet(made)
+        fail e
+    } }
+    std.os.rename(made, again.path) catch { _ => {
+        std.os.unlink_quiet(made)
+        fail no(bad)
+    } }
+    std.os.sync_dir(p.folder) catch { _ => fail no(bad) }
+}
+
+/// Tells how each file is stored and whether each copy can be read. Returns the
+/// digest of the report.
+pub fn encodings(p: extractor.plan.Plan, client: str, output: str, ids: [u32]) -> [u8; 32] needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    if p.build != BUILD || p.version() < 15 || p.version() > 20 { fail no("product_probe_profile") }
+    let place = place_of(client, output)?
+    let s = open_client(p, client)?
+    let r = s.probe(ids, casc.store.ProbeLimits { routes: casc.store.RouteLimits {} }) catch { e => fail no(e.code()) }
+    let text = r.json ?? fail no(casc.store.ProbeError.Limit.code())
+    s.verify_unchanged() catch { e => fail no(e.code()) }
+    let again = place_of(client, place.path)?
+    write_new(again.path, text) catch { _ => fail no("product_probe_output") }
+    casc.sha256(std.bytes.of_str(text))
+}
+
+const STATES: [str; 4] = ["fully_readable", "encrypted_no_available_key", "file_unavailable", "unsupported_or_unknown"]
+struct Finding { state: u64, reason: str }
+
+fn finding(f: casc.store.ProbeFacts) -> Finding {
+    if f.decoded { return Finding { state: 0, reason: "complete_keyless_decode_and_ckey_check" } }
+    if f.doubtful { return Finding { state: 3, reason: "candidate_unsupported_or_unverified" } }
+    if f.encrypted { return Finding { state: 1, reason: "encrypted_candidate_no_key_available" } }
+    let reason = if !f.selected { "no_central_present_eligible_root_row" } else if f.encoding_rows == 0 { "no_encoding_rows_for_selected_ckey" } else if !f.indexed { "no_local_index_prefix_match" } else if f.incomplete { "local_archive_span_incomplete" } else { "no_complete_local_encoding" }
+    Finding { state: 2, reason }
+}
+
+/// Tries every table that the catalogue knows. Returns how many there are.
+pub fn census(p: extractor.plan.Plan, client: str, output: str) -> u64 needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    if p.build != BUILD || p.version() < 16 || p.catalog != db2.catalog.Catalog.Build70450 { fail no("product_probe_profile") }
+    let place = place_of(client, output)?
+    let s = open_client(p, client)?
+    let limit = "product_census_limit"
+    let names = db2.catalog.names(.Build70450)
+    if names.len() > MAX_CENSUS_TABLES { fail no(limit) }
+    let counts: [u64; 4] = [0; 4]
+    let list = std.bytes.Bytes.new()
+    let spent: u64 = 0
+    for i in 0..names.len() {
+        let id = if db2.catalog.declared(.Build70450, names[i]) is .Some(t) { t.file_data_id } else { fail no("product_census_internal") }
+        let most = std.num.min(MAX_CENSUS_READ - spent, MAX_FILE_BYTES)
+        let found = Finding { state: 3, reason: "" }
+        let trace = "null"
+        match move (try s.probe([id], casc.store.ProbeLimits { routes: casc.store.RouteLimits {}, max_record_bytes: most, max_total_record_bytes: most })) {
+            .Ok(r) => {
+                spent += r.candidate_bytes_considered
+                found = finding(r.facts)
+                trace = r.json ?? fail no(casc.store.ProbeError.Limit.code())
+            }
+            .Err(e) => {
+                // It may have read something before it failed.
+                spent += most
+                let code = e.code()
+                if most == 0 && code == "probe_encoding_limit" { code = "global_candidate_span_budget_exhausted" }
+                found = Finding { state: if code == "file_unavailable" { 2 } else { 3 }, reason: code }
+            }
+        }
+        counts[found.state] += 1
+        if i != 0 { list.push_byte(',') }
+        list.push_str("{\"declaration_ordinal\":$i,\"table_name\":\"${names[i]}\",\"file_data_id\":$id,\"state\":\"${STATES[found.state]}\",\"state_reason\":\"${found.reason}\",\"trace\":$trace}")
+        if list.len() - i > MAX_CENSUS_BYTES { fail no(limit) }
+    }
+    s.verify_unchanged() catch { e => fail no(e.code()) }
+    let head = "{\"schema\":\"forever-db2-keyless-availability-census-v1\",\"catalogue\":\"wowdbdefs-70450-v1\",\"build\":$BUILD,\"locale\":\"${p.locale.name()}\",\"locale_mask\":${p.locale.mask()},\"build_info_tags\":\"${s.tags_json()}\",\"declaration_count\":${names.len()},\"keyless_availability_census\":true,\"partial_result_expected_when_keys_unavailable\":true,\"complete_extraction_claim\":false,\"limits\":{\"max_per_candidate_span_bytes\":$MAX_FILE_BYTES,\"max_per_declaration_span_bytes\":$MAX_FILE_BYTES,\"max_total_candidate_span_bytes\":$MAX_CENSUS_READ},\"aggregate\":{"
+    for i in 0..4u64 { head.push("${if i == 0 { "" } else { "," }}\"${STATES[i]}\":${counts[i]}") }
+    let text = "$head},\"declarations\":[${list.to_str() ?? ""}]}\n"
+    if text.len() > MAX_CENSUS_BYTES { fail no(limit) }
+    publish(client, place.path, "census", "product_census_output", text)?
+    names.len()
+}
+
+/// What reading a table came to.
+struct Verdict { outcome: str, code: Option<str>, reason: str }
+
+fn refused(code: str, reason: str) -> Verdict { Verdict { outcome: "rejected", code: .Some(code.clone()), reason: reason.clone() } }
+
+fn reason_for(code: str) -> str {
+    match code {
+        "unsupported_record_variant" => "the bounded record reader does not support this physical DB2 variant"
+        "unsupported_table_schema" => "the file header does not match its build-70450 catalogue schema"
+        "record_data_bounds" => "a declared DB2 range is outside the complete decoded file"
+        "invalid_record_metadata" => "the DB2 header or section metadata is invalid"
+        "invalid_column_data" => "column metadata is unsupported or malformed"
+        "record_policy_limit" => "the bounded DB2 reader policy limit was exceeded"
+        _ => "the build-specific DB2 reader rejected the complete decoded file"
+    }
+}
+
+/// A table read whole, or with zeroes in place of what is encrypted.
+struct Content { bytes: Vec<u8>, coverage: Vec<casc.blte.CoverageRange>, frames: Vec<casc.blte.PartialSection> }
+
+fn read(mut s: casc.store.LocalStore, id: u32, partial: bool) -> Content needs { std.os.Libc } fails { extractor.Error } {
+    let bounds = casc.store.Bounds { max_decoded: MAX_FILE_BYTES }
+    if !partial {
+        let f = s.read_file(id, bounds) catch { e => fail no(e.code()) }
+        let casc.store.VerifiedFile { bytes, .. } = move f
+        return Content { bytes: move bytes, coverage: [], frames: [] }
+    }
+    let a = s.read_available(.Exact(BUILD), id, bounds) catch { e => fail no(e.code()) }
+    let size = a.data.backing.len()
+    if size == 0 || size > MAX_FILE_BYTES || (!a.data.full_ckey_verified && !a.encoded_key_authenticated) { fail no("product_partial_db2_authentication") }
+    let casc.store.AvailableSource { data, .. } = move a
+    let casc.blte.AvailableBytes { backing, coverage, partial_sections, .. } = move data
+    Content { bytes: move backing, coverage: move coverage, frames: move partial_sections }
+}
+
+fn judge(table: db2.catalog.Table, h: Option<db2.Header>, c: Content) -> Verdict {
+    if !c.frames.is_empty() {
+        return match move (try db2.available.read_structure(db2.available.Whole { bytes: c.bytes }, db2.available.shape(.Build70450, table.name))) {
+            .Ok(facts) => if extractor.make.misfit(facts, c.coverage, c.frames) is .Some(why) { refused("product_partial_section_count", why) } else {
+                Verdict { outcome: "accepted_raw_only", code: .None, reason: "partial WDC5 structure and zero-fill validation succeeded; rows were not decoded" }
+            }
+            .Err(e) => refused(e.code(), reason_for(e.code()))
+        }
+    }
+    match move (try extractor.tables.validate(.Build70450, table.name, c.bytes)) {
+        .Ok(_) => match move (try db2.read(c.bytes, table)) {
+            .Ok(_) => Verdict { outcome: "accepted", code: .None, reason: "complete build-specific DB2 validation succeeded" }
+            .Err(e) => Verdict { outcome: "accepted_raw_only", code: .Some(e.code()), reason: "product source validation succeeded without materializing decoded rows" }
+        }
+        .Err(e) => {
+            if e.code == "unsupported_record_variant" && table.parent >= 0 {
+                if h is .Some(k) {
+                    if k.sparse() {
+                        return refused(e.code, if k.section_count > 1 { "sparse variant has multiple sections, outside the bounded parented sparse layout" } else if k.string_table_size != 0 || k.common_data_size != 0 || k.pallet_data_size != 0 { "sparse parented layout declares unsupported string, common, or pallet data" } else { "sparse parent field is outside the build-70450 raw-source allowlist" })
+                    }
+                }
+            }
+            refused(e.code, reason_for(e.code))
+        }
+    }
+}
+
+/// The ways in which the columns are packed, each once.
+fn packings(b: [u8], h: db2.Header) -> str {
+    let size = h.column_meta_size.to_u64()
+    let start = db2.HEADER_SIZE + h.section_count.to_u64() * db2.SECTION_SIZE + h.field_count.to_u64() * 4
+    if size == 0 || size % 24 != 0 || start + size > b.len() { return "" }
+    let seen: [bool; 6] = [false; 6]
+    for i in 0..size / 24 {
+        let kind = db2.word(b, start + i * 24 + 8).to_u64()
+        if kind <= 5 { seen[kind] = true }
+    }
+    let out = ""
+    for i in 0..6u64 { if seen[i] { out.push("${if out.is_empty() { "" } else { "," }}$i") } }
+    out
+}
+
+const HEADER_NAMES: [str; 15] = ["header_version", "header_flags", "section_count", "record_count", "field_count", "total_field_count", "min_id", "max_id", "packed_data_offset", "parent_lookup_count", "record_size", "string_block_size", "column_meta_size", "common_data_size", "pallet_data_size"]
+
+fn describe(id: u32, table: db2.catalog.Table, move got: Result<Content, extractor.Error>) -> str {
+    let numbers: [Option<u32>; 15] = [.None; 15]
+    let size = "null"
+    let magic = "unavailable"
+    let packed = ""
+    let sections = ""
+    let v = Verdict { outcome: "unavailable", code: .None, reason: "LocalStore did not provide a complete decoded file" }
+    match move got {
+        .Err(e) => { v.code = .Some(e.code.clone()) }
+        .Ok(c) => {
+            let b = c.bytes.view_of()
+            size = "${b.len()}"
+            magic = if b.len() >= 4 && b[..4] == b"WDC5" { "WDC5" } else { "unknown" }
+            if b.len() >= 8 { numbers[0] = .Some(db2.word(b, 4)) }
+            let head: Option<db2.Header> = .None
+            let header = try db2.Header.parse(b)
+            if header is .Ok(h) {
+                head = .Some(h)
+                let values: [u32; 14] = [h.flags.to_u32(), h.section_count, h.record_count, h.field_count, h.total_field_count, h.min_id, h.max_id, h.packed_data_offset, h.parent_lookup_count, h.record_size, h.string_table_size, h.column_meta_size, h.common_data_size, h.pallet_data_size]
+                for i in 0..14u64 { numbers[i + 1] = .Some(values[i]) }
+                packed = packings(b, h)
+                let whole = try db2.Metadata.parse(b)
+                if whole is .Ok(m) {
+                    for i in 0..m.sections.len() {
+                        let k = m.sections[i]
+                        sections.push("${if i == 0 { "" } else { "," }}{\"index\":$i,\"numeric_type\":${if h.sparse() { "1" } else { "0" }},\"flags\":${if k.tact_declared { "1" } else { "0" }},\"record_count\":${k.record_count},\"field_count\":${h.field_count},\"record_size\":${h.record_size},\"string_block_size\":${k.string_table_size}}")
+                    }
+                }
+            }
+            v = judge(table, head, c)
+        }
+    }
+    let out = "{\"file_data_id\":$id,\"table_name\":\"${table.name}\",\"total_decoded_size_bytes\":$size,\"header_magic\":\"$magic\""
+    for i in 0..15u64 { out.push(",\"${HEADER_NAMES[i]}\":${if numbers[i] is .Some(n) { "$n" } else { "null" }}") }
+    let code = if v.code is .Some(c) { "\"$c\"" } else { "null" }
+    "$out,\"compression_kinds\":[$packed],\"sections\":[$sections],\"classification\":{\"outcome\":\"${v.outcome}\",\"reason_code\":$code,\"reason\":\"${v.reason}\"}}"
+}
+
+/// Tells what the header of each table says and whether it can be read. Returns
+/// how many tables there were.
+pub fn tables(p: extractor.plan.Plan, client: str, output: str, ids: [u32]) -> u64 needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    if p.build != BUILD || p.catalog != db2.catalog.Catalog.Build70450 { fail no("product_db2_inspection_profile") }
+    let known: Map<u32, str> = Map.new()
+    for n in db2.catalog.names(.Build70450) {
+        if db2.catalog.declared(.Build70450, n) is .Some(t) { if !known.contains(t.file_data_id) { known.insert(t.file_data_id, n.clone()) } }
+    }
+    let chosen: Vec<db2.catalog.Table> = []
+    for id in ids {
+        let name = known.lookup(id) ?? fail no("product_db2_inspection_file_data_id")
+        chosen.push(db2.catalog.declared(.Build70450, name) ?? fail no("product_db2_inspection_file_data_id"))
+    }
+    let place = place_of(client, output)?
+    let s = open_client(p, client)?
+    let text = "{\"schema\":\"forever-db2-inspection-contract-v1\",\"build\":$BUILD,\"locale\":\"${p.locale.name()}\",\"keyless\":true,\"extracts_nothing\":true,\"files\":["
+    for i in 0..ids.len() {
+        let got = try read(mut s, ids[i], p.version() == 26)
+        if i != 0 { text.push(",") }
+        text.push(describe(ids[i], chosen[i], move got))
+    }
+    s.verify_unchanged() catch { e => fail no(e.code()) }
+    text.push("]}\n")
+    if text.len() > MAX_INSPECTION_BYTES { fail no("product_db2_inspection_limit") }
+    publish(client, place.path, "inspection", "product_db2_inspection_output", text)?
+    ids.len()
+}

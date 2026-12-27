@@ -20,10 +20,14 @@ pub fn ProbeError.code(e: ProbeError) -> str { match e { .KeysPresent => "probe_
 @derive(Copy)
 pub struct ProbeLimits { routes: RouteLimits, max_route_rows_per_file: u64 = 64, max_route_rows_total: u64 = 256, max_record_bytes: u64 = 16_777_216, max_total_record_bytes: u64 = 268_435_456, max_decoded_bytes: u64 = 67_108_864, max_frames: u32 = 65_536 }
 
-/// `json` is the complete report, or None if it would be too large.
-pub struct ProbeReport { json: Option<str>, candidate_bytes_considered: u64 }
+/// What was found about the files, without telling them apart.
+@derive(Copy, Eq)
+pub struct ProbeFacts { selected: bool = false, encoding_rows: u64 = 0, indexed: bool = false, decoded: bool = false, doubtful: bool = false, encrypted: bool = false, incomplete: bool = false }
 
-struct ProbeTotals { candidates: u64 = 0, bytes: u64 = 0, route_rows: u64 = 0 }
+/// `json` is the complete report, or None if it would be too large.
+pub struct ProbeReport { json: Option<str>, candidate_bytes_considered: u64, facts: ProbeFacts }
+
+struct ProbeTotals { candidates: u64 = 0, bytes: u64 = 0, route_rows: u64 = 0, facts: ProbeFacts = ProbeFacts {} }
 
 fn number_or_null(v: Option<u32>) -> str { if v is .Some(n) { "$n" } else { "null" } }
 fn text_or_null(v: Option<str>) -> str { if v is .Some(t) { "\"$t\"" } else { "null" } }
@@ -52,20 +56,14 @@ fn LocalStore.probe_files(s: LocalStore, ids: [u32], l: ProbeLimits) -> ProbeRep
         if i != 0 { o.push_byte(',') }
         s.probe_file(ids[i], l, mut o, mut budget, mut totals)?
     }
-    o.push_str("],\"locale_mask\":${s.locale.mask()},\"build_info_tags\":\"")
-    for b in std.bytes.of_str(s.build.tags) {
-        match b {
-            34 => o.push_str("\\\"")
-            92 => o.push_str("\\\\")
-            9 => o.push_str("\\t")
-            _ => o.push_byte(b)
-        }
-    }
-    o.push_str("\"}\n")
+    o.push_str("],\"locale_mask\":${s.locale.mask()},\"build_info_tags\":\"${s.tags_json()}\"}\n")
     let json: Option<str> = .None
     if o.len() <= MAX_TRACE_BYTES { json = .Some(o.to_str() ?? "") }
-    ProbeReport { json, candidate_bytes_considered: totals.bytes }
+    ProbeReport { json, candidate_bytes_considered: totals.bytes, facts: totals.facts }
 }
+
+/// The tags of the build, for a JSON string. A tab is their only control character.
+pub fn LocalStore.tags_json(s: LocalStore) -> str { s.build.tags.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t") }
 
 fn LocalStore.probe_file(s: LocalStore, id: u32, l: ProbeLimits, mut o: std.bytes.Bytes, mut budget: Budget, mut totals: ProbeTotals) needs { std.os.Libc } fails { ProbeError } {
     let rows = s.root.matching(id)
@@ -78,11 +76,13 @@ fn LocalStore.probe_file(s: LocalStore, id: u32, l: ProbeLimits, mut o: std.byte
     let routes = Span { start: 0, end: 0 }
     let content_key: [u8; 16] = [0; 16]
     if selected is .Some(e) {
+        totals.facts.selected = true
         content_key = s.root.entries[e].content_key
         routes = s.central.matching(content_key)
     }
     let encoding_rows: u64 = 0
     for i in routes.start..routes.end { if !s.central.row(i).build_reference { encoding_rows += 1 } }
+    totals.facts.encoding_rows += encoding_rows
     let chosen: str = if selected is .Some(e) { "$e" } else { "null" }
     o.push_str("{\"file_data_id\":$id,\"root_rows_considered\":${rows.len()},\"selected_root_ordinal\":$chosen,\"encoding_row_count\":$encoding_rows,\"root_rows\":[")
     for i in 0..positions.len() {
@@ -129,8 +129,12 @@ fn LocalStore.probe_file(s: LocalStore, id: u32, l: ProbeLimits, mut o: std.byte
 struct Tried { reason: Option<str>, blte: Option<str>, json: str }
 
 fn LocalStore.probe_encoding(s: LocalStore, key: [u8; 16], content_key: [u8; 16], size: Option<u32>, m: Span, l: ProbeLimits, mut budget: Budget, mut totals: ProbeTotals) -> Tried needs { std.os.Libc } fails { ProbeError } {
+    if !m.is_empty() { totals.facts.indexed = true }
     if m.is_empty() { return Tried { reason: .Some("missing"), blte: .None, json: "" } }
-    let .Some(n) = size else { return Tried { reason: .Some("unknown_decoded_size"), blte: .None, json: "" } }
+    let .Some(n) = size else {
+        totals.facts.doubtful = true
+        return Tried { reason: .Some("unknown_decoded_size"), blte: .None, json: "" }
+    }
     let limits = s.place.limits
     limits.max_archive_span_bytes = std.num.min(limits.max_archive_span_bytes, l.max_record_bytes)
     limits.max_decoded_file_bytes = std.num.min(limits.max_decoded_file_bytes, l.max_decoded_bytes)
@@ -150,10 +154,18 @@ fn LocalStore.probe_encoding(s: LocalStore, key: [u8; 16], content_key: [u8; 16]
         match got {
             .Bytes(_) => {
                 decoded = true
+                totals.facts.decoded = true
                 json = "$json$comma{\"span_ordinal\":${i - m.start},\"read_result\":\"decoded\",\"rejection_class\":null,\"blte_code\":null}"
             }
             .Rejected(r) => {
                 let class = match r { .Missing => "missing", .Incomplete => "incomplete", .Encrypted => "encrypted", .Corrupt => "corrupt", .Unsupported => "unsupported" }
+                match r {
+                    .Corrupt => { totals.facts.doubtful = true }
+                    .Unsupported => { totals.facts.doubtful = true }
+                    .Encrypted => { totals.facts.encrypted = true }
+                    .Incomplete => { totals.facts.incomplete = true }
+                    .Missing => {}
+                }
                 let why: Option<str> = .None
                 if code is .Some(c) { why = .Some(c.code()) }
                 if reason is .Some(old) { if old != class { reason = .Some("mixed") } } else { reason = .Some(class.clone()) }

@@ -37,4 +37,15 @@ pids=(); for s in 1 2 3 4; do  # Navigation is also made, by both programs under
   python3 "$here/navigation.py" "$s" "$((count / 20))" "$places/navigation$s" "$work/pool" "$reference" "$work/target/release/forever-extractor" "$work/forever-extractor" "$work/target/release/signed" > "$work/navigation$s.txt" & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
-tail -qn1 "$work"/commands[1-4].txt "$work"/packages[1-8].txt "$work"/navigation[1-4].txt
+pids=()
+runs() {  # NAME SEED COUNT [VERSIONS]: whole runs of both programs on the same clients
+  python3 "$here/runs.py" "$2" "$3" "$places/runs-$1" "$work/pool" "$work/target/release/signed" "$work/forever-extractor" ${4:+"$4"} > "$work/runs-$1.txt" & pids+=($!)
+}
+runs any 1 $((count / 15))
+runs disk 2 $((count / 25)) 3,4,5,6,8,14,15,18,21
+runs geometry 3 $((count / 20)) 22,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,62
+for p in "${pids[@]}"; do wait "$p"; done; pids=()
+runs selected 4 $((count / 100)) 23
+runs studies 5 $((count / 30)) studies
+for p in "${pids[@]}"; do wait "$p"; done
+tail -qn1 "$work"/commands[1-4].txt "$work"/packages[1-8].txt "$work"/navigation[1-4].txt "$work"/runs-*.txt

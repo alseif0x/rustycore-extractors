@@ -49,7 +49,7 @@ fn gate_of(v: u8) -> casc.admission.Gate {
     if v == 58 { .Exact(70862) } else if v >= 59 { .SchemaBound } else if v >= 15 { .Exact(70450) } else if v == 14 { .Exact(70425) } else if v >= 10 { .Exact(70374) } else { .Legacy }
 }
 
-fn admit(client: str, gate: casc.admission.Gate, build: u32) needs { std.os.Libc } fails { extractor.Error } {
+pub fn admit(client: str, gate: casc.admission.Gate, build: u32) needs { std.os.Libc } fails { extractor.Error } {
     let found = casc.admission.admit(client, gate) catch { e => fail no(e.code()) }
     if found != build { fail no("product_build_mismatch") }
 }
@@ -417,7 +417,7 @@ fn Job.partial_table(mut j: Job, mut run: casc.package.Run, name: str, id: u32, 
     if is_schema_bound(v) { extractor.tables.require_schema_bound(backing, name)? }
     if list.is_empty() { return backing }
     let facts = structure(v, name, backing)?
-    if !fills(facts, coverage, partial_sections) || sections + list.len() > MAX_PARTIAL_SECTIONS { fail no("product_partial_section_count") }
+    if misfit(facts, coverage, partial_sections).is_some() || sections + list.len() > MAX_PARTIAL_SECTIONS { fail no("product_partial_section_count") }
     sections += list.len()
     run.set_table(table_path(j.plan, name), list) catch { e => fail no(e.code()) }
     backing
@@ -429,8 +429,10 @@ fn structure(v: u8, name: str, b: [u8]) -> db2.available.StructuralFacts fails {
     db2.available.read_structure(whole, db2.available.shape(if v == 58 { .Build70862 } else { .Build70450 }, name)) catch { e => fail no(e.code()) }
 }
 
-/// Whether the encrypted frames are exactly the encrypted sections of the table.
-fn fills(facts: db2.available.StructuralFacts, coverage: [casc.blte.CoverageRange], frames: [casc.blte.PartialSection]) -> bool {
+/// Why the encrypted frames are not exactly the encrypted sections of the table.
+pub fn misfit(facts: db2.available.StructuralFacts, coverage: [casc.blte.CoverageRange], frames: [casc.blte.PartialSection]) -> Option<str> {
+    let most = casc.store.Limits.standard().max_blte_frames
+    if frames.len() > most.to_u64() { return .Some("partial frame count ${frames.len()} exceeds CASC limit $most") }
     let at: u64 = 0
     let used: u64 = 0
     for i in 0..facts.tact_payload_sizes.len() {
@@ -441,18 +443,24 @@ fn fills(facts: db2.available.StructuralFacts, coverage: [casc.blte.CoverageRang
             while at < coverage.len() && coverage[at].available { at += 1 }
             if at == coverage.len() {
                 if empty { break }
-                return false
+                return .Some("missing encrypted coverage at decoded offset $place with ${end - place} bytes remaining")
             }
             let r = coverage[at]
-            if r.offset != place || (r.bytes == 0) != empty || r.bytes > end - place { return false }
-            if used == frames.len() || frames[used].frame_ordinal.to_u64() != at || frames[used].decoded_size != r.bytes { return false }
+            if empty && (r.offset != place || r.bytes != 0) { return .Some("partial frame ordinal $at offset ${r.offset} size ${r.bytes} does not match empty TACT extent at $place") }
+            if r.offset != place { return .Some("partial frame ordinal $at offset ${r.offset} does not match required offset $place") }
+            if !empty && (r.bytes == 0 || r.bytes > end - place) { return .Some("partial frame ordinal $at decoded size ${r.bytes} exceeds remaining TACT extent ${end - place}") }
+            if used == frames.len() { return .Some("partial coverage frame ordinal $at has no declaration") }
+            let f = frames[used]
+            if f.frame_ordinal.to_u64() != at || f.decoded_size != r.bytes { return .Some("partial frame ordinal ${f.frame_ordinal} decoded size ${f.decoded_size} does not match coverage ordinal $at size ${r.bytes}") }
             used += 1
             at += 1
             place += r.bytes
         }
     }
     while at < coverage.len() && coverage[at].available { at += 1 }
-    at == coverage.len() && used == frames.len()
+    if at < coverage.len() { return .Some("partial frame ordinal $at offset ${coverage[at].offset} size ${coverage[at].bytes} is outside TACT payloads") }
+    if used != frames.len() { return .Some("partial declaration count ${frames.len()} does not match encrypted coverage count $used") }
+    .None
 }
 
 // ---------------------------------------------------------------- numbers and cameras

@@ -16,7 +16,7 @@ a new comparison run.
 | `forever-vmap` | `forever-vmap` | ported; synthetic comparison identical (Linux file source) |
 | `forever-casc` | `forever-casc`, `casc-tools` | storage, tables, game tables, cameras, packages, terrain runs, collision and the command-line tools ported; synthetic comparison identical |
 | `forever-navigation` | `forever-navigation` | ported; synthetic comparison identical |
-| `forever-extractor` | `forever-extractor` | plans, options, reports, all checks of packages and navigation for all available maps ported; synthetic comparison identical; every run that reads a client pending |
+| `forever-extractor` | `forever-extractor`, `forever-extractor-cli` | every command and plan version ported; synthetic comparison identical |
 
 ```bash
 cd blood && blood check && blood test && blood lint
@@ -24,7 +24,7 @@ terrain-parity/run.sh NEW_WORK_DIR   # needs cargo too; compares with Rust
 db2-parity/run.sh NEW_WORK_DIR
 vmap-parity/run.sh NEW_WORK_DIR
 navigation-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR
-extractor-parity/run.sh NEW_WORK_DIR   # PACKAGE_DIR for a place outside any Git checkout
+extractor-parity/run.sh NEW_WORK_DIR   # PACKAGE_DIR for a place outside any Git checkout; fastest in memory
 casc-parity/run.sh NEW_WORK_DIR NEW_CASE_DIR   # the second outside any Git checkout
 casc-tools/run.sh NEW_WORK_DIR NEW_CASE_DIR
 ```
@@ -41,11 +41,20 @@ crate keeps in private files on disk. The Rust crate also reads each of its maps
 again with room for only the fullest tile, and refuses a sound tree that needs
 more with `assembly_bih`. The port accepts it, and the comparison allows for it.
 
+The strict disk plans (3 to 6, 8 and 21) read their maps again in the same way, so
+the same holds for them.
+
+The Rust crate spreads a disk run over private files, whose sizes the plan limits.
+The port keeps that in memory: it checks the scratch folder, its space and its
+rights in the same way, but writes nothing there and does not enforce the limits of
+the files between. All maps of a package are checked before the first is written.
+
 The checks of collision geometry leave out the Rust crate's own count of its memory.
 
 Navigation is made from finished packages. The Rust crate keeps them locked while
 it works; the port checks them before and once more afterwards, so a package that
-changes for a moment and changes back would go unseen. The switches
+changes for a moment and changes back would go unseen. This holds for navigation of
+one map (plan 23) as well. The switches
 `RCE_V52_DEBUG` to `RCE_V57_DEBUG`, which print Rust values, have no counterpart.
 
 The comparison uses synthetic cases only. It does not establish extraction of

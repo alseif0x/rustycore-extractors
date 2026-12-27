@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Whole runs of both programs on synthetic clients.
 
-runs.py SEED COUNT NEW_DIR POOL SIGNED BLOOD [VERSION,...]
+runs.py SEED COUNT NEW_DIR POOL SIGNED BLOOD [VERSION,... | studies]
 
 Every case is a client and a plan. Both programs run on the same folders, and
 must give the same answers, folders, files and reports. Then a finished package
-is taken back to an earlier state, and both go on with it.
+is taken back to an earlier state, and both go on with it. With `studies`, the
+commands that only look at a client are compared instead.
 """
 import collections, concurrent.futures, json, os, re, shutil, subprocess, sys
 from pathlib import Path
-SEED, COUNT, DIR, POOL, SIGNED, BLOOD = sys.argv[1:7]; WANTED = [int(v) for v in sys.argv[7].split(',')] if len(sys.argv) > 7 else None
+SEED, COUNT, DIR, POOL, SIGNED, BLOOD = sys.argv[1:7]; STUDIES = sys.argv[7:] == ['studies']; WANTED = [int(v) for v in sys.argv[7].split(',')] if len(sys.argv) > 7 and not STUDIES else None
 COUNT = int(COUNT); DIR = Path(DIR).resolve(); DIR.mkdir(); PLANS = Path(POOL) / 'plans'; os.environ['SIGN_AS'] = BLOOD; os.environ.pop('FOREVER_PRODUCT_DIAGNOSTIC', None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'casc-parity')); sys.argv = ['', SEED, '0', os.devnull]
 import collisions as C
@@ -60,9 +61,10 @@ def client(path, plan, others=()):
         for i, n in GAMES.values():
             if not odds(.1): files[i] = values(n) if not odds(.1) else b'x\n'
     for i in [i for i in files if i > 99999]:  # Tables are the first thing read, so they are seldom wrong.
-        if odds(.1): del files[i]; seal.pop(i, 0)
-        elif odds(.1): files[i] = damage(files[i]); seal.pop(i, 0)
-        elif odds(.1): locked.add(i); seal.pop(i, 0)
+        bad = 9 if STUDIES else .1
+        if odds(bad): del files[i]; seal.pop(i, 0)
+        elif odds(bad): files[i] = damage(files[i]); seal.pop(i, 0)
+        elif odds(bad): locked.add(i); seal.pop(i, 0)
     C.write_world(path, 24 if v >= 58 else 0, build, files, names, seal, lost, locked)
     m = R.choice(order) if odds(98) else 424; tile = R.choice([w for w in where if w[0] == m] or [(m, 3, 4)])
     if others: return [setting(setting(setting(re.sub(r'(?m)^((?:terrain|navigation|collision-domain)\t)map:\d+', rf'\g<1>map:{m}', p), 'index', 'contiguous'), 'root', 'header-50893-v2'), 'locale', line['locale']) for p in (plan, *others)]
@@ -80,8 +82,10 @@ def client(path, plan, others=()):
 
 def tree(d): return {str(p.relative_to(d)): (p.lstat().st_mode, p.read_bytes() if p.is_file() else None) for p in d.rglob('*')} if d.exists() else None
 code_of = lambda r: (re.search(rb'"code":"([^"]*)', r[2]) or [b'', b'ok' if r[0] == 0 else b'crash'])[1].decode()
-def run(program, line, report):
-    r = subprocess.run([program, *map(str, line)], capture_output=True, timeout=600, stdin=subprocess.DEVNULL, env={**os.environ, 'FOREVER_PRODUCT_DIAGNOSTIC': str(report)} if report else None); return r.returncode, r.stdout, r.stderr
+class Long(Exception): pass
+def run(program, line, report, most=600):
+    try: r = subprocess.run([program, *map(str, line)], capture_output=True, timeout=most, stdin=subprocess.DEVNULL, env={**os.environ, 'FOREVER_PRODUCT_DIAGNOSTIC': str(report)} if report else None); return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired: raise Long from None
 
 def halfway(d, mask):
     """Takes a finished package back to a state that a stopped run leaves."""
@@ -107,7 +111,8 @@ def paired(n):
         plans = client(str(d / 'client'), pick(23), [pick(20), budgets(pick(22))]); good = True; (d / 'scratch').mkdir(mode=0o700)
         for name, t in zip(('plan', 'ground.plan', 'models.plan'), plans): (d / name).write_text(t)
         for name in ('ground', 'models'):
-            if good: good = run(SIGNED, ['extract', '--plan', d / f'{name}.plan', '--client', d / 'client', '--output', d / name, *(['--scratch', d / 'scratch'] if name == 'models' else [])], None)[0] == 0
+            try: good = good and run(SIGNED, ['extract', '--plan', d / f'{name}.plan', '--client', d / 'client', '--output', d / name, *(['--scratch', d / 'scratch'] if name == 'models' else [])], None, 4)[0] == 0
+            except Long: good = False  # Some worlds take the first program minutes.
         shutil.rmtree(d / 'scratch')
         if good: break
         for name in ('client', 'ground', 'models'): shutil.rmtree(d / name, ignore_errors=True)
@@ -120,7 +125,33 @@ def paired(n):
     links = ['--terrain-package', pairs[0], '--terrain-plan', pairs[1], '--vmap-package', pairs[2], '--vmap-plan', pairs[3]]
     if odds(2): del links[R.randrange(4) * 2:][:2]
     return dict(d=d, line=['--plan', d / 'plan', '--client', d / 'client', '--output', d / 'out', *links], report=None, inspect=False, mask=0, seed=R.getrandbits(32), v=23, links=links)
+KNOWN = [l.split('\t')[1:] for l in max((p.read_text() for p in PLANS.glob('2[0-9].*')), key=lambda t: t.count('\ndb2\t')).split('\n') if l.startswith('db2\t')]
+def studied(n):
+    """The three commands that need no keys, each on the same client."""
+    d = DIR / str(n); d.mkdir(); v = R.choice([15, 16, 17, 18, 19, 20, 20, 22, 25, 26, 26, 26, 40, 51, R.choice([5, 14, 58, 62])]); t = pick(v); some = R.sample(KNOWN, min(len(KNOWN), 14))
+    more = ''.join(f'db2\t{a}\t{b}\n' for a, b in some if f'\t{b}\n' not in t); done = client(str(d / 'client'), t + more); (d / 'plan').write_text(done.replace(more, '') if more else done)
+    ids = sorted({int(b) for _, b in some} | {int(b) for _, b in KNOWN if f'\t{b}\n' in t})[:40]; around = [d / 'client' / 'report', d / 'none' / 'report', d / 'plan', '/', '/report', 'report', d, f'{d}/../{n}/report', f'{d}/./report', d / '.git' / 'report', d / 'link' / 'report']
+    (d / 'link').symlink_to(d); lines = []
+    for command, low, high in (('census-db2', 16, 57), ('probe-encoding', 15, 20), ('inspect-db2', 0, 99)):
+        if command == 'probe-encoding' and not low <= v <= high and not odds(10): continue
+        out = R.choice(around) if odds(4) else R.choice([d / 'report'] * 9 + [f'{d}//report', f'{d}/report/'])
+        line = [command, '--plan', d / 'plan', '--client', d / 'client' if odds(98) else R.choice([d / 'none', d, d / 'plan', f'{d}/link/client', f'{d}/client/']), '--output', out]
+        if command != 'census-db2':
+            chosen = R.sample(ids, R.randrange(1, len(ids))) + ([R.choice([1, 77, 7001, 424])] if odds(30 if command[0] == 'p' else 3) else []); chosen += chosen[:1] if odds(2) else []
+            for i in chosen: line += ['--file-data-id', i]
+        lines.append(line)
+    if odds(4): p = R.choice([f for f in (d / 'client').rglob('*') if f.is_file()]); p.write_bytes(damage(p.read_bytes() or b'x'))
+    if odds(3): (d / '.git').mkdir()
+    return dict(d=d, v=v, lines=lines)
+def study(job):
+    d = job['d']; found = []
+    for line in job['lines']:
+        a, b = ((run(p, line, None), look(d)) for p in (SIGNED, BLOOD)); differ('studied', job, line, a, b); found.append(line[0] + ' ' + code_of(a[0]))
+        for w in re.findall(rb'"(?:state_reason|rejection_class|blte_code|reason_code)":"([^"]*)', a[1][1] or b''): report_kinds[line[0][:6] + ' ' + w.decode()] += 1
+    if d not in wrong: shutil.rmtree(d)
+    return job['v'], found
 def prepare(n):
+    if STUDIES: return studied(n)
     if WANTED == [23]: return paired(n)
     d = DIR / str(n); d.mkdir(); t = R.choice([p for p in sorted(PLANS.iterdir()) if WANTED is None or int(p.name.split('.')[0]) in WANTED]).read_text(); t = client(str(d / 'client'), t)
     (d / 'plan').write_text(t); line = ['--plan', d / 'plan', '--client', d / 'client', '--output', d / 'out']
@@ -157,7 +188,9 @@ def both(job):
     if job['inspect']:
         line = ['inspect', *job['line'][:4], *(['--keys', d / 'keys'] if (d / 'keys').exists() else [])]; a, b = ((run(p, line, None), look(d)) for p in (SIGNED, BLOOD)); differ('inspected', job, line, a, b)
     for program in (SIGNED, BLOOD):
-        r = run(program, ['extract', *job['line']], job['report']); s = look(d); seen.append((r, s))
+        try: r = run(program, ['extract', *job['line']], job['report'], 20 if job['v'] == 23 and program == SIGNED else 600)
+        except Long: shutil.rmtree(d); return job['v'], ['too long for the first program, not compared']
+        s = look(d); seen.append((r, s))
         if job['v'] == 23 and r[0] == 0 and program == SIGNED:
             line = ['verify-links', '--plan', d / 'plan', '--output', d / 'out', *job['links']]; differ('checked', job, line, *((run(p, line, None), look(d)) for p in (SIGNED, BLOOD)))
         if program == SIGNED and r[0] == 0 and out.exists(): shutil.copytree(out, d / 'start')
@@ -179,7 +212,7 @@ codes = collections.Counter(); by = collections.defaultdict(collections.Counter)
 for at in range(0, COUNT, 24):  # The random numbers are drawn in one order; the runs go side by side.
     jobs = [prepare(n) for n in range(at, min(at + 24, COUNT))]
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        for v, found in pool.map(both, jobs):
+        for v, found in pool.map(study if STUDIES else both, jobs):
             for c in found: codes[c] += 1; by[v][c] += 1
 for v in sorted(by): print(f'v{v}:', dict(by[v]))
 print('reports:', dict(report_kinds)); print(dict(codes)); print('identical' if not wrong else f'{len(wrong)} different', 'runs:', COUNT)

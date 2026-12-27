@@ -72,14 +72,10 @@ tally, bad = collections.Counter(), 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for arguments, a, b in pool.map(compare, [["inspect", "--plan", f] for f in files[:1500]] + [arguments() for _ in range(int(count))]):
         code = re.search(rb'"code":"([^"]*)"', a[2])
-        if b"blood_port_pending" in b[2]:
-            # The Rust program went on to work that this port does not do yet.
-            tally["pending"] += 1
-            continue
         tally[code[1].decode() if code else "ok"] += 1
         if a != b:
             bad += 1
             if bad <= 5: print("differs:", arguments, a, b, sep="\n  ")
 for k, v in sorted(tally.items()): print(v, k)
-print("different" if bad else "identical", "commands:", bad or sum(tally.values()) - tally["pending"])
+print("different" if bad else "identical", "commands:", bad or sum(tally.values()))
 sys.exit(1 if bad else 0)
