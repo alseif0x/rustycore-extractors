@@ -58,7 +58,7 @@ test "space counts keep unknown inodes apart from zero" {
 }
 
 test "a lease holds for its owner, and another open breaks it" {
-    provide { std.sys.Host, platform.lease.Sys, platform.mount.Sys, platform.space.Sys } {
+    provide { std.sys.Host, std.os.Libc, platform.lease.Sys, platform.mount.Sys, platform.space.Sys } {
         let temp = std.r#test.TempDir.with_prefix("rce-blood-platform")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()

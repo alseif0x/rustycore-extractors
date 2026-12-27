@@ -363,10 +363,10 @@ fn selected_source(root: str, file: PlanFile, path: str, most: u64) -> SelectedS
 
 fn fits(source: extractor.plan.Plan, v: u8, p: extractor.plan.Plan) -> bool { source.version() == v && source.build == 70450 && source.catalog == db2.catalog.Catalog.Build70450 && source.locale == p.locale }
 
-/// Checks navigation for one map against its terrain and geometry packages.
-pub fn selected_navigation(p: extractor.plan.Plan, given: str, expected: Option<casc.package.Context>, inputs: SelectedInputs) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
-    p.validate()?
-    let map = selected_map(p)?
+/// The two packages, whole and sound, with their records and plans.
+struct Pair { output: str, terrain_plan: PlanFile, vmap_plan: PlanFile, terrain: SelectedSource, vmap: SelectedSource, terrain_facts: extractor.terrain.Coverage, vmap_facts: extractor.geometry.Coverage }
+
+fn Pair.open(p: extractor.plan.Plan, given: str, inputs: SelectedInputs) -> Pair needs { std.os.Libc } fails { extractor.Error } {
     let terrain_plan = PlanFile.open(inputs.terrain_plan)?
     let vmap_plan = PlanFile.open(inputs.vmap_plan)?
     if !fits(terrain_plan.plan, 20, p) || !fits(vmap_plan.plan, 22, p) { fail no("product_navigation_input_profile") }
@@ -383,15 +383,33 @@ pub fn selected_navigation(p: extractor.plan.Plan, given: str, expected: Option<
     let vmap = selected_source(vmap_root, vmap_plan, extractor.geometry.coverage_path(22), MAX_GEOMETRY_RECORD)?
     let vmap_facts = extractor.geometry.Coverage.parse(vmap.record, 22)?
     if vmap_facts.context != vmap.summary.context { fail no("product_navigation_coverage") }
-    if terrain.summary.context.source_sha256 != vmap.summary.context.source_sha256 || terrain.summary.context.locale != p.locale || vmap.summary.context.locale != p.locale { fail no(BAD_CONTEXT) }
-    let out = selected_output(p, output, expected)?
-    if out.facts is .One(c) { check_binding(map, c.identity, terrain.identity, terrain_facts, vmap.identity, vmap_facts)? } else { fail no(BAD_CONTEXT) }
+    Pair { output, terrain_plan: move terrain_plan, vmap_plan: move vmap_plan, terrain: move terrain, vmap: move vmap, terrain_facts: move terrain_facts, vmap_facts: move vmap_facts }
+}
+
+/// Both packages and plans must still be the ones that were read.
+fn Pair.verify(s: Pair) needs { std.os.Libc } fails { extractor.Error } {
     let budget: u64 = 0
-    if vmap_plan.plan.disk is .Some(d) { budget = d.output_bytes }
-    still_the_same(vmap_root, vmap.summary, vmap.files, casc.package.Limits { total_bytes: budget })?
-    still_the_same(terrain_root, terrain.summary, terrain.files, extractor.terrain.package_limits(20, .None))?
-    terrain_plan.verify()?
-    vmap_plan.verify()?
+    if s.vmap_plan.plan.disk is .Some(d) { budget = d.output_bytes }
+    still_the_same(s.terrain.root, s.terrain.summary, s.terrain.files, extractor.terrain.package_limits(20, .None))?
+    still_the_same(s.vmap.root, s.vmap.summary, s.vmap.files, casc.package.Limits { total_bytes: budget })?
+    s.verify_plans()?
+}
+fn Pair.verify_plans(s: Pair) needs { std.os.Libc } fails { extractor.Error } {
+    s.terrain_plan.verify()?
+    s.vmap_plan.verify()?
+}
+
+/// Checks navigation for one map against its terrain and geometry packages.
+pub fn selected_navigation(p: extractor.plan.Plan, given: str, expected: Option<casc.package.Context>, inputs: SelectedInputs) -> casc.package.Summary needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    let map = selected_map(p)?
+    let s = Pair.open(p, given, inputs)?
+    let a = s.terrain.summary.context
+    let b = s.vmap.summary.context
+    if a.source_sha256 != b.source_sha256 || a.locale != p.locale || b.locale != p.locale { fail no(BAD_CONTEXT) }
+    let out = selected_output(p, s.output, expected)?
+    if out.facts is .One(c) { check_binding(map, c.identity, s.terrain.identity, s.terrain_facts, s.vmap.identity, s.vmap_facts)? } else { fail no(BAD_CONTEXT) }
+    s.verify()?
     out.summary
 }
 

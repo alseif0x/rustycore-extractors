@@ -2,6 +2,7 @@
 """Whole synthetic clients with models to place: collisions.py SEED COUNT NEW_DIR OUTPUT"""
 from worlds import *
 argv = sys.argv; sys.argv = ['', argv[1], '0', os.devnull]; V = load('vmapcases', 'vmap-parity/cases.py'); sys.argv = argv
+CALM = False  # Set to leave most files as they should be.
 GODI = 1266277; ch = V.ch; NAMES = [b'A.M2', b'World\\b c.mdx', b'World/Tree/OAK.MDL', b'dir\\house.wmo', b'x\\Tower_1.WMO', b'd\\B C.M2']
 def words(l): return b''.join(P('<I', v & M32) for v in l)
 def m2():
@@ -45,14 +46,17 @@ def placements(m2s, wmos, few=False):
         if m is not None: b += P('<II', m if isinstance(m, int) else long.index(m), uid()) + near(R.choice([9, 200, 900])) + P('<4H', (8 if isinstance(m, int) else 0) | R.choice([0, 4]), R.randrange(3), R.randrange(9), R.choice([0, 1024]))
     return out + ch(b'MDDF', a) + ch(b'MODF', b)
 
-def build_world(scope, named):
+def build_world(scope, named, base=None, ground=None):
+    """`base`: another build and catalog. `ground`: makes a tile's terrain file; without it there is none."""
     loose = scope > 24; target = 0 if scope == 0 else 1 if scope in (1, 25) else 3 if scope == 24 else 4 if scope in (26, 28) else 2
     build = {0: R.choice([70170, 70205]), 1: 70374, 2: 70450, 3: R.choice([70863, 71619]), 4: 70425}[target]; cat = {0: 0, 1: 3, 2: 5, 3: 6, 4: 4}[target]
+    if base: build, cat = base
     files = {}; names = {}; seal = {}; lost = set(); locked = set(); num = [5000]; m2s = []; wmos = []; care = scope >= 5; accept = 0 if scope in (0, 1, 2, 3, 4) else 2
     def new():
         num[0] += 1; return num[0]
     def bad(i, p):
         """Sometimes a file is not listed, not stored or locked."""
+        if CALM and R.random() < .95: return False
         r = R.random(); p = max(p, .12) if loose and p < .15 else p
         if r < p: files.pop(i, 0); return True
         if loose and R.random() < .8: return False
@@ -99,8 +103,13 @@ def build_world(scope, named):
             x, y = spot; t = new(); tiles[x, y] = t; files[t] = ch(b'MVER', P('<I', 18)) + placements(m2s, wmos); bad(t, .004)
             if t in files and R.random() < .004: files[t] = damage(files[t])
             if not by_id: names[t] = up(b'WORLD\\MAPS\\' + directory.upper() + b'\\' + directory.upper() + b'_%d_%d_OBJ0.ADT' % (x, y)) if directory.isascii() else 7 + t
-        main = bytearray(32768); maid = bytearray(131072)
-        for (x, y), t in tiles.items(): struct.pack_into('<II', main, (y * 64 + x) * 8, 1, 0); struct.pack_into('<II', maid, (y * 64 + x) * 32, 9, t)
+        main = bytearray(32768); maid = bytearray(131072); under = {}
+        for (x, y), t in tiles.items():
+            under[x, y] = 9
+            if not ground: continue
+            g = under[x, y] = new(); files[g] = ground(i, x, y); bad(g, .01)
+            if not by_id: names[g] = up(b'WORLD\\MAPS\\' + directory.upper() + b'\\' + directory.upper() + b'_%d_%d.ADT' % (x, y)) if directory.isascii() else 7 + g
+        for (x, y), t in tiles.items(): struct.pack_into('<II', main, (y * 64 + x) * 8, 1, 0); struct.pack_into('<II', maid, (y * 64 + x) * 32, under[x, y], t)
         files[w] = ch(b'MVER', P('<I', 18)) + ch(b'MPHD', P('<I', 0x200 if by_id else 0) + bytes(28)) + ch(b'MAIN', bytes(main)) + (ch(b'MAID', bytes(maid)) if by_id and R.random() < .995 else b'') + (placements([], wmos, True) if R.random() < .4 else b''); bad(w, .1 if scope >= 4 else .008)
         if target == 3 and R.random() < .1: locked.add(w)
         both = R.random() < .5; maps.append((i, {0: directory, 1: R.choice([b'Name', b'']), 13: parent if both else -1, 14: R.choice([-1, 55]) if both and parent != -1 else -1 if both else parent, 21: 0 if R.random() < .06 else w}))

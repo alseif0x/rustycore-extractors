@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver.rs, driver/terrain_v12.rs, terrain_v13.rs and terrain_v20.rs).
+/// Writes the terrain of a client.
+namespace extractor.make
+
+fn terrain_limits(f: Option<extractor.terrain.Form>) -> casc.terrain.Limits {
+    let .Some(form) = f else { return casc.terrain.Limits {} }
+    let l = casc.terrain.Limits.of(extractor.terrain.mode(form))
+    l.max_output_bytes = extractor.terrain.OUTPUT_BYTES - extractor.terrain.COVERAGE_BYTES
+    l
+}
+
+/// The first versions: any selection, and every tile must be there.
+fn Job.terrain(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc } fails { extractor.Error } {
+    let chosen: casc.terrain.Selection = .AllMaps
+    if j.domain is .Some(d) { chosen = .MapIds(d.ids()) } else {
+        match j.plan.terrain {
+            .All => {}
+            .Map(id) => { chosen = .MapIds([id]) }
+            .Tile(id, x, y) => { chosen = .Tiles([casc.terrain.TileRequest { map_id: id, x, y }]) }
+            .None => fail no("product_terrain_selection")
+        }
+    }
+    let r = casc.terrain.Run.new(.Legacy, .Full, move chosen, j.plan.pack, terrain_limits(.None))
+    while true {
+        match move (r.next(mut j.store) catch { e => fail no(e.code()) }) {
+            .Tile(t, d) => put(mut run, .Terrain, casc.terrain.map_relative_path(t.map_id, t.tile_x, t.tile_y) catch { e => fail no(e.code()) }, d.bytes)?
+            .TileList(id, b) => put(mut run, .Terrain, extractor.terrain.list_path(id), b)?
+            .Done(_) => return
+            _ => {}
+        }
+    }
+}
+
+/// The later versions: whole maps, and a record of what the client has of them.
+fn Job.available_terrain(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc } fails { extractor.Error } {
+    let form = extractor.terrain.form(j.version)
+    let build = j.plan.build
+    let wanted = j.plan.terrain
+    let source: Option<MapSource> = .None
+    if form == extractor.terrain.Form.Authenticated { source = .Some(j.map_source(wanted)?) }
+    let chosen: casc.terrain.Selection = match wanted { .All => .AllMaps, .Map(id) => .MapIds([id]), _ => fail no("product_terrain_selection") }
+    let r = casc.terrain.Run.new(extractor.terrain.target(build), extractor.terrain.mode(form), move chosen, j.plan.pack, terrain_limits(.Some(form)))
+    let seen = extractor.terrain.Seen { maps: [] }
+    let outcomes: Vec<casc.terrain.MapOutcome> = []
+    while true {
+        match move (r.next(mut j.store) catch { e => fail no(e.code()) }) {
+            .MapSource | .Source(_) => {}
+            .Tile(t, d) => {
+                put(mut run, .Terrain, casc.terrain.map_relative_path(t.map_id, t.tile_x, t.tile_y) catch { e => fail no(e.code()) }, d.bytes)?
+                seen.tile(t.map_id, t.tile_x, t.tile_y)?
+            }
+            .TileList(id, b) => {
+                seen.list(id, b, build)?
+                // The list closes its map: it names just the tiles that were made.
+                if !seen.maps[extractor.terrain.place(seen.maps, id)].agrees() { fail no("product_terrain_coverage") }
+                put(mut run, .Terrain, extractor.terrain.list_path(id), b)?
+            }
+            .Outcome(o) => {
+                if source is .Some(s) { if o.plan_index >= s.selected.len() || s.selected[o.plan_index].id != o.map_id || s.selected[o.plan_index].ordinal != o.ordinal { fail unproven() } }
+                outcomes.push(o)
+            }
+            .Done(_) => break
+        }
+    }
+    for m in seen.maps { if !m.agrees() { fail no("product_terrain_coverage") } }
+    if form == extractor.terrain.Form.Full {
+        // This form has its maps by number and only counts their tiles.
+        for i in 0..seen.maps.len() { outcomes.push(casc.terrain.MapOutcome { map_id: seen.maps[i].id, plan_index: i, ordinal: 0, wdt: .Loaded, known_present_tiles: .Some(seen.maps[i].count()), converted_tiles: seen.maps[i].count(), missing_root_adts: 0 }) }
+    }
+    let .Some(map) = r.map.take() else { fail no("product_terrain_coverage") }
+    let files: Vec<u32> = []
+    if source is .Some(s) {
+        if s.rows != map.materialized_rows || s.selected.len() != outcomes.len() { fail unproven() }
+        for m in s.selected { files.push(m.file) }
+    }
+    let record = extractor.terrain.Coverage { form, context: c, selection: wanted, pack: j.plan.pack, map: move map, maps: move outcomes, files: move files }
+    let text = record.render()?
+    j.unchanged()?
+    put(mut run, .Terrain, extractor.terrain.coverage_path(form), std.bytes.of_str(text))?
+    j.unchanged()?
+}
+
+fn unproven() -> extractor.Error { no("product_terrain_coverage_authentication") }
+
+/// A chosen map, with its place in the whole list and its file.
+@derive(Copy)
+struct ChosenMap { ordinal: u64, id: u32, file: u32 }
+struct MapSource { rows: u64, selected: Vec<ChosenMap> }
+
+/// The maps and their files, read apart from the conversion.
+fn Job.map_source(mut j: Job, wanted: extractor.plan.Selection) -> MapSource needs { std.os.Libc } fails { extractor.Error } {
+    let build = j.plan.build
+    let s = j.store.read_available(gate_of(j.version), casc.terrain.MAP_ID, casc.store.Bounds { max_decoded: extractor.tables.MAX_TABLE_BYTES }) catch { _ => fail unproven() }
+    let read = db2.available.read<db2.sources.MapFields, casc.store.AvailableSource>(s, if terrain.maps.is_schema_bound_build(build) { .Build70862 } else { .Build70450 }) catch { _ => fail unproven() }
+    let db2.available.AvailableRecords { records, .. } = move read
+    let rows = db2.sources.terrain_maps(move records) catch { _ => fail unproven() }
+    let out = MapSource { rows: rows.len(), selected: [] }
+    for i in 0..rows.len() {
+        let id = rows[i].id
+        if wanted is .Map(one) { if id != one { continue } }
+        let file = rows[i].fields.wdt_file_data_id
+        if file <= 0 { fail unproven() }
+        out.selected.push(ChosenMap { ordinal: i, id, file: file.to_u32() })
+    }
+    let good = match wanted { .All => out.selected.len() <= extractor.terrain.MAX_MAPS, .Map(_) => out.selected.len() == 1, _ => fail no("product_terrain_selection") }
+    if !good { fail unproven() }
+    j.unchanged() catch { _ => fail unproven() }
+    out
+}

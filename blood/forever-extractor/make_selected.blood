@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/navigation_v23.rs).
+/// Makes navigation for one map from its terrain and geometry packages. The
+/// map list and the liquids come from the client itself, and the record binds
+/// all three together.
+namespace extractor.verify
+
+const BAD_MAPS: str = "product_navigation_map_source"
+const BAD_CLOSURE: str = "product_navigation_closure"
+const BAD_LIQUIDS: str = "product_navigation_liquid_type"
+const BAD_OUTPUT: str = "product_navigation_output"
+const LIQUID_TYPES_ID: u32 = 1371380
+
+/// The map list of the client, read for each of its three uses.
+struct MapInputs { rows: db2.available.AvailableRecords<db2.sources.NavigationMapFields>, wdts: Map<u32, u32>, parents: Set<u32>, snapshot: navigation.sealed.MapSnapshot }
+
+fn map_code(e: db2.RecordError) -> extractor.Error { no(e.code()) }
+
+/// The three uses must see the same rows in the same order.
+fn same_rows<A, B>(a: db2.available.AvailableRecords<A>, b: db2.available.AvailableRecords<B>) -> bool {
+    if a.sections != b.sections || a.records.direct.len() != b.records.direct.len() || a.records.copies.len() != b.records.copies.len() { return false }
+    for i in 0..a.records.direct.len() { if a.records.direct[i].id != b.records.direct[i].id { return false } }
+    for i in 0..a.records.copies.len() { if a.records.copies[i].new_id != b.records.copies[i].new_id || a.records.copies[i].source_id != b.records.copies[i].source_id { return false } }
+    true
+}
+
+fn read_maps(mut store: casc.store.LocalStore) -> MapInputs needs { std.os.Libc } fails { extractor.Error } {
+    let most = navigation.sealed.MAX_MAP_BYTES
+    let source = store.read_available(.Exact(70450), casc.collision.MAPS_ID, casc.store.Bounds { max_decoded: most }) catch { e => fail no(e.code()) }
+    let rows = db2.available.read<db2.sources.NavigationMapFields, casc.store.AvailableSource>(source, .Build70450) catch { e => fail map_code(e) }
+    let terrain = db2.available.read<db2.sources.MapFields, casc.store.AvailableSource>(source, .Build70450) catch { e => fail map_code(e) }
+    let vmap = db2.available.read<db2.sources.VMapFields, casc.store.AvailableSource>(source, .Build70450) catch { e => fail map_code(e) }
+    if !same_rows(rows, terrain) || !same_rows(rows, vmap) { fail no(BAD_MAPS) }
+    let wdts: Map<u32, u32> = Map.new()
+    for r in vmap.records.direct {
+        if wdts.contains(r.id) { fail no(BAD_MAPS) }
+        wdts.insert(r.id, r.fields.wdt_file_data_id.to_u32())
+    }
+    let db2.available.AvailableRecords { records: of_vmap, .. } = move vmap
+    let all = db2.sources.vmap_maps(move of_vmap) catch { e => fail map_code(e) }
+    let parents: Set<u32> = Set.new()
+    for r in all { if r.fields.parent_map_id >= 0 { parents.insert(r.fields.parent_map_id.to_u32()) } }
+    let db2.available.AvailableRecords { records: of_terrain, .. } = move terrain
+    let some = db2.sources.terrain_maps(move of_terrain) catch { e => fail map_code(e) }
+    let snapshot = snapshot_of(source, rows, some.len(), all.len())?
+    MapInputs { rows: move rows, wdts: move wdts, parents: move parents, snapshot }
+}
+
+/// The readable bytes with their places, and what was decoded from them.
+fn snapshot_of(s: casc.store.AvailableSource, rows: db2.available.AvailableRecords<db2.sources.NavigationMapFields>, of_terrain: u64, of_vmap: u64) -> navigation.sealed.MapSnapshot fails { extractor.Error } {
+    let d = s.data
+    let size = d.backing.len()
+    let bad = s.file_data_id == 0 || size == 0 || size > navigation.sealed.MAX_MAP_BYTES || d.available > size || d.coverage.is_empty() || d.coverage.len() > navigation.sealed.MAX_MAP_RANGES
+    if bad || (!d.full_ckey_verified && !s.encoded_key_authenticated) || (d.full_ckey_verified && d.available != size) { fail no(BAD_MAPS) }
+    let o = std.bytes.Bytes.new()
+    o.push_str("rustycore-v23-map-available-snapshot-v2")
+    o.push_byte(0)
+    o.push_u64_le(size)
+    o.push_u64_le(d.available)
+    extractor.record.put_bit(mut o, d.full_ckey_verified)
+    extractor.record.put_bit(mut o, s.encoded_key_authenticated)
+    o.push_u64_le(d.coverage.len())
+    let at: u64 = 0
+    let open: u64 = 0
+    for r in d.coverage {
+        if r.offset != at || r.offset + r.bytes > size { fail no(BAD_MAPS) }
+        o.push_u64_le(r.offset)
+        o.push_u64_le(r.bytes)
+        o.push_byte(if r.available { 1 } else { 2 })
+        at = r.offset + r.bytes
+        if !r.available { continue }
+        if r.bytes != 0 { o.push_bytes(d.range(r.offset, r.bytes) catch { _ => fail no(BAD_MAPS) }) }
+        open += r.bytes
+    }
+    if at != size || open != d.available { fail no(BAD_MAPS) }
+    let direct = rows.records.direct.len()
+    let copies = rows.records.copies.len()
+    let decoded = facts_of(rows, of_terrain, of_vmap)?
+    let declared_rows: u64 = 0
+    let declared_copies: u64 = 0
+    for k in rows.sections {
+        declared_rows += k.declared_records.to_u64()
+        declared_copies += k.declared_copies.to_u64()
+    }
+    let most = navigation.sealed.MAX_MAP_ROWS
+    if declared_rows > most || declared_copies > most || direct > declared_rows || copies > declared_copies || of_vmap < direct || of_terrain > direct + copies || of_vmap > direct + copies { fail no(BAD_MAPS) }
+    navigation.sealed.MapSnapshot {
+        file_data_id: s.file_data_id, declared_bytes: size, available_bytes: d.available, full_ckey_verified: d.full_ckey_verified, encoded_key_authenticated: s.encoded_key_authenticated, range_count: d.coverage.len()
+        section_count: rows.sections.len(), declared_direct_rows: declared_rows, declared_copy_pairs: declared_copies, direct_rows: direct, copy_pairs: copies, terrain_materialized_rows: of_terrain, vmap_materialized_rows: of_vmap
+        decoded_sha256: decoded, snapshot_sha256: casc.sha256(o)
+    }
+}
+
+fn facts_of(rows: db2.available.AvailableRecords<db2.sources.NavigationMapFields>, of_terrain: u64, of_vmap: u64) -> [u8; 32] fails { extractor.Error } {
+    let most = navigation.sealed.MAX_MAP_ROWS
+    let direct = rows.records.direct.len()
+    let copies = rows.records.copies.len()
+    // The Rust crate gives this record four MiB.
+    let size = 39 + 40 + rows.sections.len() * 13 + direct * 14 + copies * 8
+    if size > 4 * 1_048_576 || direct > most || copies > most || of_terrain > most || of_vmap > most { fail no(BAD_MAPS) }
+    let o = std.bytes.Bytes.with_capacity(size)
+    o.push_str("rustycore-v23-map-decoded-facts-v2")
+    o.push_byte(0)
+    o.push_u64_le(of_terrain)
+    o.push_u64_le(of_vmap)
+    o.push_u64_le(rows.sections.len())
+    for k in rows.sections {
+        o.push_u32_le(k.ordinal)
+        o.push_u32_le(k.declared_records)
+        o.push_u32_le(k.declared_copies)
+        o.push_byte(if k.state == db2.available.SectionState.Admitted { 1 } else { 2 })
+    }
+    o.push_u64_le(direct)
+    for r in rows.records.direct {
+        o.push_u32_le(r.id)
+        o.push_byte(r.fields.map_type)
+        o.push_byte(r.fields.instance_type.to_u8())
+        o.push_u16_le(r.fields.parent_map_id.to_u16())
+        o.push_u16_le(r.fields.cosmetic_parent_map_id.to_u16())
+        o.push_u32_le(r.fields.flags.to_u32())
+    }
+    o.push_u64_le(copies)
+    for c in rows.records.copies {
+        o.push_u32_le(c.new_id)
+        o.push_u32_le(c.source_id)
+    }
+    casc.sha256(o)
+}
+
+fn read_liquids(mut store: casc.store.LocalStore) -> (navigation.sealed.LiquidSnapshot, navigation.models.LiquidTypes) needs { std.os.Libc } fails { extractor.Error } {
+    let most: u64 = 16 * 1_048_576
+    let f = store.read_file(LIQUID_TYPES_ID, casc.store.Bounds { max_decoded: most }) catch { e => fail no(e.code()) }
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    if bytes.is_empty() || bytes.len() > most { fail no(BAD_LIQUIDS) }
+    let rows = db2.sources.read<db2.sources.LiquidTypeFields>(bytes, .Build70450) catch { e => fail map_code(e) }
+    if rows.direct.len() > navigation.sealed.MAX_MAP_ROWS || rows.copies.len() > navigation.sealed.MAX_MAP_ROWS { fail no(BAD_LIQUIDS) }
+    let types = navigation.models.LiquidTypes.new(rows.direct) catch { e => fail no(e.code()) }
+    (navigation.sealed.LiquidSnapshot { file_data_id: LIQUID_TYPES_ID, bytes: bytes.len(), direct_rows: rows.direct.len(), copy_pairs: rows.copies.len(), sha256: casc.sha256(bytes) }, move types)
+}
+
+/// The chosen map and those that it takes tiles from.
+fn closure_of(p: navigation.inventory.Plan, m: MapInputs, selected: u32) -> Vec<navigation.sealed.ClosureMap> fails { extractor.Error } {
+    if p.maps.is_empty() || p.maps.len() > 4096 { fail no(BAD_CLOSURE) }
+    let rows: Map<u32, u64> = Map.new()
+    for i in 0..m.rows.records.direct.len() { rows.insert(m.rows.records.direct[i].id, i) }
+    let out: Vec<navigation.sealed.ClosureMap> = []
+    let outputs: u64 = 0
+    let found = false
+    for k in p.maps {
+        let .Some(i) = rows.lookup(k.map_id) else { fail no(BAD_CLOSURE) }
+        let .Some(wdt) = m.wdts.lookup(k.map_id) else { fail no(BAD_CLOSURE) }
+        let f = m.rows.records.direct[i].fields
+        let parent: Option<u32> = if f.parent_map_id >= 0 { .Some(f.parent_map_id.to_u32()) } else { .None }
+        let cosmetic: Option<u32> = if f.cosmetic_parent_map_id >= 0 { .Some(f.cosmetic_parent_map_id.to_u32()) } else { .None }
+        if k.output { outputs += 1 }
+        found = found || k.output && k.map_id == selected
+        out.push(navigation.sealed.ClosureMap { id: k.map_id, root: k.root_map_id, parent, cosmetic_parent: cosmetic, wdt_file_data_id: wdt, output: k.output, is_parent: m.parents.contains(k.map_id), tiles: k.count })
+    }
+    out.sort_by_key { c => c.id }
+    if outputs != 1 || !found { fail no(BAD_CLOSURE) }
+    for i in 0..out.len() { if out[i].root != out[0].root || (i > 0 && out[i].id == out[i - 1].id) { fail no(BAD_CLOSURE) } }
+    out
+}
+
+/// Both packages must cover these maps, and come from this very map list.
+fn covered_maps(s: Pair, selected: u32, m: MapInputs, closure: [navigation.sealed.ClosureMap]) -> Vec<navigation.sealed.TerrainMap> fails { extractor.Error } {
+    let bad = "product_navigation_input_terrain_coverage"
+    let bad_vmap = "product_navigation_input_vmap_coverage"
+    let t = s.terrain_facts.map
+    let v = s.vmap_facts.map
+    let k = m.snapshot
+    if s.vmap_facts.selected != .Some(selected) || s.vmap_plan.plan.map_domain != .Some(selected) { fail no(BAD_CONTEXT) }
+    let whole = match s.terrain_facts.selection { .Map(id) => id == selected && closure.len() == 1, .All => true, _ => false }
+    if !whole { fail no(bad) }
+    let out: Vec<navigation.sealed.TerrainMap> = []
+    for c in closure {
+        let known: Option<u64> = .None
+        for a in s.terrain_facts.maps {
+            if a.map_id != c.id { continue }
+            if a.wdt == casc.terrain.WdtDisposition.Loaded && a.known_present_tiles == .Some(a.converted_tiles) && a.missing_root_adts == 0 && a.converted_tiles <= 4096 { known = a.known_present_tiles }
+            break
+        }
+        let .Some(n) = known else { fail no(bad) }
+        out.push(navigation.sealed.TerrainMap { id: c.id, loaded: true, known_present: n, converted: n, missing_root_adts: 0 })
+    }
+    if t.declared_bytes != k.declared_bytes || t.available_bytes != k.available_bytes || t.full_ckey_verified != k.full_ckey_verified || t.encoded_key_authenticated != k.encoded_key_authenticated || t.direct_rows != k.direct_rows || t.copy_records != k.copy_pairs || t.materialized_rows != k.terrain_materialized_rows || t.sections != m.rows.sections { fail no(bad) }
+    let depths = navigation.sealed.closure_depths(closure) catch { e => fail no(e.code()) }
+    let maps = s.vmap_facts.maps
+    if maps.len() != closure.len() { fail no(bad_vmap) }
+    for i in 0..closure.len() {
+        let a = maps[i]
+        let c = closure[i]
+        let parent = if c.parent.is_some() { c.parent } else { c.cosmetic_parent }
+        if a.id != c.id || a.parent != parent || a.file != c.wdt_file_data_id || a.depth != depths[i] || a.is_parent != c.is_parent { fail no(bad_vmap) }
+    }
+    if v.declared_bytes != k.declared_bytes || v.available_bytes != k.available_bytes || v.full != k.full_ckey_verified || v.encoded != k.encoded_key_authenticated || v.declared_rows != k.declared_direct_rows || v.declared_copies != k.declared_copy_pairs || v.rows != k.direct_rows || v.copies != k.copy_pairs || v.materialized != k.vmap_materialized_rows || !same_sections(v.sections, m.rows.sections) { fail no(bad_vmap) }
+    out
+}
+
+/// Makes navigation for one map; `resume` goes on with an earlier try.
+pub fn make_selected_navigation(p: extractor.plan.Plan, client: str, given: str, producer: [u8; 32], resume: bool, inputs: SelectedInputs) -> casc.package.Summary needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    p.validate()?
+    let selected = selected_map(p)?
+    let s = Pair.open(p, given, inputs)?
+    let options = casc.store.Options { locale: p.locale, index_layouts: [p.index; 16], root_layout: p.root, limits: casc.store.Limits.standard() }
+    let store = casc.store.LocalStore.open(client, options, .None, .Exact(70450)) catch { e => fail no(e.code()) }
+    if store.build.build != 70450 { fail no("product_build_mismatch") }
+    let a = s.terrain.summary.context
+    let b = s.vmap.summary.context
+    if a.source_sha256 != store.content_identity || b.source_sha256 != store.content_identity || a.locale != p.locale || b.locale != p.locale { fail no(BAD_CONTEXT) }
+    let maps = read_maps(mut store)?
+    let (liquid, types) = read_liquids(mut store)?
+    store.verify_unchanged() catch { e => fail no(e.code()) }
+    s.verify()?
+    let own = navigation.inventory.closure(maps.rows.records.direct, maps.rows.records.copies, selected, navigation.inventory.Limits {}) catch { e => fail no(e.code()) }
+    let folder = navigation.folders.Package.open("${s.terrain.root}/maps", "${s.vmap.root}/vmaps", maps.rows.records.direct, .One(move own, selected), 70450) catch { e => fail no(e.code()) }
+    let work = Selected { plan: p.clone(), selected, client: client.clone(), producer, resume, maps: move maps, liquid, types: move types }
+    let done = try work.run(s, mut store, mut folder)
+    folder.close()
+    done?
+}
+
+struct Selected { plan: extractor.plan.Plan, selected: u32, client: str, producer: [u8; 32], resume: bool, maps: MapInputs, liquid: navigation.sealed.LiquidSnapshot, types: navigation.models.LiquidTypes }
+
+fn Selected.run(w: Selected, s: Pair, mut store: casc.store.LocalStore, mut folder: navigation.folders.Package) -> casc.package.Summary needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let closure = closure_of(folder.plan, w.maps, w.selected)?
+    let terrain_maps = covered_maps(s, w.selected, w.maps, closure)?
+    let plan_sha256 = casc.sha256(std.bytes.of_str(w.plan.render()))
+    let identity = navigation.sealed.SourceIdentity {
+        selected_map: w.selected, build: w.plan.build, locale: w.plan.locale.name(), plan_sha256, producer_sha256: w.producer, current_source_sha256: store.content_identity
+        map: w.maps.snapshot, closure: move closure, liquid: w.liquid, terrain: s.terrain.identity, terrain_maps: move terrain_maps, vmap: s.vmap.identity
+    }
+    let text = identity.render() catch { e => fail no(e.code()) }
+    let c = casc.package.Context { build: w.plan.build, locale: w.plan.locale, components: 32, source_sha256: casc.sha256(text), plan_sha256, producer_sha256: w.producer }
+    check_binding(w.selected, identity, s.terrain.identity, s.terrain_facts, s.vmap.identity, s.vmap_facts)?
+    c.validate() catch { e => fail no(e.code()) }
+    store.verify_unchanged() catch { e => fail no(e.code()) }
+    s.verify_plans()?
+    let data = casc.store.join(w.client, "Data")
+    let protected: Vec<str> = [w.client.clone(), data.clone(), "$data/data", "$data/config", s.terrain.root.clone(), s.vmap.root.clone(), s.terrain_plan.path.clone(), s.vmap_plan.path.clone()]
+    let run = open_run(s.output, c, protected, navigation_limits(), w.resume)?
+    w.fill(s, mut store, mut folder, mut run, move identity, c) catch { e => {
+        run.close()
+        fail e
+    } }
+    run.finish() catch { e => fail no(e.code()) }
+}
+
+fn Selected.fill(w: Selected, s: Pair, mut store: casc.store.LocalStore, mut folder: navigation.folders.Package, mut run: casc.package.Run, move identity: navigation.sealed.SourceIdentity, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let m = navigation.sealed.MapCoverage { id: w.selected, root: identity.closure[0].root, state: .Planned }
+    let l = navigation.run.Chosen.first()
+    let t = make_map(mut run, mut folder, w.types, mut m, mut l)?
+    let calls = t.metadata_calls(folder)
+    let .Some(global) = m.global else { fail no(BAD_OUTPUT) }
+    if t.progress.maps != 1 || t.progress.tiles != m.tiles.len() { fail no(BAD_OUTPUT) }
+    s.verify()?
+    // The client is read once more: a folder that looks the same proves little.
+    let maps = read_maps(mut store)?
+    if maps.snapshot != w.maps.snapshot { fail no(CHANGED) }
+    if closure_of(folder.plan, maps, w.selected)? != identity.closure { fail no(CHANGED) }
+    let (liquid, _) = read_liquids(mut store)?
+    if liquid != identity.liquid || store.content_identity != identity.current_source_sha256 { fail no(CHANGED) }
+    folder.verify_unchanged() catch { e => fail no(e.code()) }
+    store.verify_unchanged() catch { e => fail no(e.code()) }
+    s.verify_plans()?
+    let record = navigation.sealed.Coverage {
+        context: c, identity: move identity, global_bytes: global.bytes, global_sha256: global.sha256, tiles: m.tiles.clone(), maps: t.progress.maps, written_tiles: t.progress.written_tiles, empty_tiles: t.progress.empty_tiles
+        output_bytes: t.progress.output_bytes, builder_work: t.builder_work, save_work: t.save_work, metadata_calls: calls
+    }
+    let b = record.render() catch { e => fail no(e.code()) }
+    let _ = run.put(.Navigation, navigation.sealed.PATH_V23, b.view_of()) catch { e => fail no(e.code()) }
+    run.finish_component(.Navigation) catch { e => fail no(e.code()) }
+}

@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/collision_geometry_v22.rs).
+/// Collision with a record of all that has no output. Each level of
+/// `extractor.geometry` accepts a little more than the one before it.
+namespace extractor.make
+
+const MIB: u64 = 1_048_576
+const GEOMETRY_LIMIT: str = "product_selected_geometry_limit"
+const GEOMETRY_SCHEMA: str = "product_selected_geometry_coverage_schema"
+const MODEL_CODE: str = "product_selected_geometry_model"
+
+fn geometry_scope(v: u8, map: Option<u32>) -> casc.collision.Scope {
+    if v == 62 { return .SchemaBound }
+    match extractor.geometry.level(v) {
+        1 => .Map(map ?? 0)
+        2 => .AllMaps
+        3 => .AbsentWdt
+        4 => .AbsentDoodad
+        5 => .ManyRequests
+        6 => .VacatedWmo
+        7 => .EmptyWmo
+        8 => .UnselectedWmo
+        9 => .FilteredWmo(.RequestHeavy)
+        10 => .FilteredWmo(.DependencyHeavy)
+        11 => .FilteredWmo(.SourceHeavy)
+        12 => .FilteredWmo(.ReadHeavy)
+        13 => .FilteredWmo(.ModelHeavy)
+        14 => .FilteredWmo(.SourceExpanded)
+        15 => .FilteredWmo(.ModelOutputExpanded)
+        16 => .FilteredWmo(.ModelBytesExpanded)
+        17 => .FilteredWmo(.SourceExpandedV2)
+        18 => .FilteredWmo(.PlacementExpanded)
+        19 => .FilteredWmo(.AssemblyExpanded)
+        20 => .FilteredWmo(.GameObjectExpanded)
+        21 => .FilteredWmo(.GameObjectMissingRootExpanded)
+        _ => .FilteredWmo(.GameObjectUnavailableExpanded)
+    }
+}
+
+/// How much a level may hold, and the code for each excess.
+struct Room {
+    models: u64
+    model_bytes: u64
+    placements: u64
+    domain: u64
+    vmo_bytes: u64
+    models_code: str
+    model_bytes_code: str
+    placements_code: str
+    map_code: str
+    domain_code: str
+}
+
+fn room_of(n: u8, b: extractor.plan.DiskBudget) -> Room {
+    let r = Room {
+        models: 4096, model_bytes: std.num.min(b.vmo_bytes, if n >= 16 { 512 * MIB } else { 384 * MIB })
+        placements: std.num.min(b.placement_bytes, if n >= 18 { 256 * MIB } else { 128 * MIB }), domain: std.num.min(b.map_bytes, if n >= 19 { 256 * MIB } else { 128 * MIB }), vmo_bytes: b.vmo_bytes
+        models_code: GEOMETRY_LIMIT, model_bytes_code: GEOMETRY_LIMIT, placements_code: GEOMETRY_LIMIT, map_code: GEOMETRY_LIMIT, domain_code: GEOMETRY_LIMIT
+    }
+    if n >= 15 {
+        r.models = 65_536
+        r.models_code = "product_selected_geometry_model_count_limit"
+        r.model_bytes_code = "product_selected_geometry_model_bytes_limit"
+    }
+    if n >= 18 {
+        r.placements_code = "product_selected_geometry_placement_bytes_limit"
+        r.map_code = "product_selected_geometry_placement_map_limit"
+    }
+    if n >= 19 { r.domain_code = "product_selected_geometry_assembled_domain_limit" }
+    r
+}
+
+/// A converted model; `source` is its place in the extractor.
+struct Shape { source: u64, name: str, bounds: Option<[u32; 6]>, bytes: std.bytes.Bytes, used: bool = false }
+
+/// What a run has given so far.
+struct Gathered { room: Room, shapes: Vec<Shape> = [], by_name: Map<str, u64>, model_bytes: u64 = 0, maps: Vec<Vec<u8>> = [], by_map: Map<u32, u64>, map_bytes: u64 = 0 }
+
+fn convert(m: casc.collision.Model) -> (Option<[u32; 6]>, std.bytes.Bytes) fails { extractor.Error } {
+    let l = vmap.vmo.Limits {}
+    if m.class == casc.collision.Class.M2 {
+        let raw = vmap.RawM2.parse(m.raw, vmap.Limits {}) catch { e => fail no(e.code()) }
+        let bounds: Option<[u32; 6]> = .Some(raw.bounds)
+        let vmap.vmo.Model { bytes, .. } = vmap.vmo.convert_m2(raw, l) catch { e => fail no(e.code()) }
+        return (bounds, move bytes)
+    }
+    let raw = vmap.wmo.RawWmo.parse(m.raw, vmap.wmo.ConversionLimits {}) catch { e => fail no(e.code()) }
+    let vmap.vmo.Model { bytes, .. } = vmap.vmo.convert_wmo(raw, l) catch { e => fail no(e.code()) }
+    (.None, move bytes)
+}
+
+fn is_plain_name(b: [u8]) -> bool {
+    if b.is_empty() || b.len() > vmap.placement.MAX_NAME_BYTES { return false }
+    for v in b { if v >= 128 || v == 47 || v == 92 { return false } }
+    true
+}
+
+/// Converts a model as soon as it is read, if it has collision.
+fn Gathered.model(mut g: Gathered, models: [casc.collision.Model], h: u64) fails { extractor.Error } {
+    if models[h].status != casc.collision.Status.Collision { return }
+    if !is_plain_name(models[h].file_name) { fail no(MODEL_CODE) }
+    let name = std.bytes.to_str(models[h].file_name) ?? fail no(MODEL_CODE)
+    if g.by_name.lookup(name) is .Some(i) {
+        let old = g.shapes[i].source
+        if models[old].class == models[h].class && models[old].raw.view_of() == models[h].raw.view_of() { return }
+        fail no("product_selected_geometry_model_alias")
+    }
+    if g.shapes.len() >= g.room.models { fail no(g.room.models_code) }
+    let (bounds, bytes) = convert(models[h])?
+    g.model_bytes += bytes.len()
+    if g.model_bytes > g.room.model_bytes { fail no(g.room.model_bytes_code) }
+    g.by_name.insert(name.clone(), g.shapes.len())
+    g.shapes.push(Shape { source: h, name, bounds, bytes: move bytes })
+}
+
+fn Gathered.placements(mut g: Gathered, map: u32, b: [u8]) fails { extractor.Error } {
+    if g.by_map.lookup(map).is_none() {
+        g.by_map.insert(map, g.maps.len())
+        g.maps.push([])
+    }
+    let i = g.by_map.lookup(map) ?? 0
+    let own = g.maps[i].len()
+    if g.map_bytes + b.len() > g.room.placements { fail no(g.room.placements_code) }
+    if own + b.len() > vmap.placement.MAX_BYTES { fail no(g.room.map_code) }
+    // The list of a map is moved when it grows, and both copies count.
+    if !b.is_empty() && g.map_bytes + own + b.len() > g.room.placements { fail no(g.room.placements_code) }
+    g.maps[i].append_copy(b.to_vec())
+    g.map_bytes += b.len()
+}
+
+/// The model that a record names. From now on it belongs to the package.
+fn Gathered.take(mut g: Gathered, name: [u8]) -> u64 fails { extractor.Error } {
+    let text = std.bytes.to_str(name) ?? fail no(MODEL_CODE)
+    let .Some(i) = g.by_name.lookup(text) else { fail no("product_selected_geometry_model_binding") }
+    g.shapes[i].used = true
+    i
+}
+
+/// The files that were put, for the record.
+struct Written { files: Vec<casc.package.Artifact> = [] }
+
+fn Job.publish(mut j: Job, mut run: casc.package.Run, mut w: Written, path: str, b: [u8]) needs { std.os.Libc } fails { extractor.Error } {
+    if w.files.len() >= extractor.geometry.MAX_FILES { fail no(GEOMETRY_LIMIT) }
+    let sha256 = casc.sha256(b)
+    j.put_guarded(mut run, false, path, b)?
+    w.files.push(casc.package.Artifact { component: .Collision, path: path.clone(), bytes: b.len(), sha256 })
+}
+
+/// The chosen maps by rising id, with those that have no list of tiles.
+fn chosen_maps(r: casc.collision.Run) -> Vec<extractor.geometry.MapFact> {
+    let out: Vec<extractor.geometry.MapFact> = []
+    for m in r.world.maps.rows {
+        if !m.active() || !r.world.maps.contains_selected(m.id) { continue }
+        let f = extractor.geometry.MapFact { id: m.id, parent: m.parent_map_id, file: m.wdt_file_data_id, depth: m.depth.to_u32(), is_parent: m.is_parent, absent: false, encrypted: false }
+        for a in r.root_absent { if a.map_id == m.id {
+            f.absent = true
+            f.encrypted = a.encrypted
+        } }
+        out.push(f)
+    }
+    out.sort_by_key { m => m.id }
+    out
+}
+
+fn Job.geometry(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let v = j.version
+    let n = extractor.geometry.level(v)
+    let .Some(budget) = j.plan.disk else { fail no("product_scratch_required") }
+    if v >= 48 { j.store.set_phase(.Startup) }
+    j.verify_guard()?
+    let scope = geometry_scope(v, j.plan.map_domain)
+    let policy = scope.policy()
+    let l = casc.collision.Limits.of(policy.resources)
+    l.models.max_source_bytes = std.num.min(l.models.max_source_bytes, budget.raw_bytes)
+    l.models.max_raw_bytes = std.num.min(l.models.max_raw_bytes, budget.raw_bytes)
+    l.max_wdt_memory_bytes = std.num.min(l.max_wdt_memory_bytes, budget.wdt_bytes)
+    l.max_output_bytes = extractor.record.plus(budget.raw_bytes, budget.placement_bytes)
+    if budget.placement_bytes == 0 || budget.raw_bytes == 0 { fail no(GEOMETRY_LIMIT) }
+    let g = Gathered { room: room_of(n, budget), by_name: Map.new(), by_map: Map.new() }
+    let r = casc.collision.Run.new(mut j.store, policy, l) catch { e => fail no(e.code()) }
+    while true {
+        match move (r.next(mut j.store) catch { e => fail no(e.code()) }) {
+            .Model(h) => g.model(r.extractor.models, h)?
+            .Placements(t, b, _) => g.placements(t.map_id, b)?
+            .Done => break
+        }
+    }
+    let maps = chosen_maps(r)
+    let omitted: Vec<Vec<u32>> = [r.omissions.missing_m2.clone(), r.omissions.missing_wmo.clone(), r.omissions.empty_wmo.clone(), r.omissions.unselected_wmo.clone(), r.omissions.material_filtered_wmo.clone()]
+    let gone = omitted_names(omitted, n)?
+    let w = Written {}
+    if n >= 20 {
+        for o in r.startup.outcomes { if o.outcome is .Collision(h) { let _ = g.take(r.extractor.models[h].file_name)? } }
+        j.publish(mut run, mut w, extractor.geometry.OBJECTS_PATH, r.startup.lists.dtree)?
+    }
+    j.put_maps(mut run, mut g, mut w, maps, gone)?
+    g.shapes.sort_by_key { s => s.name.clone() }
+    let total: u64 = 0
+    for i in 0..g.shapes.len() {
+        if !g.shapes[i].used { continue }
+        if gone.contains(g.shapes[i].name) { fail no(GEOMETRY_SCHEMA) }
+        total += g.shapes[i].bytes.len()
+        if total > g.room.vmo_bytes { fail no(GEOMETRY_LIMIT) }
+        j.publish(mut run, mut w, "vmaps/${g.shapes[i].name}.vmo", g.shapes[i].bytes)?
+    }
+    let Written { files } = move w
+    files.sort_by_key { a => a.path.clone() }
+    let coverage = extractor.geometry.Coverage {
+        version: v, context: c, selected: if n == 1 { j.plan.map_domain } else { .None }, placed_only: n < 20, startup_reads: if n >= 20 { r.startup.facts.reads } else { 0 }
+        map: table_of(r.world.map), liquids: [liquid_of(r.world.materials), liquid_of(r.world.types)], maps: move maps, omitted: move omitted, objects: if n >= 20 { .Some(objects_of(r.startup)?) } else { .None }, files: move files
+    }
+    let b = coverage.encode()?
+    j.verify_guard()?
+    put(mut run, .Collision, extractor.geometry.coverage_path(v), b)?
+    j.unchanged()?
+    j.verify_guard()?
+}
+
+/// The names that no record may use. A file is left out for one reason only.
+fn omitted_names(omitted: [Vec<u32>], n: u8) -> Set<str> fails { extractor.Error } {
+    let ids: Set<u32> = Set.new()
+    let out: Set<str> = Set.new()
+    for k in 0..omitted.len() {
+        if omitted[k].len() > 4096 { fail no(GEOMETRY_LIMIT) }
+        for id in omitted[k] {
+            if id == 0 || ids.contains(id) { fail no(GEOMETRY_SCHEMA) }
+            ids.insert(id)
+            if k > 0 || n >= 8 { out.insert(extractor.geometry.model_name(id)) }
+        }
+    }
+    out
+}
+
+/// Parents come first, because a tile may only be found in one of them.
+fn Job.put_maps(mut j: Job, mut run: casc.package.Run, mut g: Gathered, mut w: Written, maps: [extractor.geometry.MapFact], gone: Set<str>) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let order: Vec<u64> = []
+    for i in 0..maps.len() { order.push(i) }
+    order.sort_by_key { i => (maps[i].depth.to_u64() << 32) | maps[i].id.to_u64() }
+    let kept: Map<u64, Vec<u8>> = Map.new()
+    let kept_bytes: u64 = 0
+    let total: u64 = 0
+    let excess = g.room.domain_code
+    for at in order {
+        let m = maps[at]
+        if m.absent { continue }
+        let own: Vec<u8> = []
+        if g.by_map.lookup(m.id) is .Some(i) { std.mem.swap(mut own, mut g.maps[i]) }
+        let records = g.records(own, gone)?
+        let input = own.len()
+        if input > g.room.domain - total { fail no(excess) }
+        let l = vmap.assembly.Limits {}
+        l.max_memory_bytes = std.num.min(l.max_memory_bytes, 512 * MIB)
+        l.max_input_bytes = std.num.min(l.max_input_bytes, vmap.placement.MAX_BYTES)
+        l.max_output_bytes = std.num.min(std.num.min(l.max_output_bytes, 128 * MIB), g.room.domain - total - input)
+        let made = vmap.assembly.build(m.id, records, l) catch { e => fail no(e.code()) }
+        let size = made.ordered.len() + made.tree.len()
+        for t in made.tiles {
+            size += t.index.len() + t.payload.len()
+            if t.payload.len() > 0 {
+                vmap.assembly.verify_associations(t.payload, t.index, made.ordered, l, false) catch { e => fail no(e.code()) }
+                if !m.is_parent { continue }
+                kept_bytes += t.payload.len()
+                if kept_bytes > g.room.domain { fail no(excess) }
+                kept.insert(tile_key(m.id, t.x, t.y), t.payload.view_of().to_vec())
+                continue
+            }
+            let owner = owner_of(maps, m, kept, t.x, t.y)?
+            let theirs = kept.get(owner) catch { _ => fail no("product_selected_geometry_parent_payload") }
+            vmap.assembly.verify_associations(theirs, t.index, made.ordered, l, true) catch { e => fail no(e.code()) }
+        }
+        if size > g.room.domain - total { fail no(excess) }
+        total += size
+        let id = extractor.terrain.digits4(m.id)
+        j.publish(mut run, mut w, "vmaps/coverage/$id.placements", made.ordered)?
+        j.publish(mut run, mut w, "vmaps/$id/$id.vmtree", made.tree)?
+        for t in made.tiles {
+            let name = "vmaps/$id/${id}_${two(t.x)}_${two(t.y)}"
+            j.publish(mut run, mut w, "$name.vmtileidx", t.index)?
+            if t.payload.len() > 0 { j.publish(mut run, mut w, "$name.vmtile", t.payload)? }
+        }
+    }
+}
+
+fn two(v: u16) -> str { if v < 10 { "0$v" } else { "$v" } }
+fn tile_key(map: u32, x: u16, y: u16) -> u64 { (map.to_u64() << 32) | (x.to_u64() << 16) | y.to_u64() }
+
+/// The nearest ancestor that has the tile.
+fn owner_of(maps: [extractor.geometry.MapFact], m: extractor.geometry.MapFact, kept: Map<u64, Vec<u8>>, x: u16, y: u16) -> u64 fails { extractor.Error } {
+    let next = m.parent
+    while next is .Some(id) {
+        let i: u64 = 0
+        while i < maps.len() && maps[i].id != id { i += 1 }
+        if i == maps.len() { fail no("product_selected_geometry_domain") }
+        if maps[i].absent { break }
+        let key = tile_key(id, x, y)
+        if kept.contains(key) { return key }
+        next = maps[i].parent
+    }
+    fail no("product_selected_geometry_parent_payload")
+}
+
+/// The records of a map with the boxes of their models.
+fn Gathered.records(mut g: Gathered, b: [u8], gone: Set<str>) -> Vec<vmap.placement.Placement> needs { vmap.Libm } fails { extractor.Error } {
+    let out: Vec<vmap.placement.Placement> = []
+    let l = vmap.placement.Limits {}
+    let list = vmap.placement.DirBin.parse(b, l) catch { e => fail no(e.code()) }
+    let at: u64 = 0
+    while list.next(mut at) is .Some(r) {
+        if gone.contains(std.bytes.to_str(r.name) ?? fail no(MODEL_CODE)) { fail no(GEOMETRY_SCHEMA) }
+        let k = g.take(r.name)?
+        out.push(vmap.placement.complete(r, g.shapes[k].bounds, l) catch { e => fail no(e.code()) })
+    }
+    out
+}
+
+fn sections_of(t: casc.collision.TableFacts) -> Vec<extractor.geometry.Section> {
+    let out: Vec<extractor.geometry.Section> = []
+    for s in t.sections { out.push(extractor.geometry.Section { ordinal: s.ordinal, records: s.declared_records, copies: s.declared_copies, admitted: s.state == db2.available.SectionState.Admitted }) }
+    out
+}
+fn table_of(t: casc.collision.TableFacts) -> extractor.geometry.Table {
+    extractor.geometry.Table { declared_bytes: t.declared_bytes, available_bytes: t.available_bytes, full: t.full_ckey_verified, encoded: t.encoded_key_authenticated, declared_rows: t.declared_direct_rows, declared_copies: t.declared_copy_records, rows: t.direct_rows, copies: t.copy_records, materialized: t.materialized_rows, sections: sections_of(t) }
+}
+fn liquid_of(t: casc.collision.TableFacts) -> extractor.geometry.Liquid {
+    extractor.geometry.Liquid { file: t.file_data_id, bytes: t.declared_bytes, magic: std.bytes.load_u32_le(b"WDC5", 0), rows: t.direct_rows, copies: t.copy_records, materialized: t.materialized_rows }
+}
+
+fn objects_of(s: casc.collision.Startup) -> extractor.geometry.Objects fails { extractor.Error } {
+    let .Some(t) = s.table else { fail no(GEOMETRY_SCHEMA) }
+    let q = s.stats
+    let k = s.lists.stats
+    let rows: Vec<extractor.geometry.Row> = []
+    let missing: u64 = 0
+    for o in s.outcomes {
+        let outcome: u8 = match o.outcome { .ZeroFileDataId => 0, .Texture => 1, .Collision(_) => 2, .M2NoCollision(_) => 3, .WmoDoodadOnly(_) => 4, .MissingRoot => 5, .EncryptedUnavailable => 6, .Omitted(_) => fail no(GEOMETRY_SCHEMA) }
+        if outcome == 5 { missing += 1 }
+        rows.push(extractor.geometry.Row { display_id: o.display_id, file: o.file_data_id, outcome })
+    }
+    extractor.geometry.Objects {
+        table: table_of(t), requests: q.candidate_requests, listed: rows.len(), by_outcome: [q.zero_fdids, q.textures, q.collision_rows, q.m2_no_collision, q.wmo_doodad_only]
+        list: [k.rows, k.m2_rows, k.wmo_rows], vertices: k.vertex_visits, raw_bytes: k.raw_visit_bytes, temp_bytes: s.lists.temp.len(), dtree_bytes: s.lists.dtree.len()
+        missing_rows: missing, missing: s.missing_root.clone(), encrypted_rows: q.encrypted_unavailable_rows, encrypted: s.encrypted_unavailable.clone()
+        temp_sha256: casc.sha256(s.lists.temp), dtree_sha256: casc.sha256(s.lists.dtree)
+        work: [t.work.strict_candidate_attempts, t.work.partial_candidate_attempts, t.work.partial_encoded_bytes_read], outcomes: move rows
+    }
+}

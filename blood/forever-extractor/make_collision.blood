@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver.rs, driver/disk.rs and driver/disk/compatible.rs).
+/// Writes the collision of a client for the plans that need the whole world.
+namespace extractor.make
+
+fn Job.collision(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let v = j.version
+    if j.guard.is_none() { return j.resident_collision(mut run)? }
+    if v == 22 || between(v, 28, 51) || v == 62 { return j.geometry(mut run, c)? }
+    if is_compatible(v) { return j.compatible_collision(mut run, c)? }
+    let result = try j.staged_collision(mut run)
+    j.verify_guard()?
+    result?
+}
+
+/// The first plans: every map, every file must be there, and nothing is staged.
+fn Job.resident_collision(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let policy = casc.collision.Scope.World.policy()
+    let r = casc.collision.Run.new(mut j.store, policy, casc.collision.Limits.of(policy.resources)) catch { e => fail no(e.code()) }
+    let staged = casc.collision.Staged.new(casc.collision.AssemblyLimits {}) catch { e => fail no(e.code()) }
+    while true {
+        match move (r.next(mut j.store) catch { e => fail no(e.code()) }) {
+            .Model(_) => {}
+            .Placements(t, b, _) => staged.add(t.map_id, b) catch { e => fail no(e.code()) }
+            .Done => break
+        }
+    }
+    let p = staged.assemble(r.world.maps, r.extractor.models, r.startup.lists) catch { e => fail no(e.code()) }
+    for a in p.artifacts(r.extractor.models, r.startup.lists) { put(mut run, .Collision, "vmaps/${a.name}", a.bytes)? }
+}
+
+/// Puts a file with the scratch folder checked before and after.
+fn Job.put_guarded(mut j: Job, mut run: casc.package.Run, sealed: bool, path: str, b: [u8]) needs { std.os.Libc } fails { extractor.Error } {
+    j.verify_guard()?
+    if sealed { run.check_sealed(casc.package.Artifact { component: .Collision, path: path.clone(), bytes: b.len(), sha256: casc.sha256(b) }) catch { e => fail no(e.code()) } } else { put(mut run, .Collision, path, b)? }
+    j.verify_guard()?
+}
+
+/// What the package may hold, as the plan says.
+fn Job.assembly_limits(j: Job) -> casc.collision.AssemblyLimits {
+    let l = casc.collision.AssemblyLimits.compatible()
+    l.max_files = extractor.compatible.MAX_FILES
+    if j.plan.disk is .Some(b) { l.max_output_bytes = std.num.min(l.max_output_bytes, b.output_bytes) }
+    l
+}
+
+/// Runs a policy to its end and assembles all that it found.
+fn Job.staged(mut j: Job, mut r: casc.collision.Run) -> casc.collision.Package needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let staged = casc.collision.Batches.new(j.assembly_limits())
+    while true {
+        match move (r.next(mut j.store) catch { e => fail no(e.code()) }) {
+            .Model(_) => {}
+            .Placements(t, b, _) => staged.add(t.map_id, b) catch { e => fail no(e.code()) }
+            .Done => break
+        }
+    }
+    staged.assemble(r.world.maps, r.extractor.models, r.startup.lists) catch { e => fail no(e.code()) }
+}
+
+/// Every map or one with those it builds on, where every file must be there.
+fn Job.staged_collision(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    j.verify_guard()?
+    let policy = casc.collision.Scope.World.policy()
+    policy.resources = .DiskWorld
+    if j.domain is .Some(d) { policy.selection = .MapAndAncestors(d.requested) }
+    let r = casc.collision.Run.new(mut j.store, policy, casc.collision.Limits.of(policy.resources)) catch { e => fail no(e.code()) }
+    let p = j.staged(mut r)?
+    j.unchanged()?
+    j.verify_guard()?
+    for i in 0..p.maps.len() { p.check(i) catch { e => fail no(e.code()) } }
+    for a in p.artifacts(r.extractor.models, r.startup.lists) { j.put_guarded(mut run, false, "vmaps/${a.name}", a.bytes)? }
+    j.unchanged()?
+}
+
+/// Collision that goes on without the files that a client lacks. The answer
+/// of the run is, in this order: a client that changed, a scratch folder that
+/// changed, and what the run itself said.
+fn Job.compatible_collision(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let result = try j.compatible_run(mut run, c)
+    let source = try j.unchanged()
+    let guard = try j.verify_guard()
+    let changed = casc.store.Error.InputChanged.code()
+    let moved = if source is .Err(e) { e.code == changed } else { false }
+    if result is .Err(e) { if e.code == changed { guard = .Ok(()) } }
+    let first: Option<extractor.Error> = .None
+    if source is .Err(e) { first = .Some(e.clone()) } else if guard is .Err(e) { first = .Some(e.clone()) } else if result is .Err(e) { first = .Some(e.clone()) }
+    let .Some(e) = first else {
+        j.close_report(.None, false)
+        return
+    }
+    j.close_report(.Some(e.code.clone()), moved)
+    fail e
+}
+
+/// These versions start their report anew with the collision.
+fn Job.restart_report(mut j: Job) needs { std.os.Libc } fails { extractor.Error } {
+    if j.version == 14 { return }
+    let .Some(place) = j.place else { return }
+    let client = extractor.scratch.Chain.open(j.client, true)?
+    let made = try extractor.scratch.Report.open(client, place, if j.version == 18 { .Some(j.output.clone()) } else { .None })
+    client.close()
+    let next: Option<extractor.scratch.Report> = .Some(made?)
+    std.mem.swap(mut next, mut j.report)
+    close_place(move next)
+    j.store.diagnostic = casc.diagnostic.Diagnostic.new()
+    j.store.set_phase(.Startup)
+}
+
+fn Job.compatible_run(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    j.restart_report()?
+    // A sealed part is made again in full, and compared.
+    let sealed = (run.completed() catch { e => fail no(e.code()) }) & casc.package.Component.Collision.bit() != 0
+    j.verify_guard()?
+    let policy = casc.collision.Scope.Compatible(if j.version == 14 { .Build70425 } else { .Build70450 }, j.plan.map_domain).policy()
+    let r = casc.collision.Run.new(mut j.store, policy, casc.collision.Limits.of(policy.resources)) catch { e => fail no(e.code()) }
+    let p = j.staged(mut r)?
+    for i in 0..p.maps.len() { p.check(i) catch { e => fail no(e.code()) } }
+    let proofs: Vec<std.bytes.Bytes> = []
+    let files: Vec<casc.package.Artifact> = []
+    for m in p.maps {
+        let b = extractor.compatible.encode_proof(m.map_id, m.ordered)
+        files.push(casc.package.Artifact { component: .Collision, path: extractor.compatible.proof_path(m.map_id), bytes: b.len(), sha256: casc.sha256(b) })
+        proofs.push(move b)
+    }
+    let made = p.artifacts(r.extractor.models, r.startup.lists)
+    for a in made { files.push(casc.package.Artifact { component: .Collision, path: "vmaps/${a.name}", bytes: a.bytes.len(), sha256: casc.sha256(a.bytes) }) }
+    let record = extractor.compatible.encode(c, j.plan.map_domain, r, files)?
+    let total = record.len()
+    for a in files { total += a.bytes }
+    if j.plan.disk is .Some(b) { if files.len() + 1 > extractor.compatible.MAX_FILES || total > b.output_bytes { fail no("product_disk_limit") } }
+    for i in 0..proofs.len() { j.put_guarded(mut run, sealed, files[i].path, proofs[i])? }
+    for i in 0..made.len() { j.put_guarded(mut run, sealed, files[proofs.len() + i].path, made[i].bytes)? }
+    j.put_guarded(mut run, sealed, extractor.compatible.PATH, record)?
+    j.unchanged()?
+}

@@ -36,9 +36,9 @@ pub extern service Sys {
     priv fn fstatvfs(fd: i32, mut out: Statvfs) -> i32 = "fstatvfs"
 }
 
-pub fn available(directory: std.os.Fd) -> Available needs { Sys, std.sys.Fs } fails { Error } {
-    let stat = std.sys.Fs.stat_fd(directory) catch { _ => fail .Metadata }
-    if stat.kind != std.sys.FileKind.Dir { fail .FileType }
+pub fn available(directory: std.os.Fd) -> Available needs { Sys, std.os.Libc } fails { Error } {
+    let stat = platform.files.held(directory) catch { _ => fail .Metadata }
+    if !stat.is_dir() { fail .FileType }
     let out = Statvfs { words: [0; 14] }
     if Sys.fstatvfs(directory.borrow().raw_fd(), mut out) != 0 { fail .Unavailable }
     from_counts(out.words[1], out.words[4], out.words[5], out.words[7])?

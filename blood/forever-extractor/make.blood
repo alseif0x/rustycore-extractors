@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver.rs, driver/execution.rs).
+/// Makes a package from a client: opens the client, writes each part of the
+/// plan in a fixed order, seals it, and closes the package.
+namespace extractor.make
+
+const MAX_PARTIAL_SECTIONS: u64 = 18_576
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+fn between(v: u8, a: u8, b: u8) -> bool { v >= a && v <= b }
+fn is_schema_bound(v: u8) -> bool { between(v, 59, 62) }
+fn has_available_terrain(v: u8) -> bool { v == 12 || v == 13 || v == 20 || v == 24 || v == 25 || v == 27 || v == 51 || v == 61 || v == 62 }
+fn is_compatible(v: u8) -> bool { v == 14 || v == 15 || v == 18 }
+/// Versions that can write a report when they stop.
+fn can_report(v: u8) -> bool { between(v, 16, 19) || v == 21 || between(v, 29, 49) || v == 51 || v == 62 }
+
+/// What the caller asked for. `report` is the place for a report, if any.
+pub struct Request {
+    pub client: str
+    pub output: str
+    pub producer: [u8; 32]
+    pub resume: bool = false
+    pub scratch: Option<str> = .None
+    pub report: Option<str> = .None
+}
+
+/// A run that is under way.
+linear struct Job {
+    plan: extractor.plan.Plan
+    version: u8
+    client: str
+    output: str
+    store: casc.store.LocalStore
+    guard: Option<extractor.scratch.Preflight> = .None
+    /// Where the report goes, from the moment that a version allows one.
+    report: Option<extractor.scratch.Report> = .None
+    /// Where the caller wants one. Two versions open it only with the collision.
+    place: Option<str> = .None
+    producer: [u8; 32]
+    domain: Option<extractor.domain.Domain> = .None
+    /// The proof that the liquid objects are complete.
+    evidence: Option<Vec<u8>> = .None
+}
+
+// ---------------------------------------------------------------- the client
+
+/// The builds that a version accepts, and how it reads encrypted parts.
+fn gate_of(v: u8) -> casc.admission.Gate {
+    if v == 58 { .Exact(70862) } else if v >= 59 { .SchemaBound } else if v >= 15 { .Exact(70450) } else if v == 14 { .Exact(70425) } else if v >= 10 { .Exact(70374) } else { .Legacy }
+}
+
+fn admit(client: str, gate: casc.admission.Gate, build: u32) needs { std.os.Libc } fails { extractor.Error } {
+    let found = casc.admission.admit(client, gate) catch { e => fail no(e.code()) }
+    if found != build { fail no("product_build_mismatch") }
+}
+
+fn check_keys(p: extractor.plan.Plan, given: bool) fails { extractor.Error } { if p.keys != given { fail no(if given { "product_keys_forbidden" } else { "product_keys_required" }) } }
+
+fn open_store(p: extractor.plan.Plan, client: str, move keys: Option<casc.keys.Keyring>) -> casc.store.LocalStore needs { std.os.Libc } fails { extractor.Error } {
+    let v = p.version()
+    p.validate()?
+    check_keys(p, keys.is_some())?
+    let gate = gate_of(v)
+    if v >= 9 { admit(client, gate, p.build)? }
+    let options = casc.store.Options { locale: p.locale, index_layouts: [p.index; 16], root_layout: p.root, limits: casc.store.Limits.standard() }
+    let s = casc.store.LocalStore.open(client, options, move keys, gate) catch { e => fail no(e.code()) }
+    if s.build.build != p.build { fail no("product_build_mismatch") }
+    if !has_available_terrain(v) && (p.contains(.Terrain) || p.contains(.Collision)) {
+        let _ = s.enable_names(casc.names.Limits {}) catch { e => fail no(e.code()) }
+    }
+    s
+}
+
+fn context_of(p: extractor.plan.Plan, s: casc.store.LocalStore, producer: [u8; 32]) -> casc.package.Context fails { extractor.Error } {
+    let c = casc.package.Context { build: p.build, locale: p.locale, components: p.components, source_sha256: s.content_identity, plan_sha256: casc.sha256(std.bytes.of_str(p.render())), producer_sha256: producer }
+    c.validate() catch { e => fail no(e.code()) }
+    c
+}
+
+/// What the packages made from this client would say about their source.
+pub fn inspect(p: extractor.plan.Plan, client: str, producer: [u8; 32], move keys: Option<extractor.input.SuppliedKeys>) -> casc.package.Context needs { std.os.Libc } fails { extractor.Error } {
+    p.validate()?
+    check_keys(p, keys.is_some())?
+    let ring: Option<casc.keys.Keyring> = .None
+    if move keys is .Some(k) {
+        let extractor.input.SuppliedKeys { keyring, .. } = move k
+        ring = .Some(move keyring)
+    }
+    let s = open_store(p, client, move ring)?
+    context_of(p, s, producer)?
+}
+
+/// A whole file, neither empty nor longer than `limit`.
+fn read(mut s: casc.store.LocalStore, id: u32, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    let f = s.read_file(id, casc.store.Bounds { max_decoded: limit }) catch { e => fail no(e.code()) }
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    if bytes.is_empty() || bytes.len() > limit { fail no("product_file_limit") }
+    bytes
+}
+
+/// The same for a table, whose failure can be reported. The caller checks the size.
+fn read_table(mut s: casc.store.LocalStore, id: u32, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    let request = s.begin_request(.Db2Table, .Some(id))
+    let f = s.read_file(id, casc.store.Bounds { max_decoded: limit }) catch { e => {
+        s.record_failure(request, e, e == casc.store.Error.InputChanged)
+        fail no(e.code())
+    } }
+    let casc.store.VerifiedFile { bytes, .. } = move f
+    bytes
+}
+
+fn Job.unchanged(j: Job) needs { std.os.Libc } fails { extractor.Error } { j.store.verify_unchanged() catch { e => fail no(e.code()) } }
+fn Job.verify_guard(mut j: Job) needs { std.os.Libc } fails { extractor.Error } {
+    // Taken out for the check, and put back whatever it says.
+    let taken: Option<extractor.scratch.Preflight> = .None
+    std.mem.swap(mut taken, mut j.guard)
+    let .Some(g) = move taken else { return }
+    let result = try g.verify()
+    let back: Option<extractor.scratch.Preflight> = .Some(move g)
+    std.mem.swap(mut back, mut j.guard)
+    close_guard(move back)
+    result?
+}
+
+/// Ends the watch for a failed read, and writes the report if there is one.
+fn Job.close_report(mut j: Job, code: Option<str>, source_changed: bool) needs { std.os.Libc } {
+    let text = j.store.diagnostic.finish(code, source_changed)
+    if text is .Some(t) { if j.report is .Some(r) { r.write(t) } }
+}
+
+// ---------------------------------------------------------------- the whole run
+
+/// Runs a plan against a client; `resume` goes on with an earlier try.
+pub fn extract(p: extractor.plan.Plan, r: Request, move keys: Option<extractor.input.SuppliedKeys>) -> casc.package.Summary needs { std.os.Libc, vmap.Libm, platform.space.Sys } fails { extractor.Error } {
+    p.validate()?
+    let source: Option<str> = .None
+    if keys is .Some(k) { source = .Some(k.source.clone()) }
+    if p.disk.is_some() { check_keys(p, keys.is_some())? }
+    let guard = open_guard(p, r, source.clone())?
+    let opened = begin(p, r, move keys) catch { e => {
+        close_guard(move guard)
+        fail e
+    } }
+    let Opened { store, report } = move opened
+    let j = Job { plan: p.clone(), version: p.version(), client: r.client.clone(), output: r.output.clone(), store: move store, guard: move guard, report: move report, place: r.report.clone(), producer: r.producer }
+    let result = try j.whole(source, r.resume)
+    j.close()
+    result?
+}
+
+/// The client, and the place of the report.
+linear struct Opened { store: casc.store.LocalStore, report: Option<extractor.scratch.Report> }
+
+fn begin(p: extractor.plan.Plan, r: Request, move keys: Option<extractor.input.SuppliedKeys>) -> Opened needs { std.os.Libc } fails { extractor.Error } {
+    let report = open_report(p, r)?
+    errdefer close_place(move report)
+    let ring: Option<casc.keys.Keyring> = .None
+    if move keys is .Some(k) {
+        let extractor.input.SuppliedKeys { keyring, .. } = move k
+        ring = .Some(move keyring)
+    }
+    let store = open_store(p, r.client, move ring)?
+    if report.is_some() {
+        store.diagnostic = casc.diagnostic.Diagnostic.new()
+        store.set_phase(.Db2)
+    }
+    Opened { store: move store, report: move report }
+}
+fn close_guard(move g: Option<extractor.scratch.Preflight>) needs { std.os.Libc } { if move g is .Some(x) { x.close() } }
+fn close_place(move r: Option<extractor.scratch.Report>) needs { std.os.Libc } { if move r is .Some(x) { x.close() } }
+
+fn open_guard(p: extractor.plan.Plan, r: Request, source: Option<str>) -> Option<extractor.scratch.Preflight> needs { std.os.Libc, platform.space.Sys } fails { extractor.Error } {
+    let .Some(b) = p.disk else {
+        if r.scratch.is_some() { fail no("product_scratch_forbidden") }
+        return .None
+    }
+    let .Some(scratch) = r.scratch else { fail no("product_scratch_required") }
+    .Some(extractor.scratch.Preflight.open(b, scratch, r.output, r.client, source)?)
+}
+
+fn open_report(p: extractor.plan.Plan, r: Request) -> Option<extractor.scratch.Report> needs { std.os.Libc } fails { extractor.Error } {
+    let v = p.version()
+    let .Some(path) = r.report else { return .None }
+    if !can_report(v) { return .None }
+    let client = extractor.scratch.Chain.open(r.client, true)?
+    let made = try extractor.scratch.Report.open(client, path, if v == 16 || v == 17 { .None } else { .Some(r.output.clone()) })
+    client.close()
+    .Some(made?)
+}
+
+fn Job.close(move j: Job) needs { std.os.Libc } {
+    let Job { guard, report, .. } = move j
+    close_guard(move guard)
+    close_place(move report)
+}
+
+fn Job.whole(mut j: Job, source: Option<str>, resume: bool) -> casc.package.Summary needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let v = j.version
+    match move (try j.prepare_domain()) {
+        .Ok(d) => { j.domain = move d }
+        .Err(e) => {
+            j.close_report(.Some(e.code.clone()), false)
+            fail e
+        }
+    }
+    let c = context_of(j.plan, j.store, j.producer)?
+    if v == 50 || v == 51 { j.evidence = .Some(j.prove_liquid_objects()?) }
+    let data = casc.store.join(j.client, "Data")
+    let protected: Vec<str> = [j.client.clone(), data.clone(), "$data/data", "$data/config"]
+    if source is .Some(s) { protected.push(s.clone()) }
+    let run = open_run(j.output, c, protected, limits_of(j.plan), resume)?
+    match move (try j.produce(mut run, c)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            run.close()
+            j.close_report(.Some(e.code.clone()), false)
+            fail e
+        }
+    }
+    match move (try run.finish()) {
+        .Ok(s) => {
+            j.close_report(.None, false)
+            s
+        }
+        .Err(e) => {
+            j.close_report(.Some(e.code()), false)
+            fail no(e.code())
+        }
+    }
+}
+
+fn open_run(output: str, c: casc.package.Context, protected: [str], l: casc.package.Limits, resume: bool) -> casc.package.Run needs { std.os.Libc } fails { extractor.Error } {
+    if resume { casc.package.Run.resume(output, c, protected, l) catch { e => fail no(e.code()) } } else { casc.package.Run.create(output, c, protected, l) catch { e => fail no(e.code()) } }
+}
+
+/// What the package may hold. Newer versions add their tables to the budget of the plan.
+fn limits_of(p: extractor.plan.Plan) -> casc.package.Limits {
+    let v = p.version()
+    if has_available_terrain(v) { return extractor.terrain.package_limits(v, p.disk) }
+    let l = casc.package.Limits {}
+    if p.disk is .Some(b) { l.total_bytes = b.output_bytes + if between(v, 28, 50) { extractor.tables.MAX_TOTAL_BYTES } else { 0 } }
+    if between(v, 28, 50) { l.files = extractor.geometry.PACKAGE_FILES + (if v == 50 { 1 } else { 0 }) }
+    l
+}
+
+fn within(move e: extractor.Error, c: casc.package.Component) -> extractor.Error { extractor.Error { code: e.code.clone(), component: .Some(c) } }
+
+/// Every part of the plan that is not sealed yet, in the fixed order.
+fn Job.produce(mut j: Job, mut run: casc.package.Run, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let v = j.version
+    j.admit_partial(mut run)?
+    // These tables are read again even if they are sealed: their encrypted
+    // parts are written down only in the manifest.
+    if v == 25 || between(v, 27, 51) || is_schema_bound(v) {
+        j.tables(mut run) catch { e => fail within(move e, .Db2) }
+        run.finish_component(.Db2) catch { e => fail within(no(e.code()), .Db2) }
+    }
+    let done = run.completed() catch { e => fail no(e.code()) }
+    // These parts are made again and compared, to bind their record to the client.
+    if is_compatible(v) { done = done & ~casc.package.Component.Collision.bit() } else if has_available_terrain(v) { done = done & ~casc.package.Component.Terrain.bit() }
+    for k in casc.package.COMPONENTS {
+        if !j.plan.contains(k) || done & k.bit() != 0 { continue }
+        j.component(mut run, k, c) catch { e => fail within(move e, k) }
+        j.unchanged()?
+        j.verify_guard()?
+        run.finish_component(k) catch { e => fail no(e.code()) }
+    }
+    j.unchanged()?
+    j.verify_guard()?
+}
+
+fn Job.component(mut j: Job, mut run: casc.package.Run, k: casc.package.Component, c: casc.package.Context) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    match k {
+        .Db2 => j.tables(mut run)?
+        .GameTables => j.game_tables(mut run)?
+        .Cameras => j.cameras(mut run)?
+        .Terrain => if has_available_terrain(j.version) { j.available_terrain(mut run, c)? } else { j.terrain(mut run)? }
+        .Collision => j.collision(mut run, c)?
+        .Navigation => j.navigation(mut run)?
+    }
+}
+
+fn put(mut run: casc.package.Run, k: casc.package.Component, path: str, b: [u8]) needs { std.os.Libc } fails { extractor.Error } { let _ = run.put(k, path, b) catch { e => fail no(e.code()) } }
+
+// ---------------------------------------------------------------- before the package
+
+fn table_id(p: extractor.plan.Plan, name: str) -> u32 fails { extractor.Error } {
+    for e in p.db2 { if e.name == name { return e.id } }
+    fail no("product_plan_dependencies")
+}
+fn navigation_catalog(v: u8) -> db2.catalog.Catalog { if v == 21 { .Build70450 } else { .Pinned } }
+
+/// The chosen map and those it builds on, for the versions that need them at once.
+fn Job.prepare_domain(mut j: Job) -> Option<extractor.domain.Domain> needs { std.os.Libc } fails { extractor.Error } {
+    let .Some(id) = j.plan.map_domain else { return .None }
+    let v = j.version
+    if v != 8 && v != 21 { return .None }
+    let most = extractor.tables.MAX_TABLE_BYTES
+    let b: Vec<u8> = []
+    if v == 21 {
+        b = read_table(mut j.store, table_id(j.plan, "Map")?, most)?
+        if b.is_empty() || b.len() > most { fail no("product_file_limit") }
+        extractor.tables.validate(j.plan.catalog, "Map", b)?
+    } else { b = read(mut j.store, casc.terrain.MAP_ID, most)? }
+    let d = extractor.domain.derive(b, id, j.plan.contains(.Navigation), navigation_catalog(v))?
+    if v == 21 {
+        let types = read(mut j.store, table_id(j.plan, "LiquidType")?, most)?
+        extractor.tables.validate(j.plan.catalog, "LiquidType", types)?
+        let _ = liquid_types(types, .Build70450)?
+    }
+    j.unchanged()?
+    .Some(move d)
+}
+
+fn liquid_types(b: [u8], catalog: db2.catalog.Catalog) -> navigation.models.LiquidTypes fails { extractor.Error } {
+    let rows = db2.sources.read<db2.sources.LiquidTypeFields>(b, catalog) catch { e => fail no(e.code()) }
+    navigation.models.LiquidTypes.new(rows.direct) catch { e => fail no(e.code()) }
+}
+
+fn Job.prove_liquid_objects(mut j: Job) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    let b = read_table(mut j.store, table_id(j.plan, "LiquidObject")?, extractor.tables.MAX_TABLE_BYTES) catch { e => {
+        j.close_report(.Some(e.code.clone()), false)
+        fail e
+    } }
+    let proof = extractor.tables.liquid_object_evidence(b)?
+    j.unchanged()?
+    proof
+}
+
+// ---------------------------------------------------------------- tables
+
+/// Whether this table may have encrypted parts, which the manifest then names.
+fn is_partial(v: u8, name: str) -> bool {
+    if v == 51 { return name == "GameObjectDisplayInfo" || name == "Map" }
+    if v == 50 { return name != "LiquidObject" }
+    between(v, 26, 49) || between(v, 58, 62)
+}
+
+/// A package that goes on may have declared such parts only where they belong.
+fn Job.admit_partial(j: Job, mut run: casc.package.Run) needs { std.os.Libc } fails { extractor.Error } {
+    let v = j.version
+    if !between(v, 25, 51) && !between(v, 58, 62) { return }
+    let paths: Vec<str> = []
+    if v != 25 { for e in j.plan.db2 { if is_partial(v, e.name) { paths.push(table_path(j.plan, e.name)) } } }
+    run.admit_encrypted(v == 25, paths) catch { _ => fail no("product_partial_manifest_scope") }
+}
+
+fn table_path(p: extractor.plan.Plan, name: str) -> str { "dbc/${p.locale.name()}/$name.db2" }
+
+/// The limit of the next table. The first versions do not count what they read.
+fn table_limit(v: u8, total: u64) -> u64 fails { extractor.Error } {
+    let most = extractor.tables.MAX_TABLE_BYTES
+    if v < 9 || v == 21 { return most }
+    if total >= extractor.tables.MAX_TOTAL_BYTES { fail no("product_db2_total_limit") }
+    std.num.min(most, extractor.tables.MAX_TOTAL_BYTES - total)
+}
+
+fn add_table(mut total: u64, bytes: u64) fails { extractor.Error } {
+    total += bytes
+    if total > extractor.tables.MAX_TOTAL_BYTES { fail no("product_db2_total_limit") }
+}
+
+fn Job.tables(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc } fails { extractor.Error } {
+    let v = j.version
+    let total: u64 = 0
+    let sections: u64 = 0
+    for i in 0..j.plan.db2.len() {
+        let name = j.plan.db2[i].name.clone()
+        let id = j.plan.db2[i].id
+        let limit = table_limit(v, total)?
+        let path = table_path(j.plan, name)
+        if is_partial(v, name) || (v == 25 && name == "Map") {
+            let b = j.partial_table(mut run, name, id, limit, mut total, mut sections)?
+            put(mut run, .Db2, path, b)?
+            continue
+        }
+        let b = read_table(mut j.store, id, limit)?
+        if b.is_empty() || b.len() > limit { fail no("product_file_limit") }
+        add_table(mut total, b.len())?
+        let proof: Option<Vec<u8>> = .None
+        if (v == 50 || v == 51) && name == "LiquidObject" {
+            let now = extractor.tables.liquid_object_evidence(b)?
+            let same = if j.evidence is .Some(e) { e == now } else { false }
+            if !same { fail no("product_liquid_object_evidence") }
+            proof = .Some(move now)
+        } else { extractor.tables.validate(j.plan.catalog, name, b)? }
+        if name == "Map" { if j.domain is .Some(d) { d.verify_source(b)? } }
+        put(mut run, .Db2, path, b)?
+        if proof is .Some(e) { put(mut run, .Collision, extractor.tables.LIQUID_OBJECT_PATH, e)? }
+    }
+}
+
+/// Reads a table with zeroes in place of what is encrypted, and declares those parts.
+fn Job.partial_table(mut j: Job, mut run: casc.package.Run, name: str, id: u32, limit: u64, mut total: u64, mut sections: u64) -> Vec<u8> needs { std.os.Libc } fails { extractor.Error } {
+    let v = j.version
+    let request: Option<casc.diagnostic.Request> = if v == 25 { .None } else { j.store.begin_request(.Db2Table, .Some(id)) }
+    let s = j.store.read_available(gate_of(v), id, casc.store.Bounds { max_decoded: limit }) catch { e => {
+        if e is .Store(x) { if v != 25 { j.store.record_failure(request, x, x == casc.store.Error.InputChanged) } }
+        fail no(e.code())
+    } }
+    let size = s.data.backing.len()
+    if size == 0 || size > limit || (!s.data.full_ckey_verified && !s.encoded_key_authenticated) { fail no(if v == 25 { "product_partial_map_authentication" } else { "product_partial_db2_authentication" }) }
+    let casc.store.AvailableSource { data, .. } = move s
+    let casc.blte.AvailableBytes { backing, coverage, partial_sections, .. } = move data
+    let list: Vec<casc.package.EncryptedSection> = []
+    for f in partial_sections { list.push(casc.package.EncryptedSection { lookup: f.lookup_hex.clone(), frame_ordinal: f.frame_ordinal, decoded_size: f.decoded_size }) }
+    if v == 25 {
+        let sizes = extractor.tables.partial_map(backing)?
+        let same = list.len() == sizes.len()
+        for i in 0..sizes.len() { same = same && list[i].decoded_size == sizes[i] }
+        if !same { fail no("product_partial_section_count") }
+        add_table(mut total, size)?
+        run.set_sections(list) catch { e => fail no(e.code()) }
+        return backing
+    }
+    add_table(mut total, size)?
+    if is_schema_bound(v) { extractor.tables.require_schema_bound(backing, name)? }
+    if list.is_empty() { return backing }
+    let facts = structure(v, name, backing)?
+    if !fills(facts, coverage, partial_sections) || sections + list.len() > MAX_PARTIAL_SECTIONS { fail no("product_partial_section_count") }
+    sections += list.len()
+    run.set_table(table_path(j.plan, name), list) catch { e => fail no(e.code()) }
+    backing
+}
+
+fn structure(v: u8, name: str, b: [u8]) -> db2.available.StructuralFacts fails { extractor.Error } {
+    let whole = db2.available.Whole { bytes: b }
+    if is_schema_bound(v) { return db2.available.read_structure_schema_bound(whole, name) catch { e => fail no(e.code()) } }
+    db2.available.read_structure(whole, db2.available.shape(if v == 58 { .Build70862 } else { .Build70450 }, name)) catch { e => fail no(e.code()) }
+}
+
+/// Whether the encrypted frames are exactly the encrypted sections of the table.
+fn fills(facts: db2.available.StructuralFacts, coverage: [casc.blte.CoverageRange], frames: [casc.blte.PartialSection]) -> bool {
+    let at: u64 = 0
+    let used: u64 = 0
+    for i in 0..facts.tact_payload_sizes.len() {
+        let place = facts.tact_payload_offsets[i]
+        let end = place + facts.tact_payload_sizes[i]
+        let empty = place == end
+        while empty || place < end {
+            while at < coverage.len() && coverage[at].available { at += 1 }
+            if at == coverage.len() {
+                if empty { break }
+                return false
+            }
+            let r = coverage[at]
+            if r.offset != place || (r.bytes == 0) != empty || r.bytes > end - place { return false }
+            if used == frames.len() || frames[used].frame_ordinal.to_u64() != at || frames[used].decoded_size != r.bytes { return false }
+            used += 1
+            at += 1
+            place += r.bytes
+        }
+    }
+    while at < coverage.len() && coverage[at].available { at += 1 }
+    at == coverage.len() && used == frames.len()
+}
+
+// ---------------------------------------------------------------- numbers and cameras
+
+fn Job.game_tables(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc } fails { extractor.Error } {
+    for t in casc.gametables.Selection.Catalog.tables() {
+        let b = read(mut j.store, t.file_id, casc.gametables.MAX_FILE_BYTES)?
+        if t.columns != 0 { let _ = casc.gametables.parse(b, t.columns) catch { e => fail no(e.code()) } }
+        put(mut run, .GameTables, "gt/${t.name()}.txt", b)?
+    }
+}
+
+fn camera_catalog(v: u8) -> db2.catalog.Catalog { if v >= 60 { .Build70862 } else if v == 11 { .Build70374 } else if v == 9 { .Build70338 } else { .Pinned } }
+
+fn Job.cameras(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc } fails { extractor.Error } {
+    let counted = j.version >= 9
+    let source = read(mut j.store, casc.cameras.SOURCE_FILE_ID, extractor.tables.MAX_TABLE_BYTES)?
+    if counted {
+        // The list of cameras must be the table that is already in the package.
+        let a = casc.package.Artifact { component: .Db2, path: table_path(j.plan, "CinematicCamera"), bytes: source.len(), sha256: casc.sha256(source) }
+        run.check_sealed(a) catch { e => fail no(e.code()) }
+    }
+    let found = casc.cameras.discover(source, camera_catalog(j.version)) catch { e => fail no(e.code) }
+    let total = source.len()
+    let limit = "camera_policy_limit"
+    for id in found.ids {
+        let most = casc.cameras.MAX_FILE_BYTES
+        if counted {
+            if total >= casc.cameras.MAX_TOTAL_BYTES { fail no(limit) }
+            most = std.num.min(most, casc.cameras.MAX_TOTAL_BYTES - total)
+        }
+        let b = read(mut j.store, id, most)?
+        total += b.len()
+        if total > casc.cameras.MAX_TOTAL_BYTES { fail no(limit) }
+        put(mut run, .Cameras, "cameras/${casc.cameras.file_name(id)}", b)?
+    }
+}
+
+// ---------------------------------------------------------------- navigation
+
+/// Navigation from the maps and models that this run has just written.
+fn Job.navigation(mut j: Job, mut run: casc.package.Run) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let v = j.version
+    let p = j.plan.clone()
+    let most = extractor.tables.MAX_TABLE_BYTES
+    let catalog = navigation_catalog(v)
+    let map = read(mut j.store, casc.terrain.MAP_ID, most)?
+    if j.domain is .Some(d) { d.verify_source(map)? }
+    let source = db2.sources.read<db2.sources.NavigationMapFields>(map, catalog) catch { e => fail no(e.code()) }
+    let links: Vec<navigation.offmesh.Source> = []
+    if p.offmesh is .Some(l) { for c in l { links.push(c.source()) } }
+    if source.direct.is_empty() && !links.is_empty() { fail no("product_offmesh_empty_map") }
+    let types = liquid_types(read(mut j.store, casc.terrain.TYPE_ID, most)?, catalog)?
+    let chosen: navigation.run.Selection = match p.navigation {
+        .All => .All
+        .Map(id) => .One(id)
+        .Tile(id, x, y) => .Tile(id, navigation.tilebuilder.Coordinate { row: y, column: x })
+        .None => fail no("product_navigation_selection")
+    }
+    if source.direct.is_empty() {
+        // A client without maps has no folders to look into.
+        if chosen != navigation.run.Selection.All { fail no("product_navigation_selection") }
+        return j.unchanged()?
+    }
+    let options = navigation.inventory.Options {}
+    let rows: Vec<db2.sources.DirectRecord<db2.sources.NavigationMapFields>> = []
+    if j.domain is .Some(d) {
+        rows = d.navigation_rows(source)?
+        chosen = .All
+    } else {
+        rows = source.direct.clone()
+        options.map = match chosen { .All => .None, .One(id) => .Some(id), .Tile(id, _) => .Some(id) }
+    }
+    let all = navigation.inventory.Plan.new(rows, [], p.build, navigation.inventory.Options {}, navigation.inventory.Limits {}) catch { e => fail no(e.code()) }
+    let input = navigation.folders.Package.open(casc.store.join(j.output, "maps"), casc.store.join(j.output, "vmaps"), rows, .Whole(move all, options), p.build) catch { e => fail no(e.code()) }
+    let done = try j.navigate(mut run, mut input, types, links, chosen)
+    input.close()
+    done?
+}
+
+fn Job.navigate(j: Job, mut run: casc.package.Run, mut input: navigation.folders.Package, types: navigation.models.LiquidTypes, links: [navigation.offmesh.Source], chosen: navigation.run.Selection) needs { std.os.Libc, vmap.Libm } fails { extractor.Error } {
+    let p = j.plan
+    if j.domain is .Some(d) {
+        let same = input.plan.maps.len() == d.ids().len()
+        for m in input.plan.maps { same = same && d.contains(m.map_id) }
+        if !same { fail no("product_map_domain_projection") }
+    }
+    let o = navigation.run.Options { selection: chosen, big_base_unit: p.big_base_unit, slopes: navigation.recast.Slopes { maximum: p.maximum_slope.to_f32(), non_steep: p.non_steep_slope.to_f32() }, skip_liquids: p.skip_liquids }
+    let t = navigation.run.start(mut input, links, o, navigation.run.Limits {}) catch { e => fail no(e.code()) }
+    while true {
+        let next = t.next(mut input, types, links) catch { e => fail no(e.code()) }
+        let .Some(e) = move next else { break }
+        match e {
+            .Global(id, b) => put(mut run, .Navigation, navigation.mmap.global_path(id), b)?
+            .Tile(id, tile, made) => {
+                if made.empty.is_some() { continue }
+                let name = navigation.mmap.tile_path(id, tile.row, tile.column) catch { x => fail no(x.code()) }
+                put(mut run, .Navigation, name, made.bytes)?
+            }
+        }
+    }
+}

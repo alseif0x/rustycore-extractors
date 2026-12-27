@@ -11,7 +11,7 @@ MAP, MATERIAL, OBJECT, TYPE = 1349477, 1132538, 1308058, 1371380
 def table(cat, name, rows, copies=(), cuts=(), sealed=()):
     """A plain table. `rows`: id, {field: value}; other fields are random but small. Returns the parts
     of the file and which are encrypted: `cuts` splits the rows in sections, `sealed` names the TACT ones."""
-    _, _, _, _, fields, _ = D.schema(cat, name); size = sum(b * c for _, b, c, _ in fields) // 8; n = len(rows); at = 0; meta = b''; place = []
+    _, _, own, _, fields, _ = D.schema(cat, name); size = sum(b * c for _, b, c, _ in fields) // 8; n = len(rows); at = 0; meta = b''; place = []
     for _, b, c, _ in fields: meta += P('<HHIIIII', at, 0, 0, 0, 0, 0, 0); place.append(at // 8); at += b * c
     if not n and not copies: return [D.empty(cat, name)], [False]
     edges = [0, *sorted(min(c, n) for c in cuts), n]; sections = list(zip(edges, edges[1:])); pools = []; start = 0; recs = []
@@ -20,7 +20,7 @@ def table(cat, name, rows, copies=(), cuts=(), sealed=()):
         for r in range(a, z):
             rec = bytearray()
             for i, (k, b, c, _) in enumerate(fields):
-                v = rows[r][1].get(i)
+                v = rows[r][0] if i == own else rows[r][1].get(i)
                 if k in 'SN':
                     for j in range(c): t = v if v is not None else R.choice([b'', b'text']); rec += P('<I', n * size + start + len(pool) - (r * size + len(rec)) & M32); pool += t + b'\0'
                 elif k == 'F': rec += bytes(4 * c)
@@ -31,8 +31,8 @@ def table(cat, name, rows, copies=(), cuts=(), sealed=()):
     ids = [r[0] for r in rows]; low, high = min(ids, default=1), max(ids + [c[0] for c in copies], default=1); prefix = 204 + 40 * len(sections) + 4 * len(fields) + len(meta)
     locks = b''.join(P('<I', 1) + P('<I', ids[a] if z > a else 0) for i, (a, z) in enumerate(sections) if i in sealed); at = prefix + len(locks); heads = b''; parts = []
     for i, (a, z) in enumerate(sections):
-        tail = b''.join(P('<II', *c) for c in copies) if i == 0 else b''; part = b''.join(recs[a:z]) + pools[i] + b''.join(P('<I', x) for x in ids[a:z]) + tail
-        heads += (P('<Q', 0x1122334455667788) if i in sealed else bytes(8)) + P('<8I', at, z - a, len(pools[i]), 0, 4 * (z - a), 0, 0, len(tail) // 8); parts.append(part); at += len(part)
+        tail = b''.join(P('<II', *c) for c in copies) if i == 0 else b''; part = b''.join(recs[a:z]) + pools[i] + (b''.join(P('<I', x) for x in ids[a:z]) if own < 0 else b'') + tail
+        heads += (P('<Q', 0x1122334455667788) if i in sealed else bytes(8)) + P('<8I', at, z - a, len(pools[i]), 0, 4 * (z - a) * (own < 0), 0, 0, len(tail) // 8); parts.append(part); at += len(part)
     h, _ = D.header(cat, name, n, size, sum(map(len, pools)), low, high, 0, 0, len(meta), 0, 0, len(sections), size)
     return [bytes(h) + heads + bytes(4 * len(fields)) + meta + locks] + parts, [False] + [i in sealed for i in range(len(sections))]
 

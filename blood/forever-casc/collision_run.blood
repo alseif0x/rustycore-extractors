@@ -6,7 +6,6 @@
 namespace casc.collision
 
 const CELLS: u64 = 4096
-const MAX_WDT_MEMORY: u64 = 268_435_456
 
 @derive(Copy)
 pub struct Limits {
@@ -17,11 +16,15 @@ pub struct Limits {
     max_maps: u64 = MAX_MAPS
     max_tile_positions: u64 = 16_777_216
     max_output_bytes: u64 = u64.MAX
+    /// All WDTs together. On disk the Rust crate has no such limit.
+    max_wdt_memory_bytes: u64 = 268_435_456
 }
 
 /// The ceilings of a policy, which are also its defaults.
 pub fn Limits.of(r: Resources) -> Limits {
-    Limits { models: r.models(), tables: TableLimits.of(r), places: PlaceLimits { max_models: r.models().max_models } }
+    let l = Limits { models: r.models(), tables: TableLimits.of(r), places: PlaceLimits { max_models: r.models().max_models } }
+    if r == Resources.DiskWorld { l.max_wdt_memory_bytes = u64.MAX }
+    l
 }
 
 @derive(Copy, Eq)
@@ -94,19 +97,20 @@ pub struct Run {
     priv cell: u64 = 0
 }
 
-/// Reads the tables, the game object models and the WDT of every map.
+/// Reads the tables, the game object models and the WDT of every map. The
+/// caller names the phase of the first reads.
 pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits) -> Run needs { std.os.Libc } fails { Error } {
     if policy.target != Target.Legacy { store.check_available(policy.target.gate(), store.build.build) catch { x => {
         let .Store(cause) = x else { fail .Available(x) }
         fail .Store(cause)
     } } }
-    store.set_phase(.Startup)
     limits.tables.check(policy.resources)?
     let e = Extractor.new(store, limits.models, policy.resources)?
     let ledger = Ledger.new()
     let startup = e.startup(mut store, policy, limits.tables, mut ledger)?
     limits.places.check(policy.resources)?
     limits.plan.check()?
+    if policy.compatible { store.set_phase(.Placements) }
     let world = e.world(mut store, policy, limits.tables, limits.plan)?
     same(store)?
     let count = world.maps.preload.len()
@@ -121,18 +125,22 @@ pub fn Run.new(mut store: casc.store.LocalStore, policy: Policy, limits: Limits)
     r
 }
 
+/// A run on disk has no phases of its own.
+fn Run.enter(r: Run, mut store: casc.store.LocalStore, p: casc.diagnostic.Phase) { if r.policy.resources != Resources.DiskWorld { store.set_phase(p) } }
+
 fn Run.read_wdts(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
-    store.set_phase(.Placements)
+    r.enter(mut store, .Placements)
     let t: Tolerance = if !r.policy.absent_wdt { .Listed } else if casc.admission.is_schema_bound_build(store.build.build) { .Encrypted } else { .Absent }
     let used: u64 = 0
     for i in 0..r.world.maps.preload.len() {
         let m = r.world.maps.rows[r.world.maps.preload[i]]
         prepare(.FileDataId(m.wdt_file_data_id), .M2)?
         r.caches.push(Map.new())
-        match move r.extractor.read(mut store, .FileDataId(m.wdt_file_data_id), std.num.min(r.limits.plan.max_wdt_bytes, MAX_WDT_MEMORY - used), .Wdt, t)? {
+        match move r.extractor.read(mut store, .FileDataId(m.wdt_file_data_id), std.num.min(r.limits.plan.max_wdt_bytes, r.limits.max_wdt_memory_bytes - used), .Wdt, t)? {
             .File(f) => {
                 let casc.store.VerifiedFile { bytes, .. } = move f
                 used += bytes.len()
+                if r.policy.resources == Resources.DiskWorld { Wdt.parse(bytes, r.limits.plan)? }
                 r.report.wdt_files += 1
                 r.wdts.push(.Some(move bytes))
             }
@@ -151,7 +159,6 @@ fn Run.read_wdts(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
 /// Reads every WDT there is, and checks each before the next one.
 fn Run.read_wdts_found(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Libc } fails { Error } {
     r.fits(0)?
-    store.set_phase(.Placements)
     for i in 0..r.world.maps.preload.len() {
         let m = r.world.maps.rows[r.world.maps.preload[i]]
         prepare(.FileDataId(m.wdt_file_data_id), .M2)?
@@ -264,7 +271,7 @@ fn Run.cover(mut r: Run, c: Context, records: u64) fails { Error } {
 
 /// Reads the models of these requests and makes their records.
 fn Run.project(mut r: Run, mut store: casc.store.LocalStore, requests: [vmap.objects.ModelPlacement], context: Context) -> Batch needs { std.os.Libc, vmap.Libm } fails { Error } {
-    store.set_phase(.Models)
+    r.enter(mut store, .Models)
     let before = r.extractor.facts
     let handles: Vec<u64> = []
     let compatible = r.policy.compatible
@@ -351,7 +358,7 @@ fn Run.next_cell(mut r: Run, mut store: casc.store.LocalStore) needs { std.os.Li
         r.stage = .NextMap
         return
     }
-    store.set_phase(.Placements)
+    r.enter(mut store, .Placements)
     let (x, y) = (r.tiles[r.tile].x, r.tiles[r.tile].y)
     let read = r.read_tile(mut store)?
     let .File(f) = move read else {

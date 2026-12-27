@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported 2026-12-27 to Blood from the Rust crate `forever-extractor` (driver/disk.rs, driver/disk/anchors.rs, driver/disk/capacity.rs).
+/// The folders of a collision run: they must stay what they are, apart from
+/// each other, and have room for the most that the plan allows. The Rust program
+/// keeps its unfinished records in the scratch folder; this one keeps them in
+/// memory, so the folder is only checked.
+namespace extractor.scratch
+
+const MAX_PATH: u64 = 4096
+const MAX_DEPTH: u64 = 32
+/// The longest names that the Rust program makes in the folder.
+const LONGEST: str = ".forever-collision-4294967295-18446744073709551615/placements"
+const FILES: u64 = 262_144
+const HEADROOM: u64 = 67_108_864
+
+fn no(code: str) -> extractor.Error { extractor.failure(code) }
+fn bad_path() -> extractor.Error { no("product_disk_path") }
+fn changed() -> extractor.Error { no("product_disk_changed") }
+
+/// The folders and the last name of a path.
+fn names_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path.split("/") { if !p.is_empty() { out.push(p.clone()) } }
+    out
+}
+
+pub fn validate(path: str) fails { extractor.Error } {
+    if !path.starts_with("/") || path.len() > MAX_PATH || names_of(path).len() + 1 > MAX_DEPTH { fail bad_path() }
+    for p in path.split("/") { if p == "." || p == ".." || p == ".git" { fail bad_path() } }
+}
+
+/// The path without needless slashes.
+fn plain(path: str) -> str {
+    let out = ""
+    for n in names_of(path) { out.push("/$n") }
+    if out.is_empty() { "/" } else { out }
+}
+
+fn anchor(f: std.os.Fd) -> str { "/proc/self/fd/${f.borrow().raw_fd()}" }
+fn open(path: str, folder: bool) -> std.os.Fd needs { std.os.Libc } fails { extractor.Error } {
+    let flags = platform.files.O_NOFOLLOW | platform.files.O_NONBLOCK | platform.files.O_CLOEXEC | if folder { platform.files.O_DIRECTORY } else { 0 }
+    std.os.open(path, flags, 0) catch { _ => fail bad_path() }
+}
+fn no_git(folder: std.os.Fd) needs { std.os.Libc } fails { extractor.Error } {
+    match try platform.files.look_path("${anchor(folder)}/.git") {
+        .Ok(_) => fail bad_path()
+        .Err(e) => if e.code != 2 { fail bad_path() }
+    }
+}
+
+/// The number of the mount that an open file lies on.
+fn mount_of(f: std.os.Fd) -> u64 needs { std.os.Libc } fails { extractor.Error } {
+    let b = casc.output.read_prefix("/proc/self/fdinfo/${f.borrow().raw_fd()}", 257) catch { _ => fail changed() }
+    if b.is_empty() || b.len() > 256 || b[b.len() - 1] != 10 { fail changed() }
+    for x in b { if x >= 128 { fail changed() } }
+    let text = std.bytes.to_str(b) ?? fail changed()
+    let found: Option<u64> = .None
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? fail changed()
+        if line[..colon] != "mnt_id" { continue }
+        if found.is_some() { fail changed() }
+        let at = colon + 1
+        while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+        let n: u64 = 0
+        if at == line.len() { fail changed() }
+        for i in at..line.len() {
+            let d = line.byte(i)
+            if d < '0' || d > '9' { fail changed() }
+            n = n.checked_mul(10) catch { _ => fail changed() }
+            n = n.checked_add((d - '0').to_u64()) catch { _ => fail changed() }
+        }
+        if n == 0 { fail changed() }
+        found = .Some(n)
+    }
+    found ?? fail changed()
+}
+
+linear struct Node { file: std.os.Fd, path: str, id: platform.files.Identity, mount: u64, folder: bool }
+
+/// A path whose every folder is held open.
+pub linear struct Chain { nodes: Vec<Node> }
+pub fn Chain.close(move c: Chain) needs { std.os.Libc } {
+    let Chain { nodes } = move c
+    for n in move nodes {
+        let Node { file, .. } = move n
+        std.os.close(move file) catch { _ => {} }
+    }
+}
+fn close_some(move c: Option<Chain>) needs { std.os.Libc } { if move c is .Some(k) { k.close() } }
+
+fn hold(path: str, name: str, folder: bool) -> Node needs { std.os.Libc } fails { extractor.Error } {
+    let file = open(path, folder)?
+    errdefer std.os.close(move file) catch { _ => {} }
+    let id = platform.files.held(file) catch { _ => fail no("product_disk_io") }
+    if if folder { !id.is_dir() } else { !id.is_file() || id.links() != 1 } { fail bad_path() }
+    if folder { no_git(file)? }
+    let mount = mount_of(file)?
+    Node { file: move file, path: name.clone(), id, mount, folder }
+}
+
+pub fn Chain.open(path: str, folder: bool) -> Chain needs { std.os.Libc } fails { extractor.Error } {
+    validate(path)?
+    let c = Chain { nodes: [] }
+    errdefer c.close()
+    let names = names_of(path)
+    c.nodes.push(hold("/", "/", folder || !names.is_empty())?)
+    let at = ""
+    for i in 0..names.len() {
+        at.push("/${names[i]}")
+        let from = "${anchor(c.nodes[i].file)}/${names[i]}"
+        c.nodes.push(hold(from, at, folder || i + 1 < names.len())?)
+    }
+    c.check()?
+    c
+}
+
+/// Every folder is still the one that was opened; a file must not have changed at all.
+pub fn Chain.check(c: Chain) needs { std.os.Libc } fails { extractor.Error } {
+    for i in 0..c.nodes.len() {
+        // Each name is opened below the folder that is held, not from the top again.
+        let path = if i == 0 { "/" } else { "${anchor(c.nodes[i - 1].file)}/${last_name(c.nodes[i].path)}" }
+        let again = open(path, c.nodes[i].folder) catch { _ => fail changed() }
+        let same = try c.nodes[i].check(again)
+        std.os.close(move again) catch { _ => {} }
+        same?
+    }
+}
+fn last_name(path: str) -> str {
+    let n = names_of(path)
+    if n.is_empty() { "" } else { n[n.len() - 1].clone() }
+}
+fn Node.check(n: Node, again: std.os.Fd) needs { std.os.Libc } fails { extractor.Error } {
+    let held = platform.files.held(n.file) catch { _ => fail changed() }
+    let named = platform.files.look_path(n.path) catch { _ => fail changed() }
+    let seen = platform.files.held(again) catch { _ => fail changed() }
+    if named.is_link() || mount_of(n.file)? != n.mount || mount_of(again)? != n.mount { fail changed() }
+    for now in [held, named, seen] { if if n.folder { !n.id.same_place(now) } else { n.id != now } { fail changed() } }
+    if n.folder { no_git(again) catch { _ => fail changed() } }
+}
+fn Chain.last(c: Chain) -> u64 { c.nodes.len() - 1 }
+pub fn Chain.path(c: Chain) -> str { c.nodes[c.last()].path.clone() }
+fn Chain.id(c: Chain) -> platform.files.Identity { c.nodes[c.last()].id }
+/// The end of the other path is one of the folders of this one.
+pub fn Chain.contains(c: Chain, other: Chain) -> bool {
+    let id = other.id()
+    for n in c.nodes { if n.id.words[0] == id.words[0] && n.id.words[1] == id.words[1] { return true } }
+    false
+}
+fn Chain.space(c: Chain) -> platform.space.Available needs { std.os.Libc, platform.space.Sys } fails { extractor.Error } {
+    platform.space.available(c.nodes[c.last()].file) catch { e => fail no(e.code()) }
+}
+
+/// Paths compared name by name, as links and doubled slashes do not count.
+pub fn below(path: str, folder: str) -> bool { casc.output.within(plain(path), plain(folder)) }
+fn apart(a: Chain, b: Chain) fails { extractor.Error } {
+    if below(a.path(), b.path()) || below(b.path(), a.path()) || a.contains(b) || b.contains(a) { fail no("product_disk_alias") }
+}
+
+fn effective_user() -> i64 needs { std.os.Libc } fails { extractor.Error } {
+    let bad = "product_disk_unsupported"
+    let b = casc.output.read_prefix("/proc/self/status", 16 * 1024 + 1) catch { _ => fail no("product_disk_unsupported") }
+    if b.len() > 16 * 1024 { fail no(bad) }
+    let text = std.bytes.to_str(b) ?? fail no(bad)
+    for line in text.split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        let fields: Vec<str> = []
+        let rest: str = line[4..].clone()
+        for f in rest.split("\t") {
+            let field: str = f.trim().clone()
+            if !field.is_empty() { fields.push(field) }
+        }
+        if fields.len() != 4 { fail no(bad) }
+        let .Some(id) = casc.number(fields[1]) else { fail no(bad) }
+        return id.to_i64()
+    }
+    fail no(bad)
+}
+
+/// What a run may need: bytes, and files or folders.
+@derive(Copy)
+struct Need { bytes: u64, files: u64 }
+fn sum(a: u64, b: u64) -> u64 fails { extractor.Error } { a.checked_add(b) catch { _ => fail no("product_disk_limit") } }
+fn times(a: u64, b: u64) -> u64 fails { extractor.Error } { a.checked_mul(b) catch { _ => fail no("product_disk_limit") } }
+
+/// Six files with their folders, and the folder of the run.
+fn scratch_need(b: extractor.plan.DiskBudget, unit: u64) -> Need fails { extractor.Error } {
+    if unit == 0 { fail no("product_disk_limit") }
+    let n = HEADROOM
+    for part in [b.raw_bytes, b.wdt_bytes, b.cache_bytes, b.placement_bytes, b.vmo_bytes, b.map_bytes] { n = sum(n, part)? }
+    Need { bytes: sum(n, times(unit, 13)?)?, files: 13 }
+}
+/// The package, a small record for each of its files, and the manifest.
+fn output_need(b: extractor.plan.DiskBudget, unit: u64) -> Need fails { extractor.Error } {
+    if unit == 0 { fail no("product_disk_limit") }
+    let files = FILES * 3 + 32
+    Need { bytes: sum(sum(b.output_bytes, FILES * 1024 + 96 * 1024 * 1024 + HEADROOM)?, times(unit, files)?)?, files }
+}
+fn enough(a: platform.space.Available, n: Need) fails { extractor.Error } {
+    if a.bytes < n.bytes { fail no("product_disk_space") }
+    if a.inodes is .Some(left) { if left < n.files { fail no("product_disk_inodes") } }
+}
+fn check_space(b: extractor.plan.DiskBudget, scratch: platform.space.Available, output: platform.space.Available, same_disk: bool) fails { extractor.Error } {
+    let s = scratch_need(b, scratch.allocation_unit)?
+    let o = output_need(b, output.allocation_unit)?
+    if !same_disk {
+        enough(scratch, s)?
+        return enough(output, o)?
+    }
+    let unit = std.num.max(scratch.allocation_unit, output.allocation_unit)
+    s = scratch_need(b, unit)?
+    o = output_need(b, unit)?
+    let inodes = scratch.inodes
+    if output.inodes is .Some(x) { inodes = if inodes is .Some(y) { .Some(std.num.min(x, y)) } else { .Some(x) } }
+    enough(platform.space.Available { allocation_unit: unit, bytes: std.num.min(scratch.bytes, output.bytes), inodes }, Need { bytes: sum(s.bytes, o.bytes)?, files: s.files + o.files })?
+}
+
+pub linear struct Preflight {
+    pub client: Chain
+    scratch: Chain
+    key: Option<Chain>
+    output_parent: Chain
+    output: str
+    /// The output folder, from the moment it was seen.
+    found: Option<Chain>
+    was_there: bool
+    names: platform.files.Identity
+    failed: bool = false
+}
+
+/// The mount table of this process.
+fn mounts() -> Option<platform.files.Identity> needs { std.os.Libc } {
+    let f = std.os.open("/proc/self/ns/mnt", platform.files.O_CLOEXEC, 0) catch { _ => return .None }
+    let id = try platform.files.held(f)
+    std.os.close(move f) catch { _ => {} }
+    if id is .Ok(i) { .Some(i) } else { .None }
+}
+
+/// Nothing at the path is fine; anything else must be a folder.
+fn chain_if_any(path: str, code: str) -> Option<Chain> needs { std.os.Libc } fails { extractor.Error } {
+    match try platform.files.look_path(path) {
+        .Ok(_) => .Some(Chain.open(path, true)?)
+        .Err(e) => { if e.code == 2 { .None } else { fail no(code) } }
+    }
+}
+
+/// The checks before the client is opened or the package is made.
+pub fn Preflight.open(b: extractor.plan.DiskBudget, scratch: str, output: str, client: str, key: Option<str>) -> Preflight needs { std.os.Libc, platform.space.Sys } fails { extractor.Error } {
+    let p = gather(b, scratch, output, client, key)?
+    errdefer p.close()
+    p.verify()?
+    p
+}
+
+fn gather(b: extractor.plan.DiskBudget, scratch: str, output: str, client: str, key: Option<str>) -> Preflight needs { std.os.Libc, platform.space.Sys } fails { extractor.Error } {
+    b.validate()?
+    validate(scratch)?
+    validate(casc.store.join(scratch, LONGEST))?
+    validate(output)?
+    validate(client)?
+    if key is .Some(k) { validate(k)? }
+    let parts = names_of(output)
+    if parts.is_empty() { fail bad_path() }
+    let .Some(names) = mounts() else { fail no("product_disk_unsupported") }
+    let own = Chain.open(scratch, true)?
+    errdefer own.close()
+    let user = effective_user()?
+    if own.id().words[3] & 0xFFF != 0x1C0 || own.id().words[3] >> 32 & 0xFFFF_FFFF != user { fail no("product_disk_privacy") }
+    let leaf = parts[parts.len() - 1]
+    let above = plain(output)
+    let output_parent = Chain.open(if parts.len() == 1 { "/" } else { above[..above.len() - leaf.len() - 1] }, true)?
+    errdefer output_parent.close()
+    let found = chain_if_any(output, "product_disk_path")?
+    errdefer close_some(move found)
+    let here = own.space()?
+    let there = if found is .Some(f) { f.space()? } else { output_parent.space()? }
+    let disk = if found is .Some(f) { f.id().words[0] } else { output_parent.id().words[0] }
+    check_space(b, here, there, own.id().words[0] == disk)?
+    let source = Chain.open(client, true)?
+    errdefer source.close()
+    let secret: Option<Chain> = if key is .Some(k) { .Some(Chain.open(k, false)?) } else { .None }
+    errdefer close_some(move secret)
+    apart(own, source)?
+    if secret is .Some(k) { apart(own, k)? }
+    let was_there = found.is_some()
+    Preflight { client: move source, scratch: move own, key: move secret, output_parent: move output_parent, output: output.clone(), found: move found, was_there, names }
+}
+pub fn Preflight.close(move p: Preflight) needs { std.os.Libc } {
+    let Preflight { client, scratch, key, output_parent, found, .. } = move p
+    client.close()
+    scratch.close()
+    close_some(move key)
+    output_parent.close()
+    close_some(move found)
+}
+
+fn Preflight.same_mounts(p: Preflight) needs { std.os.Libc } fails { extractor.Error } {
+    let .Some(now) = mounts() else { fail changed() }
+    if now.words[0] != p.names.words[0] || now.words[1] != p.names.words[1] { fail changed() }
+}
+
+/// Nothing was swapped. After one failure it stays failed.
+pub fn Preflight.verify(mut p: Preflight) needs { std.os.Libc } fails { extractor.Error } {
+    if p.failed { fail changed() }
+    let done = try p.look()
+    if done.is_err() { p.failed = true }
+    done?
+}
+pub fn Preflight.poison(mut p: Preflight) { p.failed = true }
+
+fn Preflight.look(mut p: Preflight) needs { std.os.Libc } fails { extractor.Error } {
+    p.same_mounts()?
+    p.scratch.check()?
+    p.client.check()?
+    p.output_parent.check()?
+    if p.key is .Some(k) { k.check()? }
+    apart(p.scratch, p.client)?
+    if p.key is .Some(k) { apart(p.scratch, k)? }
+    p.outside(p.scratch)?
+    p.outside(p.client)?
+    if p.key is .Some(k) { p.outside(k)? }
+    if p.found.is_none() {
+        let seen = chain_if_any(p.output, "product_disk_changed")?
+        std.mem.swap(mut seen, mut p.found)
+        close_some(move seen)
+    }
+    if p.found is .Some(f) {
+        f.check()?
+        // A folder that this run made lies on the disk that was measured.
+        if !p.was_there && (f.nodes[f.last()].mount != p.output_parent.nodes[p.output_parent.last()].mount || f.id().words[0] != p.output_parent.id().words[0]) { fail changed() }
+        apart(f, p.scratch)?
+        apart(f, p.client)?
+        if p.key is .Some(k) { apart(f, k)? }
+    }
+    p.same_mounts()?
+}
+fn Preflight.outside(p: Preflight, c: Chain) fails { extractor.Error } { if below(p.output, c.path()) || below(c.path(), p.output) || p.output_parent.contains(c) { fail no("product_disk_alias") } }
+
+/// A small file that tells why a run stopped. It is made only when there is something to tell.
+pub linear struct Report { folder: Chain, leaf: str }
+
+/// The place must be free, and apart from the client and the package.
+pub fn Report.open(client: Chain, path: str, output: Option<str>) -> Report needs { std.os.Libc } fails { extractor.Error } {
+    let bad = "product_diagnostic_path"
+    validate(path)?
+    if output is .Some(o) {
+        validate(o)?
+        if below(path, o) || below(o, path) { fail no(bad) }
+    }
+    let parts = names_of(path)
+    if parts.is_empty() { fail no(bad) }
+    let leaf = parts[parts.len() - 1].clone()
+    let whole = plain(path)
+    let folder = Chain.open(if parts.len() == 1 { "/" } else { whole[..whole.len() - leaf.len() - 1] }, true)?
+    errdefer folder.close()
+    if output is .Some(o) {
+        match try platform.files.look_path(o) {
+            .Ok(i) => if i.is_dir() {
+                let made = Chain.open(o, true)?
+                let inside = folder.contains(made)
+                made.close()
+                if inside { fail no(bad) }
+            }
+            .Err(e) => if e.code != 2 { fail no(bad) }
+        }
+    }
+    if folder.contains(client) { fail no(bad) }
+    match try platform.files.look_path("${anchor(folder.nodes[folder.last()].file)}/$leaf") {
+        .Ok(_) => fail no(bad)
+        .Err(e) => if e.code != 2 { fail no(bad) }
+    }
+    Report { folder: move folder, leaf }
+}
+
+pub fn Report.close(move r: Report) needs { std.os.Libc } {
+    let Report { folder, .. } = move r
+    folder.close()
+}
+
+/// A report that cannot be written changes nothing for the run.
+pub fn Report.write(r: Report, text: str) needs { std.os.Libc } {
+    r.folder.check() catch { _ => return }
+    let flags = 0x1 | 0x40 | 0x80 | platform.files.O_CLOEXEC
+    let f = std.os.open("${anchor(r.folder.nodes[r.folder.last()].file)}/${r.leaf}", flags, 0o600) catch { _ => return }
+    defer std.os.close(move f) catch { _ => {} }
+    let b = std.bytes.of_str(text).view_of().to_vec()
+    let at: u64 = 0
+    while at < b.len() { at += f.pwrite(b[at..], at) catch { _ => return } }
+}

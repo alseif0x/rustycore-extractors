@@ -294,3 +294,112 @@ pub fn Coverage.has_records(c: Coverage, m: MapFact) -> bool {
     for v in c.b[m.cells..m.cells + CELLS] { if v & 3 == 3 || v >> 2 == 2 { return true } }
     false
 }
+
+// ---------------------------------------------------------------- writing
+
+fn put_count(mut o: std.bytes.Bytes, v: [u64]) { for n in v { o.push_u64_le(n) } }
+fn put_option(mut o: std.bytes.Bytes, v: Option<u32>) {
+    extractor.record.put_bit(mut o, v.is_some())
+    o.push_u32_le(v ?? 0)
+}
+fn put_table(mut o: std.bytes.Bytes, t: casc.collision.TableFacts) {
+    o.push_u32_le(t.file_data_id)
+    put_count(mut o, [t.declared_bytes, t.available_bytes])
+    extractor.record.put_bit(mut o, t.full_ckey_verified)
+    extractor.record.put_bit(mut o, t.encoded_key_authenticated)
+    put_count(mut o, [t.declared_direct_rows, t.declared_copy_records, t.direct_rows, t.copy_records, t.materialized_rows, t.sections.len()])
+    for s in t.sections {
+        o.push_u32_le(s.ordinal)
+        o.push_u32_le(s.declared_records)
+        o.push_u32_le(s.declared_copies)
+        extractor.record.put_bit(mut o, s.state == db2.available.SectionState.Admitted)
+    }
+}
+fn put_liquid(mut o: std.bytes.Bytes, t: casc.collision.TableFacts) {
+    o.push_u32_le(t.file_data_id)
+    o.push_u64_le(t.declared_bytes)
+    o.push_bytes(b"WDC5")
+    put_count(mut o, [t.direct_rows, t.copy_records, t.materialized_rows])
+}
+fn outcome_code(o: casc.collision.Outcome) -> u8 fails { extractor.Error } {
+    match o {
+        .ZeroFileDataId => 0
+        .Texture => 1
+        .Collision(_) => COLLISION
+        .M2NoCollision(_) => 3
+        .WmoDoodadOnly(_) => 4
+        .Omitted(.MissingRoot) => 5
+        .Omitted(.MissingRequiredGroup) => 6
+        .Omitted(.NoUsableCollisionAfterOmission) => 7
+        .Omitted(.CompleteNoCollision) => 8
+        .MissingRoot => 9
+        .EncryptedUnavailable => fail wrong()
+    }
+}
+
+/// The record of a finished run and of the files that it makes.
+pub fn encode(context: casc.package.Context, selected: Option<u32>, r: casc.collision.Run, files: [casc.package.Artifact]) -> std.bytes.Bytes fails { extractor.Error } {
+    if r.coverage.len() > MAX_MAPS { fail wrong() }
+    if files.len() > MAX_FILES - 1 { fail over() }
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(MAGIC)
+    extractor.record.put_text(mut o, context.json())
+    put_option(mut o, selected)
+    extractor.record.put_text(mut o, profile(context.build))
+    put_table(mut o, r.world.map)
+    let .Some(objects) = r.startup.table else { fail wrong() }
+    put_table(mut o, objects)
+    put_liquid(mut o, r.world.materials)
+    put_liquid(mut o, r.world.types)
+    o.push_u64_le(r.startup.outcomes.len())
+    for w in r.startup.outcomes {
+        o.push_u64_le(w.ordinal)
+        o.push_u32_le(w.display_id)
+        o.push_u32_le(w.file_data_id)
+        o.push_byte(outcome_code(w.outcome)?)
+    }
+    o.push_u64_le(r.world.maps.rows.len())
+    for m in r.world.maps.rows {
+        o.push_u32_le(m.id)
+        put_option(mut o, m.parent_map_id)
+        o.push_u32_le(m.wdt_file_data_id)
+        extractor.record.put_bit(mut o, m.active())
+        put_count(mut o, [m.ordinal, m.depth])
+        extractor.record.put_bit(mut o, m.is_parent)
+    }
+    o.push_u64_le(r.coverage.len())
+    for m in r.coverage {
+        o.push_u32_le(m.id)
+        o.push_u32_le(m.wdt_file_data_id)
+        put_option(mut o, m.parent_map_id)
+        extractor.record.put_bit(mut o, m.has_wdt)
+        extractor.record.put_bit(mut o, m.has_wdt)
+        o.push_u64_le(m.global_records)
+        for t in m.tiles {
+            let own: u8 = match t.own { .Unlisted => 0, .Missing => 1, .Empty => 2, .Output => 3 }
+            let replay: u8 = match t.replay { .None => 0, .Empty => 4, .Output => 8 }
+            o.push_byte(own | replay)
+        }
+    }
+    let t = r.report
+    put_count(mut o, [t.maps, t.tile_positions, t.object_adts, t.wdt_files, t.maps - t.wdt_files, t.missing_object_adts, t.own_tiles, t.replayed_tiles, t.empty_replays, t.cached_tiles, t.placement_records, t.placement_bytes, t.model_reads, t.model_source_bytes, t.placement_callbacks])
+    o.push_u64_le(files.len())
+    for a in files {
+        if a.path.len() > 1024 { fail over() }
+        extractor.record.put_text(mut o, a.path)
+        o.push_u64_le(a.bytes)
+        o.push_bytes(a.sha256)
+    }
+    if o.len() > MAX_BYTES { fail over() }
+    o
+}
+
+/// The placements of a map as the package keeps them.
+pub fn encode_proof(id: u32, records: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(records.len() + 16)
+    o.push_bytes(PROOF_MAGIC)
+    o.push_u32_le(id)
+    o.push_u32_le(records.len().to_u32())
+    o.push_bytes(records)
+    o
+}
